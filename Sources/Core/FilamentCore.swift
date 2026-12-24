@@ -68,8 +68,8 @@ public struct ServerEndpoint: Equatable {
     }
 }
 
-public struct Vendor: Decodable { public let name: String? }
-public struct Filament: Decodable {
+public struct Vendor: Codable { public let name: String? }
+public struct Filament: Codable {
     public let id: Int?
     public let name: String?
     public let vendor: Vendor?
@@ -93,7 +93,7 @@ public struct Filament: Decodable {
         } else {multiColorHexes=nil}
     }
 }
-public struct Spool: Decodable, Identifiable {
+public struct Spool: Codable, Identifiable {
     public let id: Int
     public let filament: Filament?
     public let remainingWeight: Double?
@@ -103,7 +103,7 @@ public struct Spool: Decodable, Identifiable {
     public var title: String { [filament?.vendor?.name,filament?.name].compactMap{$0}.joined(separator:" · ") }
     enum CodingKeys: String, CodingKey { case id, filament, location, archived; case remainingWeight = "remaining_weight" }
 }
-public struct Slot: Decodable, Identifiable {
+public struct Slot: Codable, Identifiable {
     public let printerID: Int
     public let slot: String
     public let status: String?
@@ -121,7 +121,7 @@ public struct Slot: Decodable, Identifiable {
         case printerID = "printer_id",spoolID = "spool_id",nativeProjectionStatus = "native_projection_status",nativeDBProjectionStatus="native_db_projection_status"
     }
 }
-public struct SlotState: Decodable {
+public struct SlotState: Codable {
     public let revision: Int
     public let slots: [Slot]
     public let nativeSync: String?
@@ -138,12 +138,14 @@ public struct SlotState: Decodable {
     }
     enum CodingKeys: String,CodingKey { case revision,slots,errors,authority,fixture,rows; case snapshotToken = "snapshot_token"; case nativeSync = "native_sync",usageSync = "usage_sync",nativeWriter="native_writer" }
 }
-public struct CarrierLabel: Decodable {
+public struct CarrierLabel: Codable {
     public let url: String?
     public let nfcURL: String?
-    enum CodingKeys: String,CodingKey { case url; case nfcURL = "nfc_url" }
+    public let kind:String?
+    public let labelID:String?
+    enum CodingKeys: String,CodingKey { case url,kind; case nfcURL = "nfc_url",labelID="id" }
 }
-public struct Carrier: Decodable, Identifiable {
+public struct Carrier: Codable, Identifiable {
     public var id: String { carrierID }
     public let carrierID: String
     public let epoch: Int
@@ -152,7 +154,7 @@ public struct Carrier: Decodable, Identifiable {
     public let label: CarrierLabel?
     enum CodingKeys: String,CodingKey { case carrierID="carrier_id", currentFillID="current_fill_id"; case epoch,active,label }
 }
-public struct RefillPack: Decodable, Identifiable {
+public struct RefillPack: Codable, Identifiable {
     public var id: String { packID }
     public let packID: String
     public let fillID: Int
@@ -160,12 +162,20 @@ public struct RefillPack: Decodable, Identifiable {
     public let label: CarrierLabel?
     enum CodingKeys: String,CodingKey { case packID="pack_id",fillID="fill_id"; case state,label }
 }
-public struct CarrierState: Decodable {
+public struct CarrierState: Codable {
     public let carriers: [Carrier]
     public let packs: [RefillPack]
     public let carrierErrors: [String]?
     public let errors: [String]?
-    enum CodingKeys: String,CodingKey { case carriers,packs,errors; case carrierErrors="carrier_errors" }
+    public let revision:Int?
+    public let carrierSnapshotToken:String?
+    public let fixture:Bool?
+    public let carrierAuthority:String?
+    public let nativeSync:String?
+    public let usageSync:String?
+    public let nativeWriter:NativeWriterState?
+    public let rows:[SlotRow]?
+    enum CodingKeys: String,CodingKey { case carriers,packs,errors,revision,fixture,rows; case carrierErrors="carrier_errors",carrierSnapshotToken="carrier_snapshot_token",carrierAuthority="carrier_authority",nativeSync="native_sync",usageSync="usage_sync",nativeWriter="native_writer" }
 }
 
 public struct LabelFacts: Equatable {
@@ -318,7 +328,7 @@ public final class LANClient {
     }
 }
 
-public struct SlotRow: Decodable,Identifiable {
+public struct SlotRow: Codable,Identifiable {
     public let id:Int
     public let hlID:String
     public let archived:Bool
@@ -330,10 +340,12 @@ public struct SlotRow: Decodable,Identifiable {
     public let carrierID:String?
     public let carrierActive:Bool?
     public let carrierAssignBlocked:Bool?
+    public let nativeFilamentID:Int?
+    public let remainingWeight:Double?
     public let nativeDBProjectionStatus:String?
     enum CodingKeys:String,CodingKey {
         case id,archived
-        case hlID="hl_id",rfidProtected="rfid_protected",possiblyDeviceLocation="possibly_device_location",nativePrinterID="native_printer_id",localManualSlot="local_manual_slot",packageForm="package_form",carrierID="carrier_id",carrierActive="carrier_active",carrierAssignBlocked="carrier_assign_blocked",nativeDBProjectionStatus="native_db_projection_status"
+        case hlID="hl_id",rfidProtected="rfid_protected",possiblyDeviceLocation="possibly_device_location",nativePrinterID="native_printer_id",localManualSlot="local_manual_slot",packageForm="package_form",carrierID="carrier_id",carrierActive="carrier_active",carrierAssignBlocked="carrier_assign_blocked",nativeFilamentID="native_filament_id",remainingWeight="remaining_weight",nativeDBProjectionStatus="native_db_projection_status"
     }
     public var eligible:Bool { !archived && !rfidProtected && !possiblyDeviceLocation && nativePrinterID == nil }
     public var reference:String { if let c=carrierID,carrierActive==true {return c};return hlID }
@@ -468,7 +480,7 @@ public enum NDEFPolicy {
     }
 }
 
-public struct NativeWriterState:Decodable {
+public struct NativeWriterState:Codable {
     public let status:String?
     public let nativeWrite:String?
     public let reason:String?
@@ -528,5 +540,55 @@ public struct FilamentColor: Equatable,Hashable {
         }
         guard let single=single,let color=parse(single) else{return []}
         return [color]
+    }
+}
+
+extension LANClient {
+    public func mobileState() async throws->MobileInventory {
+        let v=try await get("/mobile/api/v1/state",as:MobileInventory.self)
+        guard v.valid else{throw APIError.invalidData};return v
+    }
+    public func mobileEdit(_ operation:MobileEditOperation) async throws->MobileReceipt {
+        let request=try operation.request(endpoint:endpoint)
+        let (data,response)=try await session.data(for:request)
+        guard let http=response as? HTTPURLResponse,[200,409,422,503].contains(http.statusCode),
+              let final=http.url,endpoint.owns(final),data.count<=256*1024 else{throw APIError.badResponse}
+        let result=try JSONDecoder().decode(MobileReceipt.self,from:data)
+        // A 422 is a definite rejection of this exact in-flight HTTPS request; malformed requests may have no echoed ID.
+        if http.statusCode==422,result.status=="INVALID",result.operationID==nil || result.operationID==operation.operationID {
+            return MobileReceipt(status:"INVALID",operationID:operation.operationID,serverID:nil,spoolID:nil,rowIdentity:nil,revision:nil,fields:nil,reason:result.reason,replayed:nil)
+        }
+        guard result.operationID==operation.operationID else{throw APIError.invalidData}
+        if http.statusCode==200 && result.status=="APPLIED"{return result}
+        if http.statusCode==409 && result.status=="CONFLICT"{return result}
+        if http.statusCode==422 && result.status=="INVALID"{return result}
+        throw APIError.badResponse
+    }
+}
+
+extension LANClient {
+    public func product(_ id:Int) async throws->ProductRow {
+        guard id>0 else{throw APIError.invalidData}
+        let row=try await get("/mobile/api/v1/product/\(id)",as:ProductRow.self)
+        guard row.valid,row.productID==id else{throw APIError.invalidData};return row
+    }
+    public func editProduct(_ operation:ProductEditOperation) async throws->ProductReceipt {
+        let request=try operation.request(endpoint:endpoint)
+        let (data,response)=try await session.data(for:request)
+        guard let http=response as? HTTPURLResponse,[200,409,422].contains(http.statusCode),let final=http.url,endpoint.owns(final),data.count<=256*1024 else{throw APIError.badResponse}
+        let receipt=try JSONDecoder().decode(ProductReceipt.self,from:data)
+        if http.statusCode==422,receipt.status=="INVALID",receipt.operationID==nil || receipt.operationID==operation.operationID {
+            return ProductReceipt(status:"INVALID",operationID:operation.operationID,serverID:nil,productID:nil,rowIdentity:nil,revision:nil,fields:nil,affectedCount:nil,replayed:nil,reason:receipt.reason)
+        }
+        guard receipt.operationID==operation.operationID else{throw APIError.invalidData}
+        if http.statusCode==200 && receipt.status=="APPLIED" {return receipt}
+        if http.statusCode==409 && receipt.status=="CONFLICT" {return receipt}
+        throw APIError.badResponse
+    }
+    public func editCarrier(_ operation:CarrierOperation) async throws->CarrierReceipt {
+        let request=try operation.request(endpoint:endpoint)
+        let (data,response)=try await session.data(for:request)
+        guard let http=response as? HTTPURLResponse,http.statusCode==200,let final=http.url,endpoint.owns(final),data.count<=256*1024 else{throw APIError.badResponse}
+        return try JSONDecoder().decode(CarrierReceipt.self,from:data)
     }
 }

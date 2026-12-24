@@ -140,3 +140,169 @@ extension CoreTests {
         XCTAssertEqual(single.colors.map(\.hex),["FFFFFF"])
     }
 }
+
+extension CoreTests {
+    private func mobileBaseline(server:String="11111111-2222-4333-8444-555555555555",editable:Bool=true)throws->MobileInventory {
+        let json = #"{"schema":"mobile-inventory-edit-v1","server_id":"SERVER","rows":[{"spool_id":3,"row_identity":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","editable":EDITABLE,"reason":null,"fields":{"location":"Regal A","comment":null,"lot_nr":"L01"},"allowed_fields":["location","comment","lot_nr"],"revision":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}"#
+        return try JSONDecoder().decode(MobileInventory.self,from:Data(json.replacingOccurrences(of:"SERVER",with:server).replacingOccurrences(of:"EDITABLE",with:editable ? "true":"false").utf8))
+    }
+    private func offlineSnapshot(server:String)throws->CachedInventory {
+        let slot=try JSONDecoder().decode(SlotState.self,from:Data(#"{"revision":7,"slots":[],"rows":[],"native_sync":"OFF","usage_sync":"OFF","fixture":false,"authority":"MANUAL_UI_ONLY","snapshot_token":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","errors":[]}"#.utf8))
+        let carrier=try JSONDecoder().decode(CarrierState.self,from:Data(#"{"carriers":[],"packs":[],"errors":[]}"#.utf8))
+        let stock=try JSONDecoder().decode([Spool].self,from:Data(#"[{"id":3,"archived":false}]"#.utf8))
+        return CachedInventory(stock:stock,slots:slot,carriers:carrier,fetchedAt:Date(),serverID:server)
+    }
+    func testPersistentOfflineQueueCAS() throws {
+        let origin="https://filament.example.lan"
+        let base=try mobileBaseline()
+        var data=OfflineData()
+        data.baselines[origin]=CachedMobileBaseline(inventory:base,fetchedAt:Date())
+        data.snapshots[origin]=try offlineSnapshot(server:base.serverID)
+        let row=try XCTUnwrap(base.rows.first)
+        let desired=MobileFields(location:"Regal B / Fach 2",comment:"Test\nNotiz",lotNumber:"L01")
+        XCTAssertTrue(data.enqueue(origin:origin,row:row,proposed:desired))
+        XCTAssertFalse(data.enqueue(origin:origin,row:row,proposed:desired),"No duplicate operation for same spool")
+        let job=try XCTUnwrap(data.edits.first)
+        XCTAssertEqual(job.operation.changes.count,2)
+        XCTAssertEqual(job.operation.changes["location"]?.expected,"Regal A")
+        XCTAssertNil(job.operation.changes["comment"]?.expected)
+        let body=try XCTUnwrap(job.operation.request(endpoint:ServerEndpoint(origin)!).httpBody)
+        let object=try XCTUnwrap(try JSONSerialization.jsonObject(with:body) as? [String:Any])
+        let changes=try XCTUnwrap(object["changes"] as? [String:Any])
+        let comment=try XCTUnwrap(changes["comment"] as? [String:Any])
+        XCTAssertTrue(comment["expected"] is NSNull)
+        XCTAssertEqual(object["server_id"] as? String,base.serverID)
+        XCTAssertEqual(data.replayable(origin:"https://another.example.lan",serverID:base.serverID).count,0)
+        XCTAssertEqual(data.replayable(origin:origin,serverID:"00000000-0000-4000-8000-000000000000").count,0)
+        XCTAssertTrue(data.markAttempt(id:job.id,origin:origin,serverID:base.serverID))
+        XCTAssertFalse(data.discardUnsentOrConflict(id:job.id,origin:origin))
+        let dir=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let disk=OfflineDisk(file:dir.appendingPathComponent("queue.json"))
+        defer{try? FileManager.default.removeItem(at:dir)}
+        try disk.save(data)
+        var restored=try disk.load()
+        XCTAssertEqual(restored.edits.first?.operation,job.operation)
+        XCTAssertEqual(restored.edits.first?.status,.uncertain)
+        let receiptJSON = #"{"status":"APPLIED","operation_id":"OP","server_id":"SERVER","spool_id":3,"row_identity":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","revision":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","fields":{"location":"Regal B / Fach 2","comment":"Test\nNotiz","lot_nr":"L01"},"replayed":true}"#
+        let receipt=try JSONDecoder().decode(MobileReceipt.self,from:Data(receiptJSON.replacingOccurrences(of:"OP",with:job.id).replacingOccurrences(of:"SERVER",with:base.serverID).utf8))
+        XCTAssertTrue(restored.acceptReceipt(receipt,id:job.id,origin:origin))
+        XCTAssertTrue(restored.edits.isEmpty)
+        XCTAssertFalse(restored.acceptReceipt(receipt,id:job.id,origin:origin))
+    }
+    func testOfflineConflictsAndRestrictions() throws {
+        let origin="https://filament.example.lan",other="https://other.example.lan"
+        let base=try mobileBaseline(),row=try XCTUnwrap(base.rows.first)
+        var data=OfflineData()
+        data.baselines[origin]=CachedMobileBaseline(inventory:base,fetchedAt:Date())
+        let desired=MobileFields(location:"Regal B",comment:nil,lotNumber:"L01")
+        XCTAssertFalse(data.enqueue(origin:origin,row:row,proposed:desired),"No offline changes without a bound stock snapshot")
+        data.snapshots[origin]=try offlineSnapshot(server:base.serverID)
+        XCTAssertFalse(data.enqueue(origin:origin,row:row,proposed:MobileFields(location:"WonderMaker",comment:nil,lotNumber:"L01")))
+        XCTAssertTrue(data.enqueue(origin:origin,row:row,proposed:desired))
+        data.baselines[other]=data.baselines[origin]
+        data.snapshots[other]=data.snapshots[origin]
+        XCTAssertFalse(data.enqueue(origin:other,row:row,proposed:desired),"No duplicate through alternate hostname")
+        let job=try XCTUnwrap(data.edits.first)
+        data.holdChangedServer(origin:origin,serverID:"00000000-0000-4000-8000-000000000000")
+        XCTAssertEqual(data.edits.first?.status,.conflict)
+        XCTAssertEqual(data.replayable(origin:origin,serverID:base.serverID).count,0)
+        XCTAssertTrue(data.discardUnsentOrConflict(id:job.id,origin:origin))
+        XCTAssertTrue(data.enqueue(origin:origin,row:row,proposed:desired))
+        let conflictJob=try XCTUnwrap(data.edits.first)
+        let conflict=try JSONDecoder().decode(MobileReceipt.self,from:Data(#"{"status":"CONFLICT","operation_id":"OP","reason":"changed"}"#.replacingOccurrences(of:"OP",with:conflictJob.id).utf8))
+        XCTAssertTrue(data.acceptReceipt(conflict,id:conflictJob.id,origin:origin))
+        XCTAssertEqual(data.edits.first?.status,.conflict)
+        XCTAssertTrue(data.replayable(origin:origin,serverID:base.serverID).isEmpty)
+        let protected=try mobileBaseline(editable:false)
+        XCTAssertNil(MobileEditOperation.make(serverID:protected.serverID,row:protected.rows[0],proposed:desired))
+        XCTAssertTrue(MobileEditOperation.validValue("Zeile 1\nZeile 2",field:.comment))
+        XCTAssertFalse(MobileEditOperation.validValue("Regal\nA",field:.location))
+        XCTAssertFalse(MobileEditOperation.validValue(String(repeating:"x",count:65),field:.lotNumber))
+        XCTAssertEqual(NDEFPolicy.decide(access:.readWrite,evidence:.otherContent,writeRequested:true),.refuse)
+    }
+}
+
+extension CoreTests {
+    func testFreshCarrierNFCPolicy()throws {
+        let endpoint=ServerEndpoint("https://filament.example.lan")!
+        let json=#"{"carrier_id":"HC-ABCDEF0123456789","epoch":1,"active":true,"current_fill_id":3,"label":{"url":"https://filament.example.lan/slots/carriers/show/HC-ABCDEF0123456789","nfc_url":"https://filament.example.lan/slots/carriers/show/HC-ABCDEF0123456789"}}"#
+        let carrier=try JSONDecoder().decode(Carrier.self,from:Data(json.utf8))
+        XCTAssertNotNil(CarrierNFCPolicy.verifiedURL(endpoint:endpoint,carrier:carrier,fresh:true,busy:false))
+        XCTAssertNil(CarrierNFCPolicy.verifiedURL(endpoint:endpoint,carrier:carrier,fresh:false,busy:false))
+        XCTAssertNil(CarrierNFCPolicy.verifiedURL(endpoint:endpoint,carrier:carrier,fresh:true,busy:true))
+        XCTAssertNil(CarrierNFCPolicy.verifiedURL(endpoint:ServerEndpoint("https://other.example.lan")!,carrier:carrier,fresh:true,busy:false))
+        let inactive=try JSONDecoder().decode(Carrier.self,from:Data(json.replacingOccurrences(of:"true",with:"false").utf8))
+        XCTAssertNil(CarrierNFCPolicy.verifiedURL(endpoint:endpoint,carrier:inactive,fresh:true,busy:false))
+    }
+}
+
+extension CoreTests {
+    func testSharedProductExplicitImpactAndCAS()throws {
+        let json=#"{"schema":"mobile-inventory-edit-v1","server_id":"11111111-2222-4333-8444-555555555555","product_id":9,"row_identity":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","editable":true,"reason":null,"fields":{"name":"Sample","material":"PLA","comment":null,"settings_extruder_temp":200,"settings_bed_temp":null},"allowed_fields":["name","material","comment","settings_extruder_temp","settings_bed_temp"],"affected_count":2,"affected_spool_ids":[3,4],"revision":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#
+        let row=try JSONDecoder().decode(ProductRow.self,from:Data(json.utf8))
+        XCTAssertTrue(row.valid)
+        var proposed=row.fields
+        proposed["settings_extruder_temp"] = .integer(210)
+        XCTAssertNil(ProductEditOperation.make(row:row,proposed:proposed,confirmed:false))
+        let operation=try XCTUnwrap(ProductEditOperation.make(row:row,proposed:proposed,confirmed:true))
+        XCTAssertEqual(operation.expectedAffectedCount,2)
+        XCTAssertEqual(operation.changes["settings_extruder_temp"]?.expected,.integer(200))
+        let request=try operation.request(endpoint:ServerEndpoint("https://filament.example.lan")!)
+        XCTAssertEqual(request.url?.path,"/mobile/api/v1/product/edit")
+        let obj=try XCTUnwrap(try JSONSerialization.jsonObject(with:XCTUnwrap(request.httpBody)) as? [String:Any])
+        XCTAssertEqual(obj["expected_affected_count"] as? Int,2)
+        XCTAssertEqual(obj["confirmed_shared_effect"] as? Bool,true)
+        proposed["settings_extruder_temp"] = .integer(501)
+        XCTAssertNil(ProductEditOperation.make(row:row,proposed:proposed,confirmed:true))
+        proposed["settings_extruder_temp"] = .integer(210)
+        proposed["color_hex"] = .text("FF0000")
+        XCTAssertNil(ProductEditOperation.make(row:row,proposed:proposed,confirmed:true))
+        let wrong=try JSONDecoder().decode(ProductRow.self,from:Data(json.replacingOccurrences(of:"\"affected_count\":2",with:"\"affected_count\":3").utf8))
+        XCTAssertFalse(wrong.valid)
+        var offline=OfflineData()
+        offline.productEdits=[PendingProductEdit(origin:"https://filament.example.lan",operation:operation,status:.uncertain,message:nil)]
+        let restored=try JSONDecoder().decode(OfflineData.self,from:JSONEncoder().encode(offline))
+        XCTAssertEqual(restored.productEdits?.first?.operation,operation)
+        XCTAssertTrue(restored.replayable(origin:"https://filament.example.lan",serverID:row.serverID).isEmpty)
+    }
+    private func pilotState(active:Bool?=nil,protected:Bool=false,local:Bool=false)throws->CarrierState{
+        let token=String(repeating:"a",count:64)
+        let id="HC-ABCDEF0123456789"
+        let label=["kind":"carrier","id":id,"url":"https://filament.example.lan/slots/carriers/show/"+id,"nfc_url":"https://filament.example.lan/slots/carriers/show/"+id]
+        var row:[String:Any]=["id":3,"hl_id":"HL-000003","archived":false,"rfid_protected":protected,"possibly_device_location":false,"native_printer_id":NSNull(),"local_manual_slot":local ? ("T0" as Any):(NSNull() as Any),"package_form":"complete","native_filament_id":9,"remaining_weight":250]
+        var carriers:[[String:Any]]=[]
+        if let active=active{carriers=[["carrier_id":id,"epoch":1,"active":active,"current_fill_id":3,"label":label]];row["carrier_id"]=id;row["carrier_active"]=active}
+        let state:[String:Any]=["revision":1,"carrier_snapshot_token":token,"fixture":false,"carrier_authority":"MANUAL_PILOT_ONLY","native_sync":"OFF","usage_sync":"OFF","errors":[],"carrier_errors":[],"carriers":carriers,"packs":[],"rows":[row]]
+        return try JSONDecoder().decode(CarrierState.self,from:JSONSerialization.data(withJSONObject:state))
+    }
+    func testCarrierIssueAndExactActivationProof()throws {
+        let endpoint=ServerEndpoint("https://filament.example.lan")!
+        let state=try pilotState()
+        let row=try XCTUnwrap(state.rows?.first)
+        XCTAssertNil(CarrierOperation.makeIssue(state:state,row:row,confirmed:false))
+        let issue=try XCTUnwrap(CarrierOperation.makeIssue(state:state,row:row,confirmed:true))
+        let request=try issue.request(endpoint:endpoint)
+        XCTAssertEqual(request.url?.path,"/slots/carriers/api/issue_carrier")
+        XCTAssertEqual(request.value(forHTTPHeaderField:"X-Carrier-Pilot"),"1")
+        let issueBody=try XCTUnwrap(try JSONSerialization.jsonObject(with:XCTUnwrap(request.httpBody)) as? [String:Any])
+        XCTAssertEqual(Set(issueBody.keys),Set(["operation_id","revision","snapshot_token","fill_ref","physical_new"]))
+        XCTAssertEqual(issueBody["fill_ref"] as? String,"HL-000003")
+        let protected=try pilotState(protected:true)
+        XCTAssertFalse(protected.canIssue(protected.rows![0]))
+        let assigned=try pilotState(local:true)
+        XCTAssertFalse(assigned.canIssue(assigned.rows![0]))
+        let inactive=try pilotState(active:false)
+        let c=try XCTUnwrap(inactive.carriers.first)
+        XCTAssertFalse(inactive.canIssue(row))
+        let exact=try XCTUnwrap(inactive.pilotURL(endpoint:endpoint,carrier:c))
+        XCTAssertNil(inactive.pilotURL(endpoint:ServerEndpoint("https://wrong.example.lan")!,carrier:c))
+        XCTAssertNil(CarrierOperation.makeActivate(state:inactive,carrier:c,endpoint:endpoint,verified:nil,confirmed:true))
+        XCTAssertNil(CarrierOperation.makeActivate(state:inactive,carrier:c,endpoint:endpoint,verified:exact,confirmed:false))
+        let activate=try XCTUnwrap(CarrierOperation.makeActivate(state:inactive,carrier:c,endpoint:endpoint,verified:exact,confirmed:true))
+        let activateBody=try XCTUnwrap(try JSONSerialization.jsonObject(with:XCTUnwrap(activate.request(endpoint:endpoint).httpBody)) as? [String:Any])
+        XCTAssertEqual(Set(activateBody.keys),Set(["operation_id","revision","snapshot_token","carrier_ref","expected_epoch","expected_fill","physical_label"]))
+        let active=try pilotState(active:true)
+        XCTAssertNil(active.pilotURL(endpoint:endpoint,carrier:active.carriers[0]))
+        XCTAssertEqual(NDEFPolicy.decide(access:.readWrite,evidence:.otherContent,writeRequested:true),.refuse)
+    }
+}

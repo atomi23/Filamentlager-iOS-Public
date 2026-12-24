@@ -5,7 +5,7 @@ def i(name):return hashlib.sha256(name.encode()).hexdigest()[:24].upper()
 def refs(names):return "("+",".join(i(n) for n in names)+",)" if names else "()"
 objects={}
 def add(n,body):objects[i(n)]=body
-sources=["Sources/Core/FilamentCore.swift","App/FilamentlagerApp.swift","App/NFCController.swift","App/CodeScanner.swift","App/LabelOCR.swift"]
+sources=["Sources/Core/FilamentCore.swift","Sources/Core/OfflineStore.swift","Sources/Core/OnlineActions.swift","App/FilamentlagerApp.swift","App/MobileEditor.swift","App/OnlineEditors.swift","App/NFCController.swift","App/CodeScanner.swift","App/LabelOCR.swift"]
 for f in sources:
     add(f,'isa=PBXFileReference;lastKnownFileType=sourcecode.swift;path="'+f+'";sourceTree="<group>";')
     add(f+"build",'isa=PBXBuildFile;fileRef='+i(f)+';')
@@ -25,7 +25,7 @@ add("project",'isa=PBXProject;attributes={LastUpgradeCheck=1600;TargetAttributes
 for config in ("Debug","Release"):
     opt='SWIFT_OPTIMIZATION_LEVEL="-Onone";' if config=="Debug" else 'SWIFT_OPTIMIZATION_LEVEL="-O";'
     add("project"+config,'isa=XCBuildConfiguration;buildSettings={CLANG_ENABLE_MODULES=YES;SDKROOT=iphoneos;IPHONEOS_DEPLOYMENT_TARGET=16.0;SWIFT_VERSION=5.0;'+opt+'};name='+config+';')
-    add("target"+config,'isa=XCBuildConfiguration;buildSettings={PRODUCT_NAME=Filamentlager;PRODUCT_BUNDLE_IDENTIFIER=org.filamentlager.mobile;GENERATE_INFOPLIST_FILE=NO;INFOPLIST_FILE=App/Info.plist;CODE_SIGN_ENTITLEMENTS=App/Filamentlager.entitlements;IPHONEOS_DEPLOYMENT_TARGET=16.0;SWIFT_VERSION=5.0;TARGETED_DEVICE_FAMILY=1;SUPPORTED_PLATFORMS="iphoneos iphonesimulator";ASSETCATALOG_COMPILER_APPICON_NAME=AppIcon;MARKETING_VERSION=0.1.2;CURRENT_PROJECT_VERSION=3;'+opt+'};name='+config+';')
+    add("target"+config,'isa=XCBuildConfiguration;buildSettings={PRODUCT_NAME=Filamentlager;PRODUCT_BUNDLE_IDENTIFIER=org.filamentlager.mobile;GENERATE_INFOPLIST_FILE=NO;INFOPLIST_FILE=App/Info.plist;CODE_SIGN_ENTITLEMENTS=App/Filamentlager.entitlements;IPHONEOS_DEPLOYMENT_TARGET=16.0;SWIFT_VERSION=5.0;TARGETED_DEVICE_FAMILY=1;SUPPORTED_PLATFORMS="iphoneos iphonesimulator";ASSETCATALOG_COMPILER_APPICON_NAME=AppIcon;MARKETING_VERSION=0.1.3;CURRENT_PROJECT_VERSION=4;'+opt+'};name='+config+';')
 for prefix in ("project","target"):
     add(prefix+"cfg",'isa=XCConfigurationList;buildConfigurations='+refs([prefix+"Debug",prefix+"Release"])+';defaultConfigurationIsVisible=0;defaultConfigurationName=Release;')
 pbx="// !$*UTF8*$!\n{archiveVersion=1;classes={};objectVersion=56;objects={\n"+"\n".join(k+"={"+v+"};" for k,v in sorted(objects.items()))+"\n};rootObject="+i("project")+";}\n"

@@ -6,15 +6,16 @@ final class NFCController: NSObject, ObservableObject, NFCNDEFReaderSessionDeleg
     static var available: Bool { NFCNDEFReaderSession.readingAvailable }
     @Published private(set) var status = "Bereit"
     @Published private(set) var result: String?
+    @Published private(set) var verifiedWriteURL:URL?
     private var session:NFCNDEFReaderSession?
     private var writeURL:URL?
     private var ending=false
     func read(){start(nil)}
     func write(_ url:URL){start(url)}
-    func cancel(){session?.invalidate();session=nil;writeURL=nil;result=nil}
+    func cancel(){session?.invalidate();session=nil;writeURL=nil;result=nil;verifiedWriteURL=nil}
     private func start(_ url:URL?){
         guard Self.available, session==nil else {status="NFC nicht verfügbar oder bereits aktiv";return}
-        ending=false;result=nil;writeURL=url
+        ending=false;result=nil;verifiedWriteURL=nil;writeURL=url
         let s=NFCNDEFReaderSession(delegate:self, queue:DispatchQueue.main,invalidateAfterFirstRead:false)
         s.alertMessage=url == nil ? "NFC-Aufkleber an das iPhone halten":"Nur den eigenen leeren Aufkleber anhalten"
         session=s;s.begin()
@@ -94,7 +95,7 @@ final class NFCController: NSObject, ObservableObject, NFCNDEFReaderSessionDeleg
                     case .emptyReadOnly:self.finish(s,"NFC-Aufkleber leer, jedoch schreibgeschützt",ok:true)
                     case .readContent:
                         if let msg=message{self.receive([msg],s)}else{self.finish(s,"NDEF-Inhalt nicht eindeutig")}
-                    case .alreadyCorrect:self.finish(s,"Dieser Aufkleber ist bereits richtig beschriftet",ok:true)
+                    case .alreadyCorrect:self.verifiedWriteURL=url;self.finish(s,"Dieser Aufkleber ist bereits richtig beschriftet",ok:true)
                     case .refuse:
                         if observed == .unreadable{self.finish(s,self.diagnostic("Tag nicht eindeutig lesbar; nichts geschrieben",error))}
                         else{self.finish(s,"Fremder oder geschützter Tag – nichts geschrieben")}
@@ -107,7 +108,7 @@ final class NFCController: NSObject, ObservableObject, NFCNDEFReaderSessionDeleg
                             if let error=error{self.finish(s,self.diagnostic("NFC-Schreibvorgang fehlgeschlagen",error));return}
                             tag.readNDEF{check,error in
                                 guard self.session === s else{return}
-                                if error==nil,check?.records.count==1,check?.records.first?.wellKnownTypeURIPayload()==url{self.finish(s,"Eigener NFC geschrieben und geprüft",ok:true)}
+                                if error==nil,check?.records.count==1,check?.records.first?.wellKnownTypeURIPayload()==url{self.verifiedWriteURL=url;self.finish(s,"Eigener NFC geschrieben und geprüft",ok:true)}
                                 else{self.finish(s,self.diagnostic("Schreibkontrolle fehlgeschlagen; erneut lesen",error))}
                             }
                         }
