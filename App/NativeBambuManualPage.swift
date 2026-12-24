@@ -11,6 +11,9 @@ import SwiftUI
     @State private var selected:BambuManualSlot?
     @State private var inspection:BambuManualSlot?
     @State private var slotClearConfirmed=false
+    @State private var historicalConfirmed=false
+    @State private var replacementOriginalID:Int?
+    @State private var replacementConfirmed=false
     @State private var revision:Int?
     @State private var token:String?
     @State private var serverID:String?
@@ -19,11 +22,13 @@ import SwiftUI
     @State private var saving=false
     private var fresh:Bool{origin==model.origin && model.bambuManualFresh && !saving && !model.busy && !model.dataMutationBusy && !model.mutationBusy}
     private var current:BambuManualSlot?{model.currentBambuManual(spoolID)}
+    private var conflict:BambuManualSlot?{model.currentBambuManualConflict(spoolID)}
     private var verified:Bool {
         guard submitted,fresh,model.onlineBambuManualEdits.isEmpty,let sid=serverID,sid==model.verifiedServerID,let slot=selected else{return false}
         if action == .assign{return current?.slot==slot.slot}
         guard let state=model.bambuManual,let row=model.slots?.rows?.first(where:{$0.id==spoolID}),row.manualBambuSlot==nil else{return false}
-        let releaseStatuses=slot.slot=="A1" ? ["MANUAL_CONFIRM_REQUIRED","UNKNOWN_HOLD"]:["READY_MANUAL","UNKNOWN_HOLD"]
+        if let original=replacementOriginalID{return state.isV2 && state.slots.contains{$0.slot==slot.slot && $0.status=="PROTECTED_ORIGINAL" && $0.spoolID==original && $0.observedOriginalSpoolID==original}}
+        let releaseStatuses=slot.slot != "EXT" ? ["MANUAL_CONFIRM_REQUIRED","UNKNOWN_HOLD"]:["READY_MANUAL","UNKNOWN_HOLD"]
         return state.slots.contains{$0.slot==slot.slot && $0.spoolID==nil && releaseStatuses.contains($0.status)}
     }
     var body:some View {
@@ -32,7 +37,12 @@ import SwiftUI
             else if !model.onlineBambuManualEdits.isEmpty{recovery}
             else if verified{summary}
             else if submitted{pending}
-            else if let slot=selected{if slot.slot=="A1" && !slotClearConfirmed{confirmPhysicalSlotClear(slot)}else{confirmation(slot)}}
+            else if let slot=selected{
+                if slot.slot != "EXT" && !slotClearConfirmed{confirmPhysicalSlotClear(slot)}
+                else if model.bambuManual?.isV2==true && action == .assign && ["A2","A3","A4"].contains(slot.slot) && !historicalConfirmed{confirmHistoricalOriginal(slot)}
+                else if replacementOriginalID != nil && !replacementConfirmed{confirmReplacement(slot)}
+                else{confirmation(slot)}
+            }
             else if let slot=inspection {slotInfo(slot)}
             else {destinations}
             if saving || model.busy{ProgressView()}
@@ -47,6 +57,12 @@ import SwiftUI
             Text(location.display+" · manuell zugeordnet").font(.headline)
             big("Rolle entnommen – manuelle Zuordnung freigeben"){select(location,action:.release)}.disabled(!fresh || !model.canReleaseBambuManual(spoolID,slot:location.slot))
             Button("Rolle bleibt an diesem Platz"){dismiss()}.buttonStyle(.bordered).disabled(!fresh)
+        }else if let conflict=conflict {
+            Text(conflict.display+" · Konflikt mit manueller Rolle").font(.headline)
+            if let original=conflict.observedOriginalSpoolID,let s=model.stock.first(where:{$0.id==original}) {
+                Text("Tatsächlich erkanntes Original: "+s.hl+" · "+s.title).font(.caption)
+                big("Eigene Rolle entfernt – erkanntes Original bestätigen"){select(conflict,action:.release,replacement:original)}.disabled(!fresh || !model.canReplaceBambuOriginal(spoolID,slot:conflict.slot,originalID:original))
+            }else{Text("Original oder manuelle Rolle nicht eindeutig. Kein automatischer Wechsel möglich.").font(.caption).foregroundStyle(.orange)}
         }else if let state=model.bambuManual,state.valid {
             let available=model.bambuTargets(spoolID)
             ScrollView{VStack(alignment:.leading,spacing:9){ForEach(state.slots){slot in
@@ -58,7 +74,7 @@ import SwiftUI
         }else{Text("Manuelle Bambu-Zuordnung auf diesem Server noch nicht verfügbar. Original-RFID und nicht eindeutig freie Plätze bleiben geschützt.").font(.caption).foregroundStyle(.orange)}
         Button("Zurück zur Ortswahl",action:onBack).buttonStyle(.bordered)
     }}
-    private func select(_ slot:BambuManualSlot,action:BambuManualAction){guard fresh,let state=model.bambuManual,let sid=model.verifiedServerID else{return};selected=slot;revision=state.revision;token=state.snapshotToken;serverID=sid;self.action=action;submitted=false;slotClearConfirmed=false;inspection=nil}
+    private func select(_ slot:BambuManualSlot,action:BambuManualAction,replacement:Int?=nil){guard fresh,let state=model.bambuManual,let sid=model.verifiedServerID else{return};selected=slot;revision=state.revision;token=state.snapshotToken;serverID=sid;self.action=action;submitted=false;slotClearConfirmed=false;historicalConfirmed=false;replacementOriginalID=replacement;replacementConfirmed=false;inspection=nil}
     private func slotInfo(_ slot:BambuManualSlot)->some View {VStack(alignment:.leading,spacing:12){
         Text(slot.display).font(.title2.bold());Text(slot.statusText(fresh:fresh)).font(.headline)
         if slot.status=="PROTECTED_ORIGINAL" {
@@ -71,22 +87,54 @@ import SwiftUI
     }}
     private func confirmPhysicalSlotClear(_ slot:BambuManualSlot)->some View {VStack(alignment:.leading,spacing:14){
         Text(slot.display+" physisch freigeprüft?").font(.title2.bold())
-        Text(action == .assign ? "Die vorherige Rolle wurde vollständig entfernt. Ich habe den freien Platz selbst geprüft, bevor ich meine eigene Rolle einlege. Ein fehlendes RFID-Signal allein bedeutet nicht leer.":"Ich habe genau diesen Platz nach dem Entfernen meiner Rolle physisch frei geprüft. Der Server erkennt keinen eindeutigen Original-RFID und prüft das erneut.")
+        Text(replacementOriginalID != nil ? "Ich habe meine eigene Rolle vollständig entnommen und den Platz vor Einlegen des erkannten Originals physisch frei geprüft.":action == .assign ? "Die vorherige Rolle wurde vollständig entfernt. Ich habe den freien Platz selbst geprüft, bevor ich meine eigene Rolle einlege. Ein fehlendes RFID-Signal allein bedeutet nicht leer.":"Ich habe genau diesen Platz nach dem Entfernen meiner Rolle physisch frei geprüft. Der Server prüft das erneut.")
         big("Ja, Platz physisch frei geprüft"){slotClearConfirmed=true}.disabled(!fresh || revision != model.bambuManual?.revision || token != model.bambuManual?.snapshotToken)
         Button("Zurück / erneut prüfen"){slotClearConfirmed=false;selected=nil}.buttonStyle(.bordered)
     }}
+    private func originalTitle(_ id:Int)->String {
+        if let item=model.stock.first(where:{$0.id==id}){return item.hl+" · "+item.title}
+        return "HL-"+String(format:"%06d",id)
+    }
+    private func confirmHistoricalOriginal(_ slot:BambuManualSlot)->some View {VStack(alignment:.leading,spacing:14){
+        Text("Historische Originalrolle nicht mehr im Platz?").font(.title2.bold())
+        if let id=slot.historicalOriginalSpoolID {
+            Text(originalTitle(id)).font(.headline)
+            Text("Dieser historische Original-RFID gehörte früher zu diesem AMS-Platz. Bestätige, dass genau diese Originalrolle dort nicht mehr physisch steckt. Ihr Bestand bleibt bestehen.")
+            big("Ja, historische Originalrolle ist nicht dort"){historicalConfirmed=true}.disabled(!fresh || revision != model.bambuManual?.revision || token != model.bambuManual?.snapshotToken)
+        }else{Text("Historische Identität fehlt. Vorgang nicht fortsetzen.").font(.caption).foregroundStyle(.orange)}
+        Button("Zurück / erneut prüfen"){selected=nil;historicalConfirmed=false;slotClearConfirmed=false}.buttonStyle(.bordered)
+    }}
+    private func confirmReplacement(_ slot:BambuManualSlot)->some View {VStack(alignment:.leading,spacing:14){
+        Text("Ist genau dieses Original eingelegt?").font(.title2.bold())
+        if let id=replacementOriginalID,let original=model.stock.first(where:{$0.id==id}) {
+            Text(original.hl+" · "+original.title).font(.headline);MaterialColorSwatches(colors:original.filament?.colors ?? [],vendor:original.filament?.vendor?.name)
+            Text("Die eigene Rolle ist entfernt. Dieses echte, vom Server aktuell eindeutig erkannte Original befindet sich jetzt physisch in "+slot.display+". Keine RFID-Daten ändern.")
+            big("Ja, dieses erkannte Original bestätigt"){replacementConfirmed=true}.disabled(!fresh || !model.canReplaceBambuOriginal(spoolID,slot:slot.slot,originalID:id) || revision != model.bambuManual?.revision || token != model.bambuManual?.snapshotToken)
+        }else{Text("Originalrolle nicht eindeutig im Bestand.").font(.caption).foregroundStyle(.orange)}
+        Button("Zurück / erneut prüfen"){selected=nil;replacementOriginalID=nil;replacementConfirmed=false;slotClearConfirmed=false}.buttonStyle(.bordered)
+    }}
     private func confirmation(_ slot:BambuManualSlot)->some View {VStack(alignment:.leading,spacing:14){
-        Text(action == .assign ? "Eigene Rolle jetzt dort eingelegt?":"Eigene Rolle wirklich entnommen?").font(.title2.bold())
+        Text(replacementOriginalID != nil ? "Wechsel zentral abschließen?":action == .assign ? "Eigene Rolle jetzt dort eingelegt?":"Eigene Rolle wirklich entnommen?").font(.title2.bold())
         Text(slot.display).font(.headline)
         Text(action == .assign ? "Genau diese physisch vorhandene eigene Rolle ohne Original-RFID liegt jetzt an diesem Platz. Kein anderer Träger ist dort eingelegt.":"Genau diese eigene Rolle ohne Original-RFID wurde physisch entnommen. Die vorhandene Rolle und ihr Restgewicht bleiben im Bestand.")
         big(action == .assign ? "Ja, manuell zuordnen":"Ja, manuell freigeben"){
             guard fresh,let r=revision,let t=token,serverID==model.verifiedServerID else{return};saving=true
-            Task{await model.saveBambuPlacement(spoolID:spoolID,slot:slot.slot,action:action,revision:r,token:t,confirmed:true,slotClearConfirmed:slot.slot=="A1" && slotClearConfirmed);saving=false;submitted=true}
-        }.disabled(!fresh || revision != model.bambuManual?.revision || token != model.bambuManual?.snapshotToken || serverID != model.verifiedServerID || (action == .assign ? !model.bambuTargets(spoolID).contains(slot):!model.canReleaseBambuManual(spoolID,slot:slot.slot)))
+            Task{await model.saveBambuPlacement(spoolID:spoolID,slot:slot.slot,action:action,revision:r,token:t,confirmed:true,slotClearConfirmed:slot.slot != "EXT" && slotClearConfirmed,historicalConfirmed:historicalConfirmed,replacementOriginalID:replacementOriginalID,replacementConfirmed:replacementConfirmed);saving=false;submitted=true}
+        }.disabled(!canConfirm(slot))
         Button("Zurück / erneut prüfen"){selected=nil;submitted=false;slotClearConfirmed=false}.buttonStyle(.bordered).disabled(saving)
     }}
+    private func canConfirm(_ slot:BambuManualSlot)->Bool {
+        guard fresh,revision==model.bambuManual?.revision,token==model.bambuManual?.snapshotToken,serverID==model.verifiedServerID else{return false}
+        if slot.slot != "EXT" && !slotClearConfirmed{return false}
+        if action == .assign {
+            if model.bambuManual?.isV2==true && ["A2","A3","A4"].contains(slot.slot) && !historicalConfirmed{return false}
+            return model.bambuTargets(spoolID).contains(slot)
+        }
+        if let original=replacementOriginalID{return replacementConfirmed && model.canReplaceBambuOriginal(spoolID,slot:slot.slot,originalID:original)}
+        return model.canReleaseBambuManual(spoolID,slot:slot.slot)
+    }
     private var summary:some View {VStack(alignment:.leading,spacing:14){
-        Label(action == .assign ? "Manuelle Zuordnung bestätigt":"Manuelle Zuordnung freigegeben",systemImage:"checkmark.circle.fill").font(.title2.bold()).foregroundStyle(.green)
+        Label(replacementOriginalID != nil ? "Eigene Rolle freigegeben · Original erkannt":action == .assign ? "Manuelle Zuordnung bestätigt":"Manuelle Zuordnung freigegeben",systemImage:"checkmark.circle.fill").font(.title2.bold()).foregroundStyle(.green)
         if let s=selected {Text(s.display).font(.headline)}
         Text("Nur zentral gespeichert und rückgelesen. Keine native AMS-Erkennung, kein Druckerbefehl; Gewicht unverändert.").font(.caption)
         if action == .release{big("Neuen Standort wählen",action:onRelease)}else{big("Fertig"){dismiss()}}

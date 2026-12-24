@@ -200,6 +200,9 @@ private struct NativePlacementPage:View {
             Text("Aktuell: "+slot.display).font(.headline)
             big("Sie bleibt in diesem Kopf"){desiredSlot=slot.slot}.disabled(!fresh)
             Button("Rolle entnommen – Platz freigeben"){select(slot)}.buttonStyle(.bordered).disabled(!fresh)
+        }else if let conflict=model.currentBambuManualConflict(spoolID){
+            Text("Aktuell: "+conflict.display+" · Wechselkonflikt").font(.headline).foregroundStyle(.orange)
+            big("Erkanntes Original / eigene Rolle prüfen"){showReadOnly=true}
         }else if let manual=model.currentBambuManual(spoolID){
             Text("Aktuell: "+manual.display+" · manuell zentral").font(.headline)
             big("Manuelle Bambu-Zuordnung prüfen / freigeben"){showReadOnly=true}

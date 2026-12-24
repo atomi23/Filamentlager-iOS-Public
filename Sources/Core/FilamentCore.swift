@@ -791,7 +791,15 @@ public extension LANClient {
 
 public extension LANClient {
     func bambuManualState() async throws->BambuManualState {
-        let state=try await get("/slots/bambu-manual/api/state",as:BambuManualState.self);guard state.valid else{throw APIError.invalidData};return state
+        let v2=endpoint.url("/slots/bambu-manual/api/v2/state")
+        var request=URLRequest(url:v2);request.httpMethod="GET";request.setValue("application/json",forHTTPHeaderField:"Accept")
+        let pair=try await session.data(for:request)
+        guard let http=pair.1 as? HTTPURLResponse,let final=http.url,endpoint.owns(final),pair.0.count<=12*1024*1024 else{throw APIError.badResponse}
+        if http.statusCode==404 {
+            let legacy=try await get("/slots/bambu-manual/api/state",as:BambuManualState.self);guard legacy.valid,!legacy.isV2 else{throw APIError.invalidData};return legacy
+        }
+        guard http.statusCode==200 else{throw APIError.badResponse}
+        let state=try JSONDecoder().decode(BambuManualState.self,from:pair.0);guard state.valid,state.isV2 else{throw APIError.invalidData};return state
     }
     func saveBambuManual(_ operation:BambuManualOperation) async throws->BambuManualReceipt {
         let req=try operation.request(endpoint:endpoint),pair=try await session.data(for:req)

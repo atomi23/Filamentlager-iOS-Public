@@ -100,11 +100,14 @@ import Combine
         }
     }
     private func location(_ spool:Spool)->some View {
-        let hits=(model.slots?.slots ?? []).filter{$0.spoolID==spool.id}
+        let hits=(model.slots?.slots ?? []).filter{$0.spoolID==spool.id && (!model.dynamicBambuProjection || $0.printerID==1)}
         let value:String
-        if let manual=model.currentBambuManual(spool.id) {value=manual.display+" · manuell zentral erfasst (keine AMS-Erkennung)"}
+        if let conflict=model.currentBambuManualConflict(spool.id){value=conflict.display+" · manuelle Rolle im Wechselkonflikt"}
+        else if let original=model.currentObservedOriginal(spool.id){value=original.display+" · "+(original.status=="CONFLICT_HOLD" ? "Original erkannt, Wechsel offen":original.statusText(fresh:model.bambuManualFresh))}
+        else if let manual=model.currentBambuManual(spool.id) {value=manual.display+" · manuell zentral erfasst (keine AMS-Erkennung)"}
         else if hits.count==1,let slot=hits.first {value=(slot.printerID != 1 && ["A1","A2","A3","A4"].contains(slot.slot) ? "Bambu AMS "+slot.slot:slot.display)+(slot.status=="LOCAL_CONFIRMED" && model.slots?.errors==[] ? " · zentral bestätigt":" · gemeldet / beobachtet")}
         else if hits.count>1{value="mehrere Meldungen – nicht eindeutig"}
+        else if model.dynamicBambuProjection && model.slots?.rows?.contains(where:{$0.id==spool.id && ($0.rfidProtected || $0.nativeBambuTagged==true)})==true{value="Original derzeit keinem AMS-Platz eindeutig zugeordnet"}
         else{value=spool.location ?? "unbekannt"}
         return Text("Standort: "+value).font(.headline)
     }

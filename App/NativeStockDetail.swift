@@ -58,10 +58,13 @@ private enum StockDetailAction:Identifiable {
     }
     private func location(_ s:Spool)->some View {VStack(alignment:.leading,spacing:6){
         Text("Standort & Zuordnung").font(.headline)
-        let hits=(model.slots?.slots ?? []).filter{$0.spoolID==s.id}
-        if let manual=model.currentBambuManual(s.id){Text(manual.display+" · manuell zentral, keine native AMS-Erkennung")}
+        let hits=(model.slots?.slots ?? []).filter{$0.spoolID==s.id && (!model.dynamicBambuProjection || $0.printerID==1)}
+        if let conflict=model.currentBambuManualConflict(s.id){Text(conflict.display+" · manuelle Rolle im Wechselkonflikt").foregroundStyle(.orange)}
+        else if let original=model.currentObservedOriginal(s.id){Text(original.display+" · "+(original.status=="CONFLICT_HOLD" ? "Original erkannt, Wechsel offen":original.statusText(fresh:model.bambuManualFresh)))}
+        else if let manual=model.currentBambuManual(s.id){Text(manual.display+" · manuell zentral, keine native AMS-Erkennung")}
         else if hits.count==1,let slot=hits.first{Text(slot.display+(slot.status=="LOCAL_CONFIRMED" && model.slots?.errors==[] ? " · zentral bestätigt":" · gemeldet / beobachtet"))}
         else if hits.count>1 || row?.manualBambuSlot != nil || row?.localManualSlot != nil{Text("Druckerplatz-Meldung nicht eindeutig; nicht als freie Lagerrolle behandeln.").foregroundStyle(.orange)}
+        else if model.dynamicBambuProjection && protectedOriginal{Text("Original derzeit in keinem AMS-Platz eindeutig erkannt.").foregroundStyle(.secondary)}
         else{Text(s.location ?? "Standort unbekannt")}
         if let row=row,row.localManualSlot != nil || row.manualBambuSlot != nil {Text("Vor dem Umsetzen den bisherigen Platz physisch freigeben.").font(.caption).foregroundStyle(.secondary)}
         if protectedOriginal{Label("Geschützter Original-RFID",systemImage:"lock.fill").font(.caption)}

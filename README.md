@@ -106,3 +106,6 @@ Bestandskarte vollständig antippbar: eine Rollendetailansicht mit Hersteller, M
 
 ### 0.1.13 (Build 14)
 Alle AMS-Plätze sind sichtbar und können zur Statusanzeige geöffnet werden. Aktuell erkanntes Original bleibt geschützt; nach Rollenwechsel neu prüfen. A1 nur bei frischer, expliziter Serverfreigabe MANUAL_CONFIRM_REQUIRED und separater Bestätigung des tatsächlich freien Platzes sowie der eigenen Rolle. EXT unveränderte Bestätigung; fehlende oder widersprüchliche Daten bleiben gesperrt. Kein RFID-/AMS-/Gewichts-/Verbrauchsschreiben.
+
+### 0.1.14 (Build 15)
+Dynamische AMS-Plätze über versionierten v2-Vertrag; v1 A1/EXT nur bei echter GET-404-Fallback. Aktuell erkanntes Original hat Vorrang vor altem Platzverlauf. Manuelle eigene Rolle erst nach frischer Freigabe und physischer Prüfung, A2–A4 zusätzlich historische Originalrolle explizit nicht mehr dort. Beim tatsächlichen Wechsel zurück zu einem eindeutig erkannten Original separate Bestätigung der entnommenen eigenen Rolle und exakt erkannten Original-ID, danach Server-Readback; keine automatische Verdrängung, kein RFID-/AMS-/Gewichts-/Verbrauchsschreiben.
