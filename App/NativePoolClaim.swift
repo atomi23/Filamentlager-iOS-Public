@@ -26,7 +26,7 @@ struct NativePoolClaim:View {
     @State private var photoBytes:Data?
     @State private var readingPhoto=false
     @State private var photoStatus=""
-    @State private var enrollment:EnrollmentInput?
+    @State private var enrollment:IntakeWizardInput?
     @State private var linkedDraftID:UUID?
     private var bound:Carrier? {model.carriers?.carriers.first(where:{$0.id==input.hc})}
     private var available:[Spool] {model.stock.filter{model.eligiblePoolSpool($0.id) && (search.isEmpty || $0.hl.localizedCaseInsensitiveContains(search) || $0.title.localizedCaseInsensitiveContains(search))}}
@@ -46,7 +46,7 @@ struct NativePoolClaim:View {
         .sheet(item:$setup){value in NativeCarrierSetup(model:model,nfc:nfc,input:value)}
         .sheet(item:$locationEditor){value in NativeMobileEditor(model:model,nfc:nfc,input:value)}
         .sheet(isPresented:$camera,onDismiss:{if let bytes=photoBytes{photoBytes=nil;processPhoto(bytes)}}){ManufacturerPhotoCamera{data in photoBytes=data;camera=false}}
-        .sheet(item:$enrollment,onDismiss:resumeAfterEnrollment){value in NativeEnrollmentEditor(model:model,input:value)}
+        .sheet(item:$enrollment,onDismiss:resumeAfterEnrollment){value in NativeIntakeWizard(model:model,input:value,onVerified:{_ in enrollment=nil})}
         .onChange(of:photo){item in if let item=item{Task{if let data=try? await item.loadTransferable(type:Data.self){processPhoto(data)}}}}
         .confirmationDialog("Genau diese Rolle mit diesem QR verbinden?",isPresented:$confirming,titleVisibility:.visible){
             Button("Physische Zuordnung bestätigen"){
@@ -84,15 +84,15 @@ struct NativePoolClaim:View {
                 guard input.origin==model.origin else{return}
                 let facts=LabelFacts.parse(text);var draft=model.makeEnrollmentDraft(facts:facts);draft.form = .spool
                 photoStatus="Etikett erkannt. Passendes Produkt wählen oder neues Produkt mit bestätigten Daten erfassen."
-                openEnrollment(draft)
+                openEnrollment(draft,photoAlreadyCaptured:true)
             }catch{photoStatus="Etikett konnte nicht gelesen werden. Nochmals fotografieren oder bekannte Rolle auswählen."}
         }
     }
-    private func openEnrollment(_ source:EnrollmentDraft){
+    private func openEnrollment(_ source:EnrollmentDraft,photoAlreadyCaptured:Bool=false){
         guard let key=draftLinkKey else{return}
         var draft=source;draft.form = .spool;linkedDraftID=draft.draftID
         UserDefaults.standard.set(draft.draftID.uuidString,forKey:key)
-        enrollment=EnrollmentInput(draft:draft,guided:true)
+        enrollment=IntakeWizardInput(origin:input.origin,draft:draft,photoAlreadyCaptured:photoAlreadyCaptured,forceSpool:true)
     }
     private func resumeAfterEnrollment(){
         guard let expected=linkedDraftID,let result=model.verifiedEnrollmentResult,result.draftID==expected,
@@ -136,7 +136,7 @@ struct NativePoolClaim:View {
 }
 
 
-private struct ManufacturerPhotoCamera:UIViewControllerRepresentable {
+struct ManufacturerPhotoCamera:UIViewControllerRepresentable {
     let onPhoto:(Data?)->Void
     func makeCoordinator()->Coordinator{Coordinator(onPhoto:onPhoto)}
     func makeUIViewController(context:Context)->UIImagePickerController {

@@ -33,10 +33,14 @@ public struct NewProductOperation:Codable,Equatable {
         case operationID="operation_id",serverID="server_id",catalogIdentity="catalog_identity",confirmedNewPhysical="confirmed_new_physical",confirmedProductFacts="confirmed_product_facts",confirmedCreateVendor="confirmed_create_vendor",colorHex="color_hex",confirmedLabelNetGrams="confirmed_label_net_grams",articleNumber="article_number",manufacturerSerial="manufacturer_serial";case vendor,name,material,diameter,density,form,location
     }
     public static func make(preflight:NewProductPreflight,draft:EnrollmentDraft,productConfirmed:Bool,physicalConfirmed:Bool,createVendor:Bool)->NewProductOperation? {
-        guard preflight.valid,productConfirmed,physicalConfirmed,draft.missingFacts.isEmpty,let vendor=draft.vendor,let color=draft.color,
+        guard preflight.valid else{return nil}
+        return makeConfirmedDraft(serverID:preflight.serverID,catalogIdentity:preflight.catalogIdentity,draft:draft,productConfirmed:productConfirmed,physicalConfirmed:physicalConfirmed,createVendor:createVendor)
+    }
+    static func makeConfirmedDraft(serverID:String,catalogIdentity:String,draft:EnrollmentDraft,productConfirmed:Bool,physicalConfirmed:Bool,createVendor:Bool)->NewProductOperation? {
+        guard productConfirmed,physicalConfirmed,draft.missingFacts.isEmpty,let vendor=draft.vendor,let color=draft.color,
               let diameter=Double((draft.diameterText ?? "").replacingOccurrences(of:",",with:".")),let density=Double((draft.densityText ?? "").replacingOccurrences(of:",",with:".")),
               let net=Double(draft.labelNet.replacingOccurrences(of:",",with:".")),let form=draft.form else{return nil}
-        let op=NewProductOperation(operationID:UUID().uuidString.lowercased(),serverID:preflight.serverID,catalogIdentity:preflight.catalogIdentity,confirmedNewPhysical:true,confirmedProductFacts:true,confirmedCreateVendor:createVendor,vendor:vendor.trimmingCharacters(in:.whitespacesAndNewlines),name:draft.name.trimmingCharacters(in:.whitespacesAndNewlines),material:draft.material.trimmingCharacters(in:.whitespacesAndNewlines),colorHex:color.hex,diameter:diameter,density:density,confirmedLabelNetGrams:net,form:form,articleNumber:draft.code.isEmpty ? nil:draft.code,manufacturerSerial:draft.serial.isEmpty ? nil:draft.serial,location:draft.location.isEmpty ? nil:draft.location)
+        let op=NewProductOperation(operationID:UUID().uuidString.lowercased(),serverID:serverID,catalogIdentity:catalogIdentity,confirmedNewPhysical:true,confirmedProductFacts:true,confirmedCreateVendor:createVendor,vendor:vendor.trimmingCharacters(in:.whitespacesAndNewlines),name:draft.name.trimmingCharacters(in:.whitespacesAndNewlines),material:draft.material.trimmingCharacters(in:.whitespacesAndNewlines),colorHex:color.hex,diameter:diameter,density:density,confirmedLabelNetGrams:net,form:form,articleNumber:draft.code.isEmpty ? nil:draft.code,manufacturerSerial:draft.serial.isEmpty ? nil:draft.serial,location:draft.location.isEmpty ? nil:draft.location)
         return op.valid ? op:nil
     }
     private static func validText(_ string:String)->Bool {

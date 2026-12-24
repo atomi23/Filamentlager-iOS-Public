@@ -162,7 +162,7 @@ import Combine
     }
     var onlinePoolEdits:[PendingPool] {(offline.poolEdits ?? []).filter{$0.origin==origin}}
     private var poolReady:Bool {
-        refillReady && onlinePoolEdits.isEmpty && onlineEnrollments.isEmpty && onlineNewProductEdits.isEmpty && carriers?.poolAvailable==true
+        refillReady && onlinePoolEdits.isEmpty && onlineEnrollments.isEmpty && onlineNewProductEdits.isEmpty && onlineV5Edits.isEmpty && carriers?.poolAvailable==true
     }
     var canReservePool:Bool {poolReady && carriers?.labelPoolCapability?.canReserve==true}
     func eligiblePoolSpool(_ id:Int)->Bool {
@@ -352,7 +352,7 @@ import Combine
         return draft
     }
     func makeEnrollmentDraft(code:String="",facts:LabelFacts?=nil)->EnrollmentDraft {
-        EnrollmentDraft(origin:origin,serverID:baseline?.inventory.serverID,code:code.isEmpty ? (facts?.articleCode ?? ""):code,name:facts?.name ?? "",material:facts?.material ?? "",labelNet:facts?.netGrams.map{String($0)} ?? "",diameterText:facts?.diameter.map{String($0)})
+        EnrollmentDraft(origin:origin,serverID:baseline?.inventory.serverID,code:code.isEmpty ? (facts?.articleCode ?? ""):code,name:facts?.name ?? "",material:facts?.material ?? "",labelNet:facts?.netGrams.map{String($0)} ?? "",vendor:facts?.vendor,diameterText:facts?.diameter.map{String($0)},densityText:facts?.density.map{String($0)})
     }
     func saveEnrollmentDraft(_ draft:EnrollmentDraft)->Bool {
         guard storageReady,draft.origin==origin,!origin.isEmpty,
@@ -412,10 +412,64 @@ import Combine
             guard generation==g,value.serverID==sid else{return nil};return value
         }catch{mobileStatus="Produktaufnahme nicht online verfügbar: "+error.localizedDescription;return nil}
     }
+    var onlineV5Edits:[PendingV5] {(offline.v5Edits ?? []).filter{$0.origin==origin}}
+    func loadV5Preflight() async->V5Preflight? {
+        guard newProductReady,onlineV5Edits.isEmpty,let sid=verifiedServerID,let ep=endpoint else{return nil}
+        let g=generation
+        do{let result=try await LANClient(ep).intakeV5Preflight();guard generation==g,result.serverID==sid else{return nil};return result}
+        catch{mobileStatus="Aufnahme mit Restmengen-/Dichteherkunft auf diesem Server noch nicht freigegeben.";return nil}
+    }
+    func saveV5(preflight:V5Preflight,draft:EnrollmentDraft,productConfirmed:Bool,physicalConfirmed:Bool,createVendor:Bool) async {
+        guard newProductReady,onlineV5Edits.isEmpty,draft.origin==origin,verifiedServerID==preflight.serverID,
+              let op=V5Operation.make(preflight:preflight,draft:draft,productConfirmed:productConfirmed,physicalConfirmed:physicalConfirmed,createVendor:createVendor) else{mobileStatus="Neue Rolle oder Herkunft der Angaben nicht vollständig bestätigt.";return}
+        let job=PendingV5(origin:origin,draftID:draft.draftID,operation:op,status:.uncertain,message:"Aufnahme noch nicht bestätigt.")
+        var next=offline;next.v5Edits=(next.v5Edits ?? [])+[job];var drafts=next.enrollmentDrafts ?? [:];drafts[origin]=draft;next.enrollmentDrafts=drafts
+        guard persist(next) else{return};await submitV5(job)
+    }
+    func retryV5(_ job:PendingV5) async {
+        guard !busy,!mutationBusy,!dataMutationBusy,job.status == .uncertain else{return};await submitV5(job)
+    }
+    private func submitV5(_ job:PendingV5) async {
+        guard foreground,job.origin==origin,verifiedServerID==job.operation.serverID,let ep=endpoint,!mutationBusy,!dataMutationBusy else{mobileStatus="Aufnahme offen: erst denselben Server bestätigen.";return}
+        dataMutationBusy=true;let g=generation
+        defer{dataMutationBusy=false}
+        do {
+            let receipt=try await LANClient(ep).enrollV5(job.operation)
+            guard generation==g else{return}
+            if receipt.matches(job.operation),let id=receipt.spoolID {
+                await refresh(allowReplay:false)
+                guard generation==g,origin==job.origin,verifiedServerID==job.operation.serverID,lastSync != nil,v5Readback(receipt,operation:job.operation,id:id) else{mobileStatus="Aufnahme bestätigt, Herkunft oder Restmenge noch nicht exakt zurückgelesen. Original-ID bleibt offen.";return}
+                var next=offline;next.v5Edits=(next.v5Edits ?? []).filter{$0.id != job.id}
+                if next.enrollmentDrafts?[job.origin]?.draftID==job.draftID{next.enrollmentDrafts?.removeValue(forKey:job.origin)}
+                if persist(next){verifiedEnrollmentResult=VerifiedEnrollmentResult(origin:job.origin,serverID:job.operation.serverID,draftID:job.draftID,spoolID:id);mobileStatus="Rolle und Herkunft exakt aufgenommen: "+(receipt.spoolReference ?? "#\(id)")}
+            }else if receipt.operationID==job.id,receipt.status=="CONFLICT" || receipt.status=="INVALID" {
+                var next=offline;var jobs=next.v5Edits ?? [];guard let index=jobs.firstIndex(where:{$0.id==job.id}) else{return}
+                jobs[index].status = .conflict;jobs[index].message=receipt.reason ?? "Server hat Aufnahme abgelehnt.";next.v5Edits=jobs;_ = persist(next);mobileStatus=jobs[index].message ?? "Aufnahme-Konflikt"
+            }else{mobileStatus="Aufnahmeantwort ungeklärt; keine neue ID."}
+        }catch{mobileStatus="Aufnahmeantwort ungeklärt; nur denselben Originalvorgang online erneut prüfen."}
+    }
+    private func v5Readback(_ receipt:V5Receipt,operation op:V5Operation,id:Int)->Bool {
+        let base=op.base
+        guard let spool=stock.first(where:{$0.id==id}),let f=spool.filament,f.id==receipt.productID,f.vendor?.id==receipt.vendorID,
+              f.vendor?.name?.caseInsensitiveCompare(base.vendor) == .orderedSame,f.name?.caseInsensitiveCompare(base.name) == .orderedSame,
+              f.material?.caseInsensitiveCompare(base.material) == .orderedSame,let d=f.diameter,let density=f.density,
+              abs(d-base.diameter)<0.000001,abs(density-base.density)<0.000001 else{return false}
+        guard let color=f.colors.first,f.colors.count==1,color.alpha==255,String(color.hex.prefix(6))==base.colorHex,
+              f.articleNumber==base.articleNumber,spool.articleNumber==base.articleNumber,spool.extra?.decodedSerial==base.manufacturerSerial,
+              spool.initialWeight==receipt.initialWeight,spool.remainingWeight==op.remainingGrams,let used=spool.usedWeight,abs(used-(base.confirmedLabelNetGrams-op.remainingGrams))<0.000001 else{return false}
+        let expectedCondition=op.condition == .sealed ? "Neu":(op.remainingGrams==0 ? "Leer":"Angebrochen")
+        guard f.extra?.decodedDensityProvenance==op.densityProvenance.rawValue,spool.extra?.decodedRemainingProvenance==op.remainingProvenance.rawValue,spool.extra?.decodedCondition==expectedCondition else{return false}
+        let expectedForm=base.form == .spool ? "complete":"refill"
+        return slots?.rows?.contains(where:{$0.id==id && $0.packageForm==expectedForm})==true && baseline?.inventory.rows.contains(where:{$0.spoolID==id && $0.rowIdentity==receipt.rowIdentity})==true
+    }
+    func discardV5Conflict(_ job:PendingV5){
+        guard !dataMutationBusy,job.origin==origin,job.status == .conflict else{return}
+        var next=offline;next.v5Edits=(next.v5Edits ?? []).filter{$0.id != job.id};_ = persist(next)
+    }
     var onlineNewProductEdits:[PendingNewProduct] {(offline.newProductEdits ?? []).filter{$0.origin==origin}}
     private var newProductReady:Bool {
         storageReady && verifiedServerID != nil && !busy && !mutationBusy && !dataMutationBusy &&
-        onlineEnrollmentJobsEmpty && onlineNewProductEdits.isEmpty && onlineCarrierEdits.isEmpty && onlineRefillEdits.isEmpty && onlinePoolEdits.isEmpty && onlineProductEdits.isEmpty && pending==nil
+        onlineEnrollmentJobsEmpty && onlineNewProductEdits.isEmpty && onlineV5Edits.isEmpty && onlineCarrierEdits.isEmpty && onlineRefillEdits.isEmpty && onlinePoolEdits.isEmpty && onlineProductEdits.isEmpty && pending==nil
     }
     private var onlineEnrollmentJobsEmpty:Bool {onlineEnrollments.isEmpty}
     func loadNewProductPreflight() async->NewProductPreflight? {
@@ -472,7 +526,7 @@ import Combine
     }
     func saveEnrollment(product:EnrollmentProduct,draft:EnrollmentDraft,confirmed:Bool) async {
         guard storageReady,!busy,!mutationBusy,!dataMutationBusy,draft.origin==origin,verifiedServerID==product.serverID,
-              onlineCarrierEdits.isEmpty,onlineRefillEdits.isEmpty,onlineProductEdits.isEmpty,onlineNewProductEdits.isEmpty,
+              onlineCarrierEdits.isEmpty,onlineRefillEdits.isEmpty,onlineProductEdits.isEmpty,onlineNewProductEdits.isEmpty,onlineV5Edits.isEmpty,
               !(offline.enrollmentEdits ?? []).contains(where:{$0.origin==origin && $0.operation.productID==product.productID}),
               let net=Double(draft.labelNet.replacingOccurrences(of:",",with:".")),let form=draft.form,
               let op=EnrollmentOperation.make(product:product,confirmed:confirmed,labelNet:net,form:form,article:draft.code.isEmpty ? nil:draft.code,serial:draft.serial.isEmpty ? nil:draft.serial,location:draft.location.isEmpty ? nil:draft.location) else{mobileStatus="Neue Rolle nicht eindeutig bestätigt. Produkt, Packungsart, Nettogewicht und bestehende Rollen prüfen.";return}
@@ -595,7 +649,7 @@ import Combine
         return true
     }
     func remove(_ v: String) {
-        guard !mutationBusy,!dataMutationBusy,pendingByOrigin[v]==nil,offline.queued(origin:v).isEmpty,!(offline.productEdits ?? []).contains(where:{$0.origin==v}),!(offline.carrierEdits ?? []).contains(where:{$0.origin==v}),!(offline.refillEdits ?? []).contains(where:{$0.origin==v}),!(offline.enrollmentEdits ?? []).contains(where:{$0.origin==v}),!(offline.poolEdits ?? []).contains(where:{$0.origin==v}),!(offline.newProductEdits ?? []).contains(where:{$0.origin==v}) else{mutationStatus="Offenen Vorgang zuerst auflösen.";return}
+        guard !mutationBusy,!dataMutationBusy,pendingByOrigin[v]==nil,offline.queued(origin:v).isEmpty,!(offline.productEdits ?? []).contains(where:{$0.origin==v}),!(offline.carrierEdits ?? []).contains(where:{$0.origin==v}),!(offline.refillEdits ?? []).contains(where:{$0.origin==v}),!(offline.enrollmentEdits ?? []).contains(where:{$0.origin==v}),!(offline.poolEdits ?? []).contains(where:{$0.origin==v}),!(offline.newProductEdits ?? []).contains(where:{$0.origin==v}),!(offline.v5Edits ?? []).contains(where:{$0.origin==v}) else{mutationStatus="Offenen Vorgang zuerst auflösen.";return}
         var next=offline;next.snapshots.removeValue(forKey:v);next.baselines.removeValue(forKey:v);next.enrollmentDrafts?.removeValue(forKey:v)
         guard persist(next) else{mutationStatus="Lokalen Servercache nicht sicher entfernbar.";return}
         servers.removeAll{$0 == v}; UserDefaults.standard.set(servers, forKey:"servers"); serverNames.removeValue(forKey:v); UserDefaults.standard.set(serverNames,forKey:"serverNames")
@@ -695,10 +749,10 @@ struct MainView: View {
     @State private var packSetup:PackSetupInput?
     @State private var refillSetup:RefillSetupInput?
     @State private var refillRetry:PendingRefill?
-    @State private var enrollmentInput:EnrollmentInput?
     @State private var enrollmentRetry:PendingEnrollment?
     @State private var poolRetry:PendingPool?
     @State private var newProductRetry:PendingNewProduct?
+    @State private var v5Retry:PendingV5?
     @State private var productRetry:PendingProductEdit?
     @State private var carrierRetry:PendingCarrierEdit?
     @State private var confirmOnlineRetry=false
@@ -729,15 +783,16 @@ struct MainView: View {
         AnyView(
         AnyView(dialogView).confirmationDialog("Originalen Online-Vorgang erneut prüfen?",isPresented:$confirmOnlineRetry,titleVisibility:.visible){
             Button("Gleichen Vorgang senden"){
-                let prod=productRetry;let car=carrierRetry;let ref=refillRetry;let enroll=enrollmentRetry;let pool=poolRetry;let newProduct=newProductRetry;newProductRetry=nil;poolRetry=nil;productRetry=nil;carrierRetry=nil;refillRetry=nil;enrollmentRetry=nil
+                let prod=productRetry;let car=carrierRetry;let ref=refillRetry;let enroll=enrollmentRetry;let pool=poolRetry;let newProduct=newProductRetry;let v5=v5Retry;v5Retry=nil;newProductRetry=nil;poolRetry=nil;productRetry=nil;carrierRetry=nil;refillRetry=nil;enrollmentRetry=nil
                 if let prod=prod{Task{await model.retryProduct(prod)}}
                 if let car=car{Task{await model.retryCarrier(car)}}
                 if let ref=ref{Task{await model.retryRefill(ref)}}
                 if let enroll=enroll{Task{await model.retryEnrollment(enroll)}}
                 if let pool=pool{Task{await model.retryPool(pool)}}
                 if let newProduct=newProduct{Task{await model.retryNewProduct(newProduct)}}
+                if let v5=v5{Task{await model.retryV5(v5)}}
             }
-            Button("Abbrechen",role:.cancel){productRetry=nil;carrierRetry=nil;refillRetry=nil;enrollmentRetry=nil;poolRetry=nil;newProductRetry=nil}
+            Button("Abbrechen",role:.cancel){productRetry=nil;carrierRetry=nil;refillRetry=nil;enrollmentRetry=nil;poolRetry=nil;newProductRetry=nil;v5Retry=nil}
         }message:{Text("Nur bestätigen, wenn die ursprüngliche Produktänderung bzw. der physische Zustand weiterhin zutrifft. Exakt dieselbe Vorgangs-ID; kein neuer Vorgang.")}
         )
     }
@@ -783,7 +838,7 @@ struct MainView: View {
     }
     private var enrollmentSheetView:AnyView {
         AnyView(
-        AnyView(refillSheetView).sheet(item:$enrollmentInput){input in NativeEnrollmentEditor(model:model,input:input)}
+        AnyView(refillSheetView)
             .sheet(isPresented:$labelChooser){LabelInventoryChooser(model:model,nfc:nfc)}
             .sheet(isPresented:$batchLabels){NativeBatchLabels(model:model)}
         )
@@ -856,13 +911,14 @@ struct MainView: View {
             ScrollView {
                 VStack(alignment:.leading,spacing:14){
                     Text("Was möchtest du tun?").font(.title2.bold())
-                    homeAction("Neue Rolle aufnehmen",detail:"Freien QR oder Herstelleretikett erfassen",icon:"plus.circle.fill"){
+                    homeAction("Rolle erfassen",detail:"Zustand und Foto, dann Schritt für Schritt",icon:"plus.circle.fill"){
                         assignmentInput=AssignmentInput(origin:model.origin,intent:.newRoll)
                     }
                     homeAction("Rolle zuweisen / umsetzen",detail:"QR oder NFC lesen, dann Ort wählen",icon:"arrow.left.arrow.right.circle.fill"){
                         assignmentInput=AssignmentInput(origin:model.origin,intent:.placement)
                     }
                     homeAction("Etiketten drucken",detail:"A4-Bogen mit permanenten HC/RP-QRs",icon:"printer.fill"){batchLabels=true}
+                    homeAction("Bestand durchsuchen",detail:"Rollen, Farben und Restbestand",icon:"shippingbox"){selectedTab=0}
                     homeAction("Rolle scannen / anzeigen",detail:"Rolleninfo, Restbestand, NFC und QR",icon:"barcode.viewfinder"){selectedTab=1}
                     Text(model.status).font(.caption).foregroundStyle(.secondary)
                 }.padding()
@@ -936,18 +992,27 @@ struct MainView: View {
     }
 
     private var onlinePendingCount:Int {
-        let dataCount:Int=model.onlineEnrollments.count+model.onlineProductEdits.count+model.onlineNewProductEdits.count
+        let dataCount:Int=model.onlineEnrollments.count+model.onlineProductEdits.count+model.onlineNewProductEdits.count+model.onlineV5Edits.count
         let carrierCount:Int=model.onlineRefillEdits.count+model.onlineCarrierEdits.count+model.onlinePoolEdits.count
         return dataCount+carrierCount
     }
     private var pendingOnlineSection:some View {
         Section("Offene Online-Vorgänge · keine automatische Wiederholung"){
+            ForEach(model.onlineV5Edits){job in pendingV5Row(job)}
             ForEach(model.onlineNewProductEdits){job in pendingNewProductRow(job)}
             ForEach(model.onlinePoolEdits){job in pendingPoolRow(job)}
             ForEach(model.onlineEnrollments){job in pendingEnrollmentRow(job)}
             ForEach(model.onlineProductEdits){job in pendingProductRow(job)}
             ForEach(model.onlineRefillEdits){job in pendingRefillRow(job)}
             ForEach(model.onlineCarrierEdits){job in pendingCarrierRow(job)}
+        }
+    }
+    private func pendingV5Row(_ job:PendingV5)->some View {
+        VStack(alignment:.leading,spacing:4){
+            Text("Rollenaufnahme: "+job.operation.base.name).font(.headline)
+            Text(job.message ?? "Originalvorgang offen").font(.caption)
+            if job.status == .uncertain{Button("Originalvorgang prüfen"){v5Retry=job;confirmOnlineRetry=true}.buttonStyle(.borderless).disabled(model.verifiedServerID != job.operation.serverID || model.dataMutationBusy)}
+            else{Button("Konflikt verwerfen und neu prüfen",role:.destructive){model.discardV5Conflict(job)}.buttonStyle(.borderless)}
         }
     }
     private func pendingNewProductRow(_ job:PendingNewProduct)->some View {
@@ -1023,9 +1088,9 @@ struct MainView: View {
 
     private var enrollmentSection:some View {
         Section("Neue Rolle / Refill aufnehmen"){
-            Button("Neue physische Rolle erfassen"){enrollmentInput=EnrollmentInput(draft:model.makeEnrollmentDraft())}.disabled(model.endpoint==nil)
+            Button("Neue physische Rolle erfassen"){assignmentInput=AssignmentInput(origin:model.origin,intent:.newRoll)}.disabled(model.endpoint==nil)
             if let draft=model.savedEnrollmentDraft {
-                Button("Lokalen Entwurf fortsetzen"){enrollmentInput=EnrollmentInput(draft:draft)}
+                Button("Lokalen Entwurf fortsetzen"){assignmentInput=AssignmentInput(origin:model.origin,intent:.newRoll,intake:IntakeWizardInput(origin:model.origin,draft:draft))}
                 Button("Entwurf löschen",role:.destructive){model.dropEnrollmentDraft(draft)}
             }
         }
@@ -1067,7 +1132,7 @@ struct MainView: View {
             model.suggestions = []
         }
         factFields
-        Button("Neue Rolle mit Etikett erfassen"){enrollmentInput=EnrollmentInput(draft:model.makeEnrollmentDraft(facts:facts))}.disabled(model.endpoint==nil)
+        Button("Neue Rolle mit Etikett erfassen"){assignmentInput=AssignmentInput(origin:model.origin,intent:.newRoll,intake:IntakeWizardInput(origin:model.origin,draft:model.makeEnrollmentDraft(facts:facts),photoAlreadyCaptured:true))}.disabled(model.endpoint==nil)
         Button("Exakte Katalogvorschläge suchen") { Task { await model.catalog(facts) } }
             .disabled(facts.catalogKey == nil || model.endpoint == nil)
         Text(model.status).font(.caption)
@@ -1387,7 +1452,7 @@ struct MainView: View {
         return VStack(alignment:.leading){
             if matches.isEmpty{Text("Kein exakter Bestandstreffer. Foto des Produktetiketts auswählen oder online suchen.")}
             else{ForEach(matches){spoolRow($0)}}
-            Button("Neue physische Rolle erfassen"){enrollmentInput=EnrollmentInput(draft:model.makeEnrollmentDraft(code:code))}.disabled(model.endpoint==nil)
+            Button("Neue physische Rolle erfassen"){assignmentInput=AssignmentInput(origin:model.origin,intent:.newRoll,intake:IntakeWizardInput(origin:model.origin,draft:model.makeEnrollmentDraft(code:code)))}.disabled(model.endpoint==nil)
         }
     }
     @ViewBuilder private func carrierScanResult(_ id:String)->some View {

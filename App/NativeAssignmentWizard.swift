@@ -8,9 +8,10 @@ struct AssignmentInput:Identifiable {
     let intent:Intent
     var preferredSpoolID:Int?=nil
     var poolProof:PoolClaimInput?=nil
+    var intake:IntakeWizardInput?=nil
 }
 private enum AssignmentStage {
-    case scan, claim(PoolClaimInput), setup(CarrierSetupInput), location(Int), enrollment(EnrollmentInput)
+    case scan, claim(PoolClaimInput), setup(CarrierSetupInput), location(Int), intake(IntakeWizardInput), label(Int)
 }
 struct NativeAssignmentWizard:View {
     @ObservedObject var model:Lager
@@ -24,6 +25,8 @@ struct NativeAssignmentWizard:View {
             guard !started else{return};started=true
             if let proof=input.poolProof,proof.origin==model.origin{stage = .claim(proof)}
             else if let id=input.preferredSpoolID{routeToSpool(id)}
+            else if let intake=input.intake{stage = .intake(intake)}
+            else if input.intent == .newRoll{stage = .intake(IntakeWizardInput(origin:input.origin))}
         }
     }
     @ViewBuilder private var stageContent:some View {
@@ -32,7 +35,7 @@ struct NativeAssignmentWizard:View {
         }else{
             switch stage {
             case .scan:
-                AssignmentScanPage(model:model,nfc:nfc,intent:input.intent,onSpool:routeToSpool,onPool:{stage = .claim($0)},onNew:{stage = .enrollment(EnrollmentInput(draft:model.makeEnrollmentDraft(),guided:true))})
+                AssignmentScanPage(model:model,nfc:nfc,intent:input.intent,onSpool:routeToSpool,onPool:{stage = .claim($0)},onNew:{stage = .intake(IntakeWizardInput(origin:input.origin))})
             case .claim(let proof):
                 // Replaces the content of this one sheet rather than presenting another assignment sheet.
                 NativePoolClaim(model:model,nfc:nfc,input:proof,onContinueCarrier:{value in stage = .setup(value)})
@@ -40,8 +43,10 @@ struct NativeAssignmentWizard:View {
                 NativeCarrierSetup(model:model,nfc:nfc,input:carrier,onPlacement:{id in stage = .location(id)})
             case .location(let id):
                 NativePlacementPage(model:model,origin:input.origin,spoolID:id,onRescan:{nfc.cancel();stage = .scan})
-            case .enrollment(let enrollment):
-                NativeEnrollmentEditor(model:model,input:enrollment,onVerified:routeToSpool)
+            case .intake(let intake):
+                NativeIntakeWizard(model:model,input:intake,onVerified:{id in stage = .label(id)})
+            case .label(let id):
+                IntakeLabelPage(model:model,nfc:nfc,origin:input.origin,spoolID:id,onPool:{stage = .claim($0)},onSkip:{routeToSpool(id)})
             }
         }
     }
@@ -222,5 +227,37 @@ private struct NativePlacementPage:View {
             Text("Nur beobachtet bzw. geschützt. Hier keine neue AMS-/externe Zuordnung schreiben.").font(.caption)
             ForEach((model.slots?.slots ?? []).filter{$0.printerID != 1}){slot in if slot.spoolID==spoolID{Text(slot.display+" · gemeldet").font(.caption)}}
         }
+    }
+}
+
+
+private struct IntakeLabelPage:View {
+    @ObservedObject var model:Lager
+    @ObservedObject var nfc:NFCController
+    let origin:String
+    let spoolID:Int
+    let onPool:(PoolClaimInput)->Void
+    let onSkip:()->Void
+    @State private var camera=false
+    @State private var pending:String?
+    @State private var note=""
+    @Environment(\.dismiss) private var dismiss
+    var body:some View {
+        NavigationStack {
+            VStack(alignment:.leading,spacing:18){
+                Text("Etikett / NFC").font(.largeTitle.bold())
+                if let spool=model.stock.first(where:{$0.id==spoolID}){Text(spool.hl+" · "+spool.title).font(.headline)}
+                Text("Rolle ist bestätigt erfasst. Jetzt einen freien vorgedruckten HC-QR auf dieser Rolle scannen oder später etikettieren.")
+                Button("Freien HC-QR scannen"){pending=nil;camera=true}.buttonStyle(.borderedProminent).controlSize(.large).disabled(!model.eligiblePoolSpool(spoolID))
+                Button("Später etikettieren – Standort wählen",action:onSkip).buttonStyle(.bordered).controlSize(.large)
+                if !note.isEmpty{Text(note).font(.caption)}
+                Spacer()
+            }.padding(20).navigationTitle("Rolle erfassen").navigationBarTitleDisplayMode(.inline).toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){dismiss()}}}
+        }.sheet(isPresented:$camera,onDismiss:{if let raw=pending{pending=nil;resolve(raw)}}){CodeScanner{raw in pending=raw;camera=false}}
+    }
+    private func resolve(_ raw:String){
+        guard origin==model.origin,model.eligiblePoolSpool(spoolID),let ep=model.endpoint,case .carrier(let ref)=ep.classify(raw),
+              let row=model.carriers?.labelPool?.first(where:{$0.id==ref && $0.state=="reserved"}),let url=row.exactURL(ep),raw==url.absoluteString else{note="Kein freier exakter HC-QR dieses Servers. Bitte den vorgedruckten Etikettcode prüfen.";return}
+        onPool(PoolClaimInput(origin:origin,hc:ref,scannedURL:url,preferredSpoolID:spoolID))
     }
 }

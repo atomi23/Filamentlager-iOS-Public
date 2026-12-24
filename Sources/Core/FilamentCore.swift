@@ -69,6 +69,13 @@ public struct ServerEndpoint: Equatable {
 }
 
 public struct Vendor: Codable { public let name: String?;public let id:Int? }
+public struct FilamentProvenanceExtra:Codable {
+    public let densityProvenance:String?
+    enum CodingKeys:String,CodingKey{case densityProvenance="hl_density_provenance"}
+    public var decodedDensityProvenance:String? {
+        guard let value=densityProvenance else{return nil};return (try? JSONDecoder().decode(String.self,from:Data(value.utf8))) ?? value
+    }
+}
 public struct Filament: Codable {
     public let id: Int?
     public let name: String?
@@ -79,8 +86,9 @@ public struct Filament: Codable {
     public let multiColorHexes:String?
     public let diameter:Double?
     public let density:Double?
+    public let extra:FilamentProvenanceExtra?
     public var colors:[FilamentColor] {FilamentColor.read(single:colorHex,multi:multiColorHexes)}
-    enum CodingKeys: String, CodingKey { case id,name,vendor,material,diameter,density; case articleNumber="article_number",colorHex="color_hex",multiColorHexes="multi_color_hexes" }
+    enum CodingKeys: String, CodingKey { case id,name,vendor,material,diameter,density,extra; case articleNumber="article_number",colorHex="color_hex",multiColorHexes="multi_color_hexes" }
     public init(from decoder:Decoder)throws {
         let c=try decoder.container(keyedBy:CodingKeys.self)
         id=try c.decodeIfPresent(Int.self,forKey:.id)
@@ -89,6 +97,7 @@ public struct Filament: Codable {
         material=try c.decodeIfPresent(String.self,forKey:.material)
         diameter=try c.decodeIfPresent(Double.self,forKey:.diameter)
         density=try c.decodeIfPresent(Double.self,forKey:.density)
+        extra=try c.decodeIfPresent(FilamentProvenanceExtra.self,forKey:.extra)
         articleNumber=try c.decodeIfPresent(String.self,forKey:.articleNumber)
         colorHex=try? c.decode(String.self,forKey:.colorHex)
         // Keep invalid non-null multicolor data distinct from absence, so no guessed fallback is shown.
@@ -100,7 +109,12 @@ public struct Filament: Codable {
 public struct SpoolIdentityExtra:Codable {
     public let manufacturerSerial:String?
     public let packageForm:String?
-    enum CodingKeys:String,CodingKey{case manufacturerSerial="manufacturer_serial",packageForm="package_form"}
+    public let remainingProvenance:String?
+    public let condition:String?
+    enum CodingKeys:String,CodingKey{case manufacturerSerial="manufacturer_serial",packageForm="package_form",remainingProvenance="hl_remaining_provenance",condition="spool_condition"}
+    private func decoded(_ raw:String?)->String? {guard let raw=raw else{return nil};return (try? JSONDecoder().decode(String.self,from:Data(raw.utf8))) ?? raw}
+    public var decodedRemainingProvenance:String?{decoded(remainingProvenance)}
+    public var decodedCondition:String?{decoded(condition)}
     public var decodedSerial:String? {
         guard let raw=manufacturerSerial else{return nil}
         return (try? JSONDecoder().decode(String.self,from:Data(raw.utf8))) ?? raw
@@ -208,11 +222,23 @@ public struct LabelFacts: Equatable {
     public var diameter: Double?
     public var netGrams: Double?
     public var articleCode: String?
+    public var vendor:String?
+    public var density:Double?
     public var nozzleMin: Int?, nozzleMax: Int?, bedMin: Int?, bedMax: Int?
     public init() {}
     public static func parse(_ text: String) -> LabelFacts {
         var facts = LabelFacts()
         let lines = text.components(separatedBy: .newlines)
+        // Only explicitly named label fields; no brand/density guesses from packaging color or material.
+        let vendors=lines.compactMap{line->String? in
+            guard let match=captures(#"^(?:Hersteller|Manufacturer|Brand|Marke)\s*[:=]\s*(.{1,64})$"#,in:line.trimmingCharacters(in:.whitespacesAndNewlines)).first,match.count>1 else{return nil}
+            let value=match[1].trimmingCharacters(in:.whitespacesAndNewlines);return value.isEmpty ? nil:value
+        }
+        if Set(vendors).count==1{facts.vendor=vendors.first}
+        let densities=captures(#"(?:Dichte|Density)\s*[:=]\s*(\d+(?:[.,]\d+)?)\s*g\s*/\s*cm(?:3|³)"#,in:text).compactMap{match->Double? in
+            guard match.count>1,let value=number(match[1]),(0.1...30).contains(value) else{return nil};return value
+        }
+        if Set(densities).count==1{facts.density=densities.first}
         let materials = captures(#"(?<![A-Z0-9])(?:PLA\+|PLA|PETG|ABS|ASA|TPU(?:[- ](?:95A|85A))?|HIPS|PVA|PA(?:6|12)?|PC|PP)(?![A-Z0-9+])"#, in:text).compactMap{$0.first?.uppercased()}
         let unique = Set(materials)
         if unique.count == 1 { facts.material=materials.first }
@@ -727,5 +753,21 @@ public extension LANClient {
         if http.statusCode==200 && receipt.status=="APPLIED"{return receipt}
         if http.statusCode==409 && receipt.status=="CONFLICT"{return receipt}
         throw APIError.badResponse
+    }
+}
+
+public extension LANClient {
+    func intakeV5Preflight() async throws->V5Preflight {
+        let r=try await get("/mobile/api/v1/enroll/new-product-v5",as:V5Preflight.self);guard r.valid else{throw APIError.invalidData};return r
+    }
+    func enrollV5(_ op:V5Operation) async throws->V5Receipt {
+        let request=try op.request(endpoint:endpoint),pair=try await session.data(for:request)
+        guard let http=pair.1 as? HTTPURLResponse,[200,409,422].contains(http.statusCode),let final=http.url,endpoint.owns(final),pair.0.count<=256*1024 else{throw APIError.badResponse}
+        let receipt=try JSONDecoder().decode(V5Receipt.self,from:pair.0)
+        if http.statusCode==422,receipt.status=="INVALID",receipt.operationID==nil || receipt.operationID==op.operationID {
+            return V5Receipt(status:"INVALID",operationID:op.operationID,serverID:nil,productID:nil,vendorID:nil,spoolID:nil,rowIdentity:nil,spoolReference:nil,form:nil,initialWeight:nil,remainingWeight:nil,densityProvenance:nil,remainingProvenance:nil,automaticUsageProvenanceOK:nil,replayed:nil,reason:receipt.reason)
+        }
+        guard receipt.operationID==op.operationID else{throw APIError.invalidData}
+        if http.statusCode==200 && receipt.status=="APPLIED"{return receipt};if http.statusCode==409 && receipt.status=="CONFLICT"{return receipt};throw APIError.badResponse
     }
 }

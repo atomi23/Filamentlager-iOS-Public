@@ -165,6 +165,7 @@ public struct OfflineData:Codable {
     public var enrollmentDrafts:[String:EnrollmentDraft]?
     public var poolEdits:[PendingPool]?
     public var newProductEdits:[PendingNewProduct]?
+    public var v5Edits:[PendingV5]?
     public init(){}
     public func queued(origin:String)->[MobileQueuedEdit] {edits.filter{$0.origin==origin}}
     public func replayable(origin:String,serverID:String)->[MobileQueuedEdit] {

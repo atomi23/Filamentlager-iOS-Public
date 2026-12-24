@@ -569,3 +569,34 @@ extension CoreTests {
         XCTAssertFalse(PlacementPolicy.ordinaryShelf("AMS A1"));XCTAssertFalse(PlacementPolicy.ordinaryShelf("Externe Zufuhr"));XCTAssertFalse(PlacementPolicy.ordinaryShelf("A1"))
     }
 }
+
+
+extension CoreTests {
+    func testV5UsedConditionProvenanceAndImmutableRecovery() throws {
+        let server="11111111-2222-4333-8444-555555555555",host="https://filament.example.lan"
+        let pf=try JSONDecoder().decode(V5Preflight.self,from:JSONSerialization.data(withJSONObject:["schema":"mobile-inventory-edit-v1","server_id":server,"catalog_identity":String(repeating:"a",count:64),"capability":"confirmed-new-product-v2-provenance"]))
+        let white=try XCTUnwrap(EnrollmentDraftColor.custom(name:"White",hex:"FFFFFF",exact:false))
+        var draft=EnrollmentDraft(origin:host,serverID:server,name:"PETG White",material:"PETG",labelNet:"1000",form:.spool,vendor:"Fixture",color:white,diameterText:"1.75",densityText:"1.27")
+        XCTAssertFalse(IntakeDraftPolicy.densityValid(draft));XCTAssertFalse(IntakeDraftPolicy.remainingValid(draft))
+        draft.condition = .used;draft.remainingProvenance = .userEstimate;draft.confirmedRemaining=true
+        XCTAssertNil(V5Operation.make(preflight:pf,draft:draft,productConfirmed:true,physicalConfirmed:true,createVendor:true))
+        draft.remainingText="650";draft.densityProvenance = .userApprovedMaterialEstimate;draft.confirmedDensityEstimate=false
+        XCTAssertNil(V5Operation.make(preflight:pf,draft:draft,productConfirmed:true,physicalConfirmed:true,createVendor:true))
+        draft.confirmedDensityEstimate=true
+        let op=try XCTUnwrap(V5Operation.make(preflight:pf,draft:draft,productConfirmed:true,physicalConfirmed:true,createVendor:true))
+        let ep=try XCTUnwrap(ServerEndpoint(host));let body=try XCTUnwrap(JSONSerialization.jsonObject(with:XCTUnwrap(op.request(endpoint:ep).httpBody)) as? [String:Any])
+        XCTAssertEqual(body["condition"] as? String,"used");XCTAssertEqual(body["remaining_grams"] as? Double,650);XCTAssertEqual(body["remaining_provenance"] as? String,"user_estimate");XCTAssertEqual(body["density_provenance"] as? String,"user_approved_material_estimate");XCTAssertEqual(body["confirmed_density_estimate"] as? Bool,true)
+        XCTAssertEqual(Set(body.keys),Set(["operation_id","server_id","catalog_identity","confirmed_new_physical","confirmed_product_facts","confirmed_create_vendor","vendor","name","material","color_hex","diameter","density","confirmed_label_net_grams","form","article_number","manufacturer_serial","location","density_provenance","confirmed_density_estimate","condition","remaining_grams","remaining_provenance","confirmed_remaining"]))
+        let result:[String:Any]=["status":"APPLIED","operation_id":op.operationID,"server_id":server,"product_id":8,"vendor_id":2,"spool_id":17,"row_identity":String(repeating:"b",count:64),"spool_reference":"HL-000017","form":"spool","initial_weight":1000,"remaining_weight":650,"density_provenance":"user_approved_material_estimate","remaining_provenance":"user_estimate","automatic_usage_provenance_ok":false,"replayed":false]
+        let receipt=try JSONDecoder().decode(V5Receipt.self,from:JSONSerialization.data(withJSONObject:result));XCTAssertTrue(receipt.matches(op))
+        var wrong=result;wrong["automatic_usage_provenance_ok"]=true;XCTAssertFalse(try JSONDecoder().decode(V5Receipt.self,from:JSONSerialization.data(withJSONObject:wrong)).matches(op))
+        draft.remainingText="1001";XCTAssertFalse(IntakeDraftPolicy.remainingValid(draft));draft.remainingText="650";draft.remainingProvenance = .labelNominal;XCTAssertFalse(IntakeDraftPolicy.remainingValid(draft))
+        draft.condition = .sealed;XCTAssertFalse(IntakeDraftPolicy.remainingValid(draft));draft.remainingText="1000";XCTAssertTrue(IntakeDraftPolicy.remainingValid(draft))
+        draft.condition = .unknown;XCTAssertFalse(IntakeDraftPolicy.remainingValid(draft))
+        let pending=PendingV5(origin:host,draftID:draft.draftID,operation:op,status:.uncertain,message:nil)
+        var data=OfflineData();data.v5Edits=[pending];let restored=try JSONDecoder().decode(OfflineData.self,from:JSONEncoder().encode(data));XCTAssertEqual(restored.v5Edits?.first?.operation,op);XCTAssertTrue(restored.replayable(origin:host,serverID:server).isEmpty)
+        XCTAssertEqual(IntakeDraftPolicy.materialDensityReference("PETG"),1.27);XCTAssertNil(IntakeDraftPolicy.materialDensityReference("PETG-CF"))
+        let facts=LabelFacts.parse("Manufacturer: Eono\nPETG White 1.75 mm\n1kg\nDensity: 1.27 g/cm³")
+        XCTAssertEqual(facts.vendor,"Eono");XCTAssertEqual(facts.density,1.27);XCTAssertNil(LabelFacts.parse("PETG White").density)
+    }
+}

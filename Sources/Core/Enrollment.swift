@@ -165,6 +165,12 @@ public struct EnrollmentDraft:Codable,Equatable {
     public var color:EnrollmentDraftColor?
     public var diameterText:String?
     public var densityText:String?
+    public var condition:IntakeCondition?
+    public var densityProvenance:DensityProvenance?
+    public var confirmedDensityEstimate:Bool?
+    public var remainingText:String?
+    public var remainingProvenance:RemainingProvenance?
+    public var confirmedRemaining:Bool?
     public init(origin:String,serverID:String?,code:String="",name:String="",material:String="",labelNet:String="",serial:String="",location:String="",form:EnrollmentForm?=nil,productID:Int?=nil,vendor:String?=nil,color:EnrollmentDraftColor?=nil,diameterText:String?=nil,densityText:String?=nil){
         self.draftID=UUID();self.origin=origin;self.serverID=serverID;self.code=code;self.name=name;self.material=material;self.labelNet=labelNet;self.serial=serial;self.location=location;self.form=form;self.productID=productID;self.vendor=vendor;self.color=color;self.diameterText=diameterText;self.densityText=densityText
     }
