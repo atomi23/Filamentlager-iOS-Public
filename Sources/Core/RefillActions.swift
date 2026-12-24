@@ -22,7 +22,7 @@ public enum RefillAction:String,Codable {case issuePack="issue_pack",confirmRele
 private func isHash64(_ s:String)->Bool {s.range(of:#"^[a-f0-9]{64}$"#,options:.regularExpression) != nil}
 public enum RefillPolicy {
     static func shelf(_ row:SlotRow)->Bool {
-        row.eligible && row.localManualSlot==nil && row.nativeFilamentID.map{$0>0}==true &&
+        row.eligible && row.localManualSlot==nil && row.manualBambuSlot==nil && row.nativeFilamentID.map{$0>0}==true &&
         row.remainingWeight.map{$0.isFinite && $0>=0}==true && (row.nativeDBProjectionStatus==nil || row.nativeDBProjectionStatus=="OFF")
     }
     public static func canIssuePack(state:CarrierState,row:SlotRow)->Bool {

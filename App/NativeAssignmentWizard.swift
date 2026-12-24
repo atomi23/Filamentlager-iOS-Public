@@ -160,8 +160,8 @@ private struct NativePlacementPage:View {
     @State private var showReadOnly=false
     private var spool:Spool?{model.stock.first(where:{$0.id==spoolID})}
     private var row:SlotRow?{model.slots?.rows?.first(where:{$0.id==spoolID})}
-    private var fresh:Bool{origin==model.origin && model.verifiedServerID != nil && model.pending==nil && !model.busy && !model.mutationBusy && !model.dataMutationBusy && !saving}
-    private var hasReportedPlacement:Bool{model.slots?.slots.contains(where:{$0.spoolID==spoolID})==true}
+    private var fresh:Bool{origin==model.origin && model.verifiedServerID != nil && model.pending==nil && model.onlineBambuManualEdits.isEmpty && !model.busy && !model.mutationBusy && !model.dataMutationBusy && !saving}
+    private var hasReportedPlacement:Bool{model.slots?.slots.contains(where:{$0.spoolID==spoolID})==true || row?.manualBambuSlot != nil || model.currentBambuManual(spoolID) != nil}
     private var current:Slot?{guard let state=model.slots else{return nil};return PlacementPolicy.currentLocalSlot(state:state,spoolID:spoolID)}
     private var targets:[Slot]{guard fresh,let state=model.slots else{return []};return PlacementPolicy.eligibleTargets(state:state,spoolID:spoolID)}
     private var shelfChoices:[String]{Array(Set(["Regal","Lager"]+model.stock.compactMap(\.location))).filter(PlacementPolicy.ordinaryShelf).sorted()}
@@ -200,6 +200,9 @@ private struct NativePlacementPage:View {
             Text("Aktuell: "+slot.display).font(.headline)
             big("Sie bleibt in diesem Kopf"){desiredSlot=slot.slot}.disabled(!fresh)
             Button("Rolle entnommen – Platz freigeben"){select(slot)}.buttonStyle(.bordered).disabled(!fresh)
+        }else if let manual=model.currentBambuManual(spoolID){
+            Text("Aktuell: "+manual.display+" · manuell zentral").font(.headline)
+            big("Manuelle Bambu-Zuordnung prüfen / freigeben"){showReadOnly=true}
         }else if row?.localManualSlot != nil || hasReportedPlacement {
             Text("Der bestehende Druckerplatz ist geschützt oder nicht eindeutig. Erst prüfen; kein Überschreiben.").foregroundStyle(.orange)
         }else{
@@ -241,11 +244,9 @@ private struct NativePlacementPage:View {
         saving=true;let input=model.editInput(spool),fields=MobileFields(location:value,comment:mobile.fields.comment,lotNumber:mobile.fields.lotNumber)
         Task{let ok=await model.queueEdit(input,proposed:fields);saving=false;if ok{desiredShelf=value;await model.refresh()}else{message="Lagerort nicht gespeichert. Serverstand prüfen."}}
     }
-    private var readonlyPage:some View {VStack(alignment:.leading,spacing:16){
-        Text("Bambu AMS").font(.largeTitle.bold());Text("Nur beobachtet bzw. geschützt. Keine neue AMS- oder externe Zuordnung schreiben.")
-        ForEach((model.slots?.slots ?? []).filter{$0.printerID != 1 && $0.spoolID==spoolID}){slot in Text(slot.display+" · gemeldet")}
-        Button("Zurück"){showReadOnly=false}.buttonStyle(.bordered)
-    }}
+    private var readonlyPage:some View {
+        NativeBambuManualPage(model:model,origin:origin,spoolID:spoolID,onRelease:{showReadOnly=false},onBack:{showReadOnly=false})
+    }
     private var pendingPage:some View {VStack(alignment:.leading,spacing:16){
         Text("Standort wird geprüft").font(.title2.bold());Text("Erst nach exakter Serverbestätigung ist die Zuordnung fertig.")
         big("Serverstand erneut prüfen"){Task{await model.refresh()}}

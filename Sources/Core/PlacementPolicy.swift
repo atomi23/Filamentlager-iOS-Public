@@ -12,7 +12,7 @@ public enum PlacementPolicy {
         guard let id=id,stock.contains(where:{$0.id==id && $0.archived != true}) else{return nil};return id
     }
     public static func currentLocalSlot(state:SlotState,spoolID:Int)->Slot? {
-        guard let row=state.rows?.first(where:{$0.id==spoolID}),row.eligible,let local=row.localManualSlot else{return nil}
+        guard let row=state.rows?.first(where:{$0.id==spoolID}),row.eligible,row.manualBambuSlot==nil,let local=row.localManualSlot else{return nil}
         return state.slots.first(where:{$0.slot==local && $0.printerID==1 && $0.protected==false && $0.status=="LOCAL_CONFIRMED" && $0.spoolID==spoolID})
     }
     public static func eligibleTargets(state:SlotState,spoolID:Int)->[Slot] {

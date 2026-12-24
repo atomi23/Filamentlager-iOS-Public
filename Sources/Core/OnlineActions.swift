@@ -207,7 +207,7 @@ extension CarrierState {
         return true
     }
     private func verifiedShelf(_ row:SlotRow)->Bool {
-        row.eligible && row.localManualSlot==nil && row.nativeFilamentID.map{$0>0}==true &&
+        row.eligible && row.localManualSlot==nil && row.manualBambuSlot==nil && row.nativeFilamentID.map{$0>0}==true &&
         row.remainingWeight.map{$0.isFinite && $0>=0}==true && (row.nativeDBProjectionStatus==nil || row.nativeDBProjectionStatus=="OFF")
     }
     public func canIssue(_ row:SlotRow)->Bool {

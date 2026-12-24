@@ -141,7 +141,7 @@ public extension CarrierState {
     }
     func poolClaimEligible(_ row:SlotRow)->Bool {
         guard poolAvailable,carriers.count < (carrierPolicy?.issueLimit ?? 0),row.eligible,row.nativeBambuTagged != true,
-              row.localManualSlot==nil,row.nativeFilamentID.map({$0>0})==true,row.remainingWeight.map({$0.isFinite && $0>=0})==true,
+              row.localManualSlot==nil,row.manualBambuSlot==nil,row.nativeFilamentID.map({$0>0})==true,row.remainingWeight.map({$0.isFinite && $0>=0})==true,
               row.packageForm != "refill",row.carrierID==nil,row.carrierAssignBlocked != true,
               row.nativeDBProjectionStatus==nil || row.nativeDBProjectionStatus=="OFF" else{return false}
         guard !packs.contains(where:{$0.fillID==row.id}),!carriers.contains(where:{$0.currentFillID==row.id || $0.history?.contains(where:{$0.fillID==row.id})==true}) else{return false}

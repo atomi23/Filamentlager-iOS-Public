@@ -387,6 +387,7 @@ public struct SlotRow: Codable,Identifiable {
     public let possiblyDeviceLocation:Bool
     public let nativePrinterID:Int?
     public let localManualSlot:String?
+    public let manualBambuSlot:String?
     public let packageForm:String?
     public let carrierID:String?
     public let carrierActive:Bool?
@@ -396,12 +397,12 @@ public struct SlotRow: Codable,Identifiable {
     public let nativeDBProjectionStatus:String?
     enum CodingKeys:String,CodingKey {
         case id,archived
-        case hlID="hl_id",rfidProtected="rfid_protected",nativeBambuTagged="native_bambu_tagged",possiblyDeviceLocation="possibly_device_location",nativePrinterID="native_printer_id",localManualSlot="local_manual_slot",packageForm="package_form",carrierID="carrier_id",carrierActive="carrier_active",carrierAssignBlocked="carrier_assign_blocked",nativeFilamentID="native_filament_id",remainingWeight="remaining_weight",nativeDBProjectionStatus="native_db_projection_status"
+        case hlID="hl_id",rfidProtected="rfid_protected",nativeBambuTagged="native_bambu_tagged",possiblyDeviceLocation="possibly_device_location",nativePrinterID="native_printer_id",localManualSlot="local_manual_slot",manualBambuSlot="manual_bambu_slot",packageForm="package_form",carrierID="carrier_id",carrierActive="carrier_active",carrierAssignBlocked="carrier_assign_blocked",nativeFilamentID="native_filament_id",remainingWeight="remaining_weight",nativeDBProjectionStatus="native_db_projection_status"
     }
     public var eligible:Bool { !archived && !rfidProtected && !possiblyDeviceLocation && nativePrinterID == nil }
     public var reference:String { if let c=carrierID,carrierActive==true {return c};return hlID }
     public var assignable:Bool {
-        eligible && localManualSlot==nil && carrierAssignBlocked != true &&
+        eligible && localManualSlot==nil && manualBambuSlot==nil && carrierAssignBlocked != true &&
         (carrierActive == true || (carrierID == nil && packageForm != "refill"))
     }
 }
@@ -785,5 +786,16 @@ public extension LANClient {
         if http.statusCode==422,receipt.status=="INVALID",receipt.operationID==nil || receipt.operationID==op.operationID{return receipt}
         if http.statusCode==503,receipt.status=="HOLD"{return receipt}
         throw APIError.badResponse
+    }
+}
+
+public extension LANClient {
+    func bambuManualState() async throws->BambuManualState {
+        let state=try await get("/slots/bambu-manual/api/state",as:BambuManualState.self);guard state.valid else{throw APIError.invalidData};return state
+    }
+    func saveBambuManual(_ operation:BambuManualOperation) async throws->BambuManualReceipt {
+        let req=try operation.request(endpoint:endpoint),pair=try await session.data(for:req)
+        guard let http=pair.1 as? HTTPURLResponse,http.statusCode==200,let final=http.url,endpoint.owns(final),pair.0.count<=256*1024 else{throw APIError.badResponse}
+        return try JSONDecoder().decode(BambuManualReceipt.self,from:pair.0)
     }
 }

@@ -153,7 +153,7 @@ struct NativeMobileEditor:View {
 }
 
 
-private struct DetailQRReprint:View {
+struct DetailQRReprint:View {
     @ObservedObject var model:Lager
     @Environment(\.dismiss) private var dismiss
     let origin:String
@@ -172,7 +172,7 @@ private struct DetailQRReprint:View {
     }
 }
 
-private struct DetailNFCWriter:View {
+struct DetailNFCWriter:View {
     @ObservedObject var model:Lager
     @ObservedObject var nfc:NFCController
     @Environment(\.dismiss) private var dismiss

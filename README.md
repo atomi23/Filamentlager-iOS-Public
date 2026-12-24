@@ -98,3 +98,8 @@ Rollen-Info: direkt aus Startseite NFC/QR lesen; HC/HL/RP-Status, Farbe, Herstel
 Original-Bambu-Rollen: vorhandene geschützte HL-Füllung per QR und optional eigenem ablösbaren NFC kennzeichnen. Separater geführter Ablauf mit echtem QR-/NFC-Readback und manuellem AMS-Test; Original-RFID niemals beschreiben, keine HC-ID oder Serveränderung. QR ist füllungsspezifisch und bei Filamentwechsel zu entfernen.
 
 Bestand prüfen: getrennte serverseitige Sicht auf bestätigte und zu prüfende vorhandene Rollen; physische Identität explizit bestätigen, unveränderte HL-/Bestands-/Eigentumsdaten, keine automatische Neuanlage. System-/Hell-/Dunkel-Design und native Vektor-Silhouetten, Menü mit Über/Server.
+
+### 0.1.12 (Build 13)
+Manuelle Bambu-Lagerzuordnung nur bei bestätigter Serverfähigkeit: freigegebene A1–A4/EXT, eigene nicht originale Rolle, physisches Einlegen/Entnehmen bestätigen, vorhandenen WonderMaker-Platz zuerst freigeben und Datenbankabgleich abwarten. Kein AMS-/RFID-/Gewichts-/Verbrauchsschreibvorgang. Unbekannte oder geschützte Plätze bleiben gesperrt.
+
+Bestandskarte vollständig antippbar: eine Rollendetailansicht mit Hersteller, Material, Farbe, Restgewicht/Herkunft, bestätigtem bzw. gemeldetem Standort und HC/RP/Original-RFID-Status. Kontextaktionen nutzen vorhandene bestätigte Editoren; Öffnen der Karte selbst schreibt nichts.

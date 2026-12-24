@@ -4,6 +4,7 @@ import Combine
 @MainActor struct NativeInventoryReview:View {
     @ObservedObject var model:Lager
     let origin:String
+    var initialSpoolID:Int?=nil
     @StateObject private var nfc=NFCController()
     @Environment(\.dismiss) private var dismiss
     @State private var selectedID:Int?
@@ -33,7 +34,7 @@ import Combine
             }.padding(20).navigationTitle("Bestand prüfen").navigationBarTitleDisplayMode(.inline).toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){nfc.cancel();dismiss()}.disabled(sending)}}
         }.sheet(isPresented:$camera,onDismiss:{if let v=cameraValue{cameraValue=nil;scan(v)}}){CodeScanner{value in cameraValue=value;camera=false}}
         .onReceive(nfc.$result.compactMap{$0}){raw in guard awaiting else{return};awaiting=false;scan(raw)}
-        .task{await model.refresh(allowReplay:false)}.onDisappear{nfc.cancel()}.interactiveDismissDisabled(sending)
+        .task{await model.refresh(allowReplay:false);if let id=initialSpoolID,model.reviewState?.rows.contains(where:{$0.id==id && !$0.archived})==true{selectedID=id}}.onDisappear{nfc.cancel()}.interactiveDismissDisabled(sending)
     }
     private var start:some View {VStack(alignment:.leading,spacing:12){
         Text("Vorhandene Rollen bestätigen").font(.largeTitle.bold())

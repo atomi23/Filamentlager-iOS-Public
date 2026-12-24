@@ -37,7 +37,7 @@ check((width,height,depth,color_type)==(1024,1024,8,2),"app icon RGB opaque 1024
 pbx=(ROOT/"Filamentlager.xcodeproj/project.pbxproj").read_text()
 asset_id=hashlib.sha256(b"App/Assets.xcassetsbuild").hexdigest()[:24].upper()
 check("lastKnownFileType=folder.assetcatalog" in pbx and ("isa=PBXResourcesBuildPhase;buildActionMask=2147483647;files=("+asset_id) in pbx and pbx.count("ASSETCATALOG_COMPILER_APPICON_NAME=AppIcon")==2,"Xcode resource and AppIcon config")
-check(pbx.count("MARKETING_VERSION=0.1.11;CURRENT_PROJECT_VERSION=12")==2,"version 0.1.11 build 12")
+check(pbx.count("MARKETING_VERSION=0.1.12;CURRENT_PROJECT_VERSION=13")==2,"version 0.1.12 build 13")
 print("ICON_AND_COLOR_STATIC_PASS")
 check('endpoint.url("/mobile/api/v1/edit")' in source and 'get("/mobile/api/v1/state"' in source and 'options:.atomic' in source,"atomic mobile edit queue and restricted endpoint")
 check("markAttempt(id:" in ui and "canWriteNFC" in ui and "freshPhysical" in ui,"persisted retry and online physical gates")
@@ -60,7 +60,7 @@ mobile=(ROOT/'App/MobileEditor.swift').read_text(encoding='utf-8')
 carrier=(ROOT/'App/OnlineEditors.swift').read_text(encoding='utf-8')
 refill=(ROOT/'App/RefillEditors.swift').read_text(encoding='utf-8')
 spoolrow=main.split('private func spoolRow(',1)[1].split('private func carrierRow(',1)[0]
-check(spoolrow.count('Button(')==3 and spoolrow.count('.buttonStyle(.borderless)')==3,'all inventory row actions independent')
+check(spoolrow.count('Button {')==1 and 'StockDetailInput(origin:model.origin,spoolID:s.id)' in spoolrow and 'contentShape(Rectangle())' in spoolrow and 'chevron.right' in spoolrow,'whole stock row is one accessible detail action')
 carrierrow=main.split('private func carrierRow(',1)[1].split('private func productScanResult(',1)[0]
 check(carrierrow.count('Button(')==4 and carrierrow.count('.buttonStyle(.borderless)')==4,'all carrier row actions independent')
 check('mobileEditor == nil && !labelChooser' in main,'NFC results not routed to main while nested editor active')
@@ -126,7 +126,7 @@ check('case .claim(let proof)' in assignment and 'onContinueCarrier' in assignme
 check('onDismiss:{if let raw=cameraCode' in assignment and 'awaitingNFC' in assignment and 'raw==url.absoluteString' in assignment,"scan source provenance and camera dismissal before routing")
 check('PlacementPolicy.eligibleTargets' in assignment and 'SlotOperation.make' in placement and 'slot.spoolID==nil' in placement and 'hasReportedPlacement' in assignment and 'preferredSpoolID:spoolID' in assignment,"exact same-slot guards, no occupied or duplicate role target")
 check('model.saveSlot(input:t,spoolID:spoolID,confirmed:true)' in assignment and 'shelfConfirmed' in assignment and 'model.queueEdit(input,proposed:fields)' in assignment,"explicit physical assignment/release and shelf CAS")
-check('Nur beobachtet bzw. geschützt' in assignment and 'ordinaryShelf' in placement,"Bambu and external feed remain read-only")
+check('NativeBambuManualPage' in assignment and 'ordinaryShelf' in placement,"Bambu external feed stays separate from shelf data")
 print("HOME_GUIDED_ASSIGNMENT_STATIC_PASS")
 
 check("Rolle nicht gefunden? Neue Rolle aufnehmen" in claim and "Neue Rolle: Herstelleretikett fotografieren" in claim and "Neue Rolle manuell aufnehmen" in claim and "else if selected != nil {stockSection}" in claim,"prominent missing roll capture and preselected verified new role before stock list")
@@ -175,3 +175,20 @@ print("REVIEW_DASHBOARD_STATIC_PASS")
 
 check('@AppStorage("filamentlager.spoolShape")' in main and 'shapePreference' in design and 'Automatisch nach Hersteller' in main and 'SpoolGlyph(colors:FilamentColor.read' in intake,"optional local spool-shape preference and color preview, no inventory mutation")
 print("LOCAL_SPOOL_SHAPE_STATIC_PASS")
+
+manual=(ROOT/'Sources/Core/BambuManual.swift').read_text(encoding='utf-8');manualUI=(ROOT/'App/NativeBambuManualPage.swift').read_text(encoding='utf-8')
+check('manual-bambu-placement-v1' in manual and 'own_non_original_confirmed' in manual and 'X-Bambu-Manual' in manual and 'nativeChanged==false' in manual and 'weightChanged==false' in manual,"exact independent manual Bambu contract, no native/weight effect")
+check('fullyReconciled' in manual and 'pendingRelease==[]' in manual and 'manualBambuSlot==nil' in manual and 'bambuManualEdits' in source and 'receipt.readback(state,central:central' in main,"manual Bambu transfer blocks pending native release and duplicate ownership, durable exact retry")
+check('NativeBambuManualPage' in assignment and 'model.saveBambuPlacement' in manualUI and 'stock' not in manualUI and 'nfc.write(' not in manualUI and 'model.bambuTargets' in manualUI,"manual Bambu explicit physical confirmation and capability-gated choices")
+print("BAMBU_MANUAL_TRANSFER_STATIC_PASS")
+
+check('rearFlange' in design and 'woundBand' in design and 'frontFlange' in design and 'scaleEffect(x:0.73,y:1)' in design and 'rotationEffect(.degrees(-11))' in design and 'SpoolGlyph_Previews' in design and 'accessibilityElement(children:.ignore)' in design,"original native perspective spool flanges, wound filament sideband, contrast and accessibility")
+print("PERSPECTIVE_SPOOL_STATIC_PASS")
+
+stockDetail=(ROOT/'App/NativeStockDetail.swift').read_text(encoding='utf-8')
+check('sheet(item:$stockDetail)' in main and 'stockDetail==nil' in main and 'StockDetailAction:Identifiable' in stockDetail and 'sheet(item:$action' in stockDetail and 'model.refresh(allowReplay:false)' in stockDetail,"one dedicated stock detail sheet and safe contextual action routing")
+check('RollInfoPolicy.weightDescription' in stockDetail and 'BambuAliasPolicy.label' in stockDetail and 'NativeAssignmentWizard' in stockDetail and 'DetailNFCWriter' in stockDetail and 'DetailQRReprint' in stockDetail and 'NativeInventoryReview(model:model,origin:input.origin,initialSpoolID:s.id)' in stockDetail and 'model.ownNFC' in stockDetail and 'protectedOriginal' in stockDetail,"exact display, guarded existing label actions, review and placement")
+print("STOCK_ROW_DETAILS_STATIC_PASS")
+
+check('dashboardTypeSize.isAccessibilitySize' in main and 'LazyVGrid(columns:dashboardColumns,spacing:8)' in main and 'minHeight:88' in main and 'navigationBarTitleDisplayMode(.inline)' in main and 'ViewThatFits(in:.horizontal)' in design and 'Rollen im Bestand' in design,"compact two-column dashboard, accessibility single column and adaptive status")
+print("COMPACT_DASHBOARD_STATIC_PASS")
