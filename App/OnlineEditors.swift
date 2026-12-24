@@ -87,15 +87,18 @@ struct NativeCarrierSetup:View {
     @State private var scannedURL:URL?
     @State private var busy=false
     @State private var scanStatus=""
+    @State private var useQR=false
+    @State private var qrCamera=false
+    @State private var guidedSlot:SlotEditorInput?
     private var carrier:Carrier?{model.carriers?.carriers.first(where:{$0.currentFillID==input.spoolID})}
     private var pilotURL:URL?{guard input.origin==model.origin,let c=carrier else{return nil};return model.pilotURL(c)}
     var body:some View {
         NavigationStack {
             Form {
-                Section("Pilot-Träger") {
+                Section("Dein Träger") {
                     Text("Spule #\(input.spoolID)").font(.headline)
                     if let s=model.stock.first(where:{$0.id==input.spoolID}){Text(s.title);MaterialColorSwatches(colors:s.filament?.colors ?? [])}
-                    Text("Server erlaubt derzeit genau einen Pilot-Träger. Keine automatische Ausgabe und keine Offline-Aktivierung.").font(.caption)
+                    Text("Eine dauerhafte HC-ID. Erst auf der echten Rolle aktivieren, niemals auf Verpackungsfolie.").font(.caption)
                 }
                 if let carrier=carrier {
                     Section("Permanente Träger-ID") {
@@ -103,11 +106,17 @@ struct NativeCarrierSetup:View {
                         if carrier.active {Text("Träger aktiv und zentral registriert.").foregroundStyle(.green)}
                         else {Text("Ausgegeben, noch nicht aktiviert.")}
                     }
-                    if !carrier.active {inactiveSteps(carrier)}
+                    if let url=carrier.active ? model.ownNFC(carrier):pilotURL {
+                        Section("Permanenter HC-QR (gleiche ID wie NFC) · QR-Sticker nachdrucken"){
+                            NativeQRLabel(url:url)
+                            Text("QR und NFC bleiben dauerhaft am wiederverwendbaren Träger. Beschädigten alten Sticker entfernen; Nachdruck behält dieselbe ID.").font(.caption)
+                        }
+                    }
+                    if !carrier.active {inactiveSteps(carrier)}else{locationStep(carrier)}
                 }else {
-                    Section("1 · Träger ausdrücklich ausgeben") {
-                        Toggle("Ich habe diese physische eigene Rolle vor mir; kein geschützter Original-RFID und keine Nachfüllpackung.",isOn:$physicalNew)
-                        Button("Permanente HC-ID ausgeben"){
+                    Section("1 von 3 · Träger-ID reservieren") {
+                        Toggle("Meine eigene physische Rolle, kein Original-RFID oder Refill.",isOn:$physicalNew)
+                        Button("Träger-ID reservieren"){
                             busy=true;Task{await model.issueCarrier(spoolID:input.spoolID,confirmed:physicalNew);busy=false;physicalNew=false}
                         }.disabled(!physicalNew || busy || !model.canStartCarrier(spoolID:input.spoolID))
                     }
@@ -116,38 +125,82 @@ struct NativeCarrierSetup:View {
                 if !model.onlineCarrierEdits.isEmpty{Text("Offener Vorgang: unter Bestand den Originalvorgang ausdrücklich prüfen.").font(.caption)}
             }
             .navigationTitle("NFC-Träger einrichten")
-            .toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){nfc.cancel();dismiss()}.disabled(busy)}}
+            .toolbar{ToolbarItem(placement:.cancellationAction){Button(carrier?.active==true ? "Fertig":"Später abschließen"){nfc.cancel();dismiss()}.disabled(busy)}}
         }
         .onReceive(nfc.$verifiedWriteURL.compactMap{$0}) { value in
-            if value==expectedWriteURL{writtenURL=value;scanStatus="Eigener Tag geschrieben und exakt zurückgelesen."}
+            if value==expectedWriteURL{writtenURL=value;scanStatus="NFC geprüft. Jetzt auf die echte Rolle kleben oder später abschließen."}
         }
         .onReceive(nfc.$result.compactMap{$0}){raw in
             guard attached,let expected=expectedScanURL else{return}
-            if raw==expected.absoluteString{scannedURL=expected;scanStatus="Aufgeklebter Tag mit exakter HC-URL gelesen."}
-            else{scannedURL=nil;scanStatus="Fremder oder nicht passender Tag. Keine Aktivierung."}
+            if raw==expected.absoluteString{scannedURL=expected;expectedScanURL=nil;scanStatus="Aufgeklebter Tag mit exakter HC-URL gelesen."}
+            else{scannedURL=nil;expectedScanURL=nil;scanStatus="Fremder oder nicht passender Tag. Keine Aktivierung."}
         }
+        .sheet(isPresented:$qrCamera){CodeScanner{raw in
+            if attached,let url=pilotURL,raw==url.absoluteString{scannedURL=url;scanStatus="Aufgeklebter HC-QR exakt gelesen."}
+            else{scannedURL=nil;scanStatus="Nicht der erwartete HC-QR."}
+            qrCamera=false
+        }}
+        .sheet(item:$guidedSlot){input in NativeSlotEditor(model:model,input:input)}
         .interactiveDismissDisabled(busy)
     }
     @ViewBuilder private func inactiveSteps(_ carrier:Carrier)->some View {
-        Section("2 · Eigenen NFC-Aufkleber beschreiben") {
-            if let url=pilotURL{Text(url.absoluteString).font(.caption).textSelection(.enabled)}
-            Toggle("Nur mein eigener leerer NFC-Aufkleber, kein Bambu-Originaltag.",isOn:$ownBlank)
-            Button("Permanente NFC-URL schreiben"){
-                if ownBlank,let url=pilotURL{writtenURL=nil;scannedURL=nil;attached=false;expectedWriteURL=url;nfc.write(url)}
-            }.disabled(!ownBlank || pilotURL==nil || !NFCController.available || busy)
-            if let written=writtenURL,written==pilotURL{Text("Schreibkontrolle bestanden").font(.caption).foregroundStyle(.green)}
-            Text(nfc.status).font(.caption)
-        }
-        Section("3 · Aufkleben, erneut lesen und aktivieren") {
-            Toggle("Aufkleber ist jetzt auf genau dieser physischen Rolle angebracht.",isOn:Binding(get:{attached},set:{attached=$0;scannedURL=nil}))
-            Button("Aufgeklebten Tag erneut lesen"){if let url=pilotURL{scannedURL=nil;expectedScanURL=url;nfc.read()}}
-                .disabled(!attached || pilotURL==nil || !NFCController.available || busy)
-            if !scanStatus.isEmpty{Text(scanStatus).font(.caption)}
-            Button("Träger zentral aktivieren"){
-                guard attached,let scanned=scannedURL,scanned==pilotURL else{return}
-                busy=true;Task{await model.activateCarrier(carrier,verified:scanned,confirmed:attached);busy=false}
-            }.disabled(!attached || scannedURL==nil || scannedURL != pilotURL || busy)
-            Text("Aktivierung nur nach exaktem erneutem Lesen und physischer Bestätigung. Kein Offline-Vorgang.").font(.caption)
+        if !useQR && (writtenURL != pilotURL || writtenURL==nil) {writeStep}
+        else{attachStep(carrier)}
+        Section("Später abschließen"){
+            Text("Die reservierte HC-ID bleibt gespeichert. Ist der Tag noch auf der versiegelten Außenfolie? Lass den Träger inaktiv. Nach dem Umkleben auf die echte Rolle diese Einrichtung erneut öffnen und denselben Tag prüfen.").font(.caption)
+            Button("Später abschließen"){nfc.cancel();dismiss()}.buttonStyle(.borderless).disabled(busy)
         }
     }
+    private var writeStep:some View {
+        Section("2 von 3 · NFC optional prüfen / schreiben") {
+            Toggle("Mein eigener leerer oder bereits korrekt beschrifteter HC-Tag, kein Bambu-Originaltag.",isOn:$ownBlank)
+            Button("NFC prüfen / schreiben oder erneut versuchen"){
+                if ownBlank,let url=pilotURL {
+                    nfc.cancel();writtenURL=nil;scannedURL=nil;attached=false;expectedScanURL=nil;expectedWriteURL=url;nfc.write(url)
+                }
+            }.buttonStyle(.borderless).disabled(!ownBlank || pilotURL==nil || !NFCController.available || busy)
+            Button("Eigenen exakt passenden Tag erneut beschreiben"){
+                if ownBlank,let url=pilotURL {
+                    nfc.cancel();writtenURL=nil;scannedURL=nil;attached=false;expectedScanURL=nil;expectedWriteURL=url;nfc.write(url,rewriteOwnMatching:true)
+                }
+            }.buttonStyle(.borderless).disabled(!ownBlank || pilotURL==nil || !NFCController.available || busy)
+            Text(nfc.status).font(.caption)
+            Text("Bereits exakt dieser HC-URI? Die App prüft ihn ohne Überschreiben. Andere Inhalte bleiben geschützt; verwende dann einen neuen leeren eigenen Tag.").font(.caption)
+            Button("Ohne NFC: aufgeklebten QR prüfen"){useQR=true;nfc.cancel();scannedURL=nil;expectedScanURL=nil;attached=false}.buttonStyle(.borderless).disabled(pilotURL==nil || busy)
+        }
+    }
+    private func attachStep(_ carrier:Carrier)->some View {
+        Section("3 von 3 · Auf die echte Rolle kleben") {
+            Text(scanStatus).font(.caption).foregroundStyle(.green)
+            Toggle("Tag klebt dauerhaft auf genau dieser echten Rolle (nicht auf Außenfolie).",isOn:Binding(get:{attached},set:{attached=$0;scannedURL=nil;expectedScanURL=nil}))
+            Button("Aufgeklebten NFC-Tag erneut lesen"){
+                if let url=pilotURL {nfc.cancel();scannedURL=nil;expectedScanURL=url;nfc.read()}
+            }.buttonStyle(.borderless).disabled(!attached || pilotURL==nil || !NFCController.available || busy)
+            Button("Aufgeklebten HC-QR mit Kamera prüfen"){
+                nfc.cancel();expectedScanURL=nil;scannedURL=nil;qrCamera=true
+            }.buttonStyle(.borderless).disabled(!attached || pilotURL==nil || busy)
+            Text(nfc.status).font(.caption)
+            Button("Träger aktivieren"){
+                guard attached,let scanned=scannedURL,scanned==pilotURL,model.carriers?.poolActivationPermitted==true else{return}
+                busy=true;Task{await model.activateCarrier(carrier,verified:scanned,confirmed:attached);busy=false}
+            }.buttonStyle(.borderless).disabled(!attached || scannedURL==nil || scannedURL != pilotURL || busy || model.carriers?.poolActivationPermitted != true)
+            Text("Nur nach exakt passendem Kamerascan des aufgeklebten HC-QR oder NFC-Lesen und physischer Bestätigung. Noch verpackt? Später abschließen.").font(.caption)
+            if model.carriers?.poolActivationPermitted != true{Text("Aktivierungslimit des Servers erreicht. Träger bleibt inaktiv.").font(.caption).foregroundStyle(.orange)}
+        }
+    }
+    private func locationStep(_ carrier:Carrier)->some View {
+        Section("Wo befindet sich die Rolle?"){
+            Text("Aktiv: HL-\(String(format:"%06d",carrier.currentFillID))").font(.caption)
+            ForEach((model.slots?.slots ?? []).filter{$0.printerID==1 && $0.spoolID==nil}){slot in
+                if let editor=model.openEditor(slot) {
+                    Button(slot.display){
+                        guidedSlot=SlotEditorInput(slot:editor.slot,origin:editor.origin,revision:editor.revision,snapshotToken:editor.snapshotToken,preferredSpoolID:carrier.currentFillID)
+                    }.buttonStyle(.borderless)
+                }
+            }
+            Button("Regal / Lager · später zuordnen"){dismiss()}.buttonStyle(.borderless)
+            Text("Nur exakt freien, physisch geprüften Druckerplatz bestätigen; keine Druckerbefehle. Bambu AMS und externe Zufuhr werden hier nicht zugeordnet (beobachtet/geschützt). Lagerort in den Spulendetails speichern.").font(.caption)
+        }
+    }
+
 }
