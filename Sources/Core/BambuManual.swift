@@ -11,6 +11,16 @@ public struct BambuManualSlot:Codable,Identifiable,Equatable {
     public let reason:String
     enum CodingKeys:String,CodingKey{case slot,status,spoolID="spool_id",reason}
     public var display:String{slot=="EXT" ? "Bambu · externe Zufuhr":"Bambu AMS "+slot}
+    public func statusText(fresh:Bool)->String {
+        switch status {
+        case "PROTECTED_ORIGINAL":return fresh ? "Automatisch erkannt – aktuelles Original":"Original zuletzt erkannt – erneut prüfen"
+        case "MANUAL_CONFIRM_REQUIRED":return "Manuelle Bestätigung erforderlich"
+        case "MANUALLY_CONFIRMED":return "Manuell zentral bestätigt"
+        case "READY_MANUAL":return "Manuelle Zuordnung möglich"
+        case "CONFLICT_HOLD":return "Konflikt – erneut prüfen"
+        default:return "Nicht eindeutig – erneut prüfen"
+        }
+    }
 }
 public struct BambuManualState:Codable {
     public let schema:String
@@ -21,17 +31,26 @@ public struct BambuManualState:Codable {
     public let usageSync:String
     public let manualOnly:Bool
     public let writesEnabled:Bool
+    public let writableSlots:[String]?
     public let slots:[BambuManualSlot]
-    enum CodingKeys:String,CodingKey{case schema,revision,snapshotToken="snapshot_token",fixture,nativeSync="native_sync",usageSync="usage_sync",manualOnly="manual_only",writesEnabled="writes_enabled",slots}
+    enum CodingKeys:String,CodingKey{case schema,revision,snapshotToken="snapshot_token",fixture,nativeSync="native_sync",usageSync="usage_sync",manualOnly="manual_only",writesEnabled="writes_enabled",writableSlots="writable_slots",slots}
     public var valid:Bool {
         guard schema=="manual-bambu-placement-v1",revision>=0,BambuManualOperation.hash(snapshotToken),!fixture,nativeSync=="OFF",usageSync=="OFF",manualOnly,slots.count==5,Set(slots.map(\.slot))==Set(["A1","A2","A3","A4","EXT"]) else{return false}
+        if let scope=writableSlots {guard scope.count==2,Set(scope)==Set(["A1","EXT"]) else{return false}}
         var assigned=Set<Int>()
         for s in slots {
-            guard ["PROTECTED_ORIGINAL","READY_MANUAL","UNKNOWN_HOLD","MANUALLY_CONFIRMED","CONFLICT_HOLD"].contains(s.status),s.spoolID.map({$0>0}) ?? true else{return false}
+            guard ["PROTECTED_ORIGINAL","READY_MANUAL","UNKNOWN_HOLD","MANUAL_CONFIRM_REQUIRED","MANUALLY_CONFIRMED","CONFLICT_HOLD"].contains(s.status),s.spoolID.map({$0>0}) ?? true else{return false}
             if s.status=="READY_MANUAL" && s.spoolID != nil{return false}
+            if s.status=="MANUAL_CONFIRM_REQUIRED" && (s.slot != "A1" || s.spoolID != nil || writableSlots?.contains("A1") != true){return false}
             if s.status=="MANUALLY_CONFIRMED" {guard let id=s.spoolID,assigned.insert(id).inserted else{return false}}
         }
         return true
+    }
+    public func permits(_ slot:String)->Bool {
+        guard valid,writesEnabled else{return false}
+        if let scope=writableSlots{return scope.contains(slot)}
+        // Compatibility with the previously verified EXT-only contract. Never infer A1 from status alone.
+        return slot=="EXT"
     }
 }
 public enum BambuManualAction:String,Codable{case assign,release}
@@ -45,10 +64,10 @@ public enum BambuManualPolicy {
     }
     public static func targets(state:BambuManualState,central:SlotState,spoolID:Int)->[BambuManualSlot] {
         guard state.valid,state.writesEnabled,fullyReconciled(central),let row=central.rows?.first(where:{$0.id==spoolID}),base(row),row.manualBambuSlot==nil,row.carrierAssignBlocked != true,!central.slots.contains(where:{$0.spoolID==spoolID}),!state.slots.contains(where:{$0.spoolID==spoolID}) else{return []}
-        return state.slots.filter{$0.status=="READY_MANUAL" && $0.spoolID==nil}
+        return state.slots.filter{slot in state.permits(slot.slot) && slot.spoolID==nil && (slot.slot=="A1" ? slot.status=="MANUAL_CONFIRM_REQUIRED":slot.slot=="EXT" && slot.status=="READY_MANUAL")}
     }
     public static func canRelease(state:BambuManualState,central:SlotState,spoolID:Int,slot:String)->Bool {
-        guard state.valid,state.writesEnabled,fullyReconciled(central),let row=central.rows?.first(where:{$0.id==spoolID}),base(row),row.manualBambuSlot==slot,!central.slots.contains(where:{$0.printerID==1 && $0.spoolID==spoolID}) else{return false}
+        guard state.valid,state.permits(slot),fullyReconciled(central),let row=central.rows?.first(where:{$0.id==spoolID}),base(row),row.manualBambuSlot==slot,!central.slots.contains(where:{$0.printerID==1 && $0.spoolID==spoolID}) else{return false}
         return state.slots.contains{$0.slot==slot && $0.status=="MANUALLY_CONFIRMED" && $0.spoolID==spoolID}
     }
     public static func manualLocation(state:BambuManualState?,central:SlotState?,spoolID:Int)->BambuManualSlot? {
@@ -65,14 +84,15 @@ public struct BambuManualOperation:Codable,Equatable {
     public let spoolRef:String
     public let physicallyConfirmed:Bool
     public let ownNonOriginalConfirmed:Bool
-    enum CodingKeys:String,CodingKey{case operationID="operation_id",snapshotToken="snapshot_token",revision,action,slot,spoolRef="spool_ref",physicallyConfirmed="physically_confirmed",ownNonOriginalConfirmed="own_non_original_confirmed"}
+    public let physicalSlotClearConfirmed:Bool?
+    enum CodingKeys:String,CodingKey{case operationID="operation_id",snapshotToken="snapshot_token",revision,action,slot,spoolRef="spool_ref",physicallyConfirmed="physically_confirmed",ownNonOriginalConfirmed="own_non_original_confirmed",physicalSlotClearConfirmed="physical_slot_clear_confirmed"}
     static func hash(_ x:String)->Bool{x.range(of:#"^[a-f0-9]{64}$"#,options:.regularExpression) != nil}
-    public var valid:Bool {UUID(uuidString:operationID) != nil && operationID==operationID.lowercased() && Self.hash(snapshotToken) && revision>=0 && ["A1","A2","A3","A4","EXT"].contains(slot) && (ServerEndpoint.validCarrier(spoolRef) || spoolRef.range(of:#"^HL-[0-9]{6,12}$"#,options:.regularExpression) != nil) && physicallyConfirmed && ownNonOriginalConfirmed}
-    public static func make(state:BambuManualState,central:SlotState,spoolID:Int,slot:String,action:BambuManualAction,confirmed:Bool)->BambuManualOperation? {
-        guard confirmed,let row=central.rows?.first(where:{$0.id==spoolID}) else{return nil}
+    public var valid:Bool {UUID(uuidString:operationID) != nil && operationID==operationID.lowercased() && Self.hash(snapshotToken) && revision>=0 && ((slot=="A1" && physicalSlotClearConfirmed==true) || (slot=="EXT" && physicalSlotClearConfirmed==nil)) && (ServerEndpoint.validCarrier(spoolRef) || spoolRef.range(of:#"^HL-[0-9]{6,12}$"#,options:.regularExpression) != nil) && physicallyConfirmed && ownNonOriginalConfirmed}
+    public static func make(state:BambuManualState,central:SlotState,spoolID:Int,slot:String,action:BambuManualAction,confirmed:Bool,slotClearConfirmed:Bool=false)->BambuManualOperation? {
+        guard confirmed,state.permits(slot),(slot=="A1" && slotClearConfirmed || slot=="EXT" && !slotClearConfirmed),let row=central.rows?.first(where:{$0.id==spoolID}) else{return nil}
         if action == .assign {guard BambuManualPolicy.targets(state:state,central:central,spoolID:spoolID).contains(where:{$0.slot==slot}) else{return nil}}
         else{guard BambuManualPolicy.canRelease(state:state,central:central,spoolID:spoolID,slot:slot) else{return nil}}
-        let result=BambuManualOperation(operationID:UUID().uuidString.lowercased(),snapshotToken:state.snapshotToken,revision:state.revision,action:action,slot:slot,spoolRef:row.reference,physicallyConfirmed:true,ownNonOriginalConfirmed:true)
+        let result=BambuManualOperation(operationID:UUID().uuidString.lowercased(),snapshotToken:state.snapshotToken,revision:state.revision,action:action,slot:slot,spoolRef:row.reference,physicallyConfirmed:true,ownNonOriginalConfirmed:true,physicalSlotClearConfirmed:slot=="A1" ? true:nil)
         return result.valid ? result:nil
     }
     public func request(endpoint:ServerEndpoint)throws->URLRequest {
@@ -98,7 +118,8 @@ public struct BambuManualReceipt:Decodable {
     public func readback(_ state:BambuManualState,central:SlotState,operation op:BambuManualOperation,spool:Int)->Bool {
         guard matches(op,spool:spool),state.valid,let rev=revision,state.revision>=rev,central.errors==[],let head=state.slots.first(where:{$0.slot==op.slot}),let row=central.rows?.first(where:{$0.id==spool}),!row.archived,!row.rfidProtected else{return false}
         if op.action == .assign{return head.status=="MANUALLY_CONFIRMED" && head.spoolID==spool && row.manualBambuSlot==op.slot && row.localManualSlot==nil}
-        return head.spoolID==nil && head.status != "MANUALLY_CONFIRMED" && row.manualBambuSlot==nil && !state.slots.contains(where:{$0.spoolID==spool && $0.status=="MANUALLY_CONFIRMED"})
+        let releaseStatuses=op.slot=="A1" ? ["MANUAL_CONFIRM_REQUIRED","UNKNOWN_HOLD"]:["READY_MANUAL","UNKNOWN_HOLD"]
+        return head.spoolID==nil && releaseStatuses.contains(head.status) && row.manualBambuSlot==nil && !state.slots.contains(where:{$0.spoolID==spool && $0.status=="MANUALLY_CONFIRMED"})
     }
 }
 public struct PendingBambuManual:Codable,Identifiable,Equatable {

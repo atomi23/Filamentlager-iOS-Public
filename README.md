@@ -103,3 +103,6 @@ Bestand prüfen: getrennte serverseitige Sicht auf bestätigte und zu prüfende 
 Manuelle Bambu-Lagerzuordnung nur bei bestätigter Serverfähigkeit: freigegebene A1–A4/EXT, eigene nicht originale Rolle, physisches Einlegen/Entnehmen bestätigen, vorhandenen WonderMaker-Platz zuerst freigeben und Datenbankabgleich abwarten. Kein AMS-/RFID-/Gewichts-/Verbrauchsschreibvorgang. Unbekannte oder geschützte Plätze bleiben gesperrt.
 
 Bestandskarte vollständig antippbar: eine Rollendetailansicht mit Hersteller, Material, Farbe, Restgewicht/Herkunft, bestätigtem bzw. gemeldetem Standort und HC/RP/Original-RFID-Status. Kontextaktionen nutzen vorhandene bestätigte Editoren; Öffnen der Karte selbst schreibt nichts.
+
+### 0.1.13 (Build 14)
+Alle AMS-Plätze sind sichtbar und können zur Statusanzeige geöffnet werden. Aktuell erkanntes Original bleibt geschützt; nach Rollenwechsel neu prüfen. A1 nur bei frischer, expliziter Serverfreigabe MANUAL_CONFIRM_REQUIRED und separater Bestätigung des tatsächlich freien Platzes sowie der eigenen Rolle. EXT unveränderte Bestätigung; fehlende oder widersprüchliche Daten bleiben gesperrt. Kein RFID-/AMS-/Gewichts-/Verbrauchsschreiben.

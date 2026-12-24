@@ -715,3 +715,34 @@ extension CoreTests {
         var disk=OfflineData();disk.bambuManualEdits=[PendingBambuManual(origin:ep.origin.absoluteString,serverID:sid,spoolID:42,operation:op,status:.uncertain,message:nil)];let restored=try JSONDecoder().decode(OfflineData.self,from:JSONEncoder().encode(disk));XCTAssertEqual(restored.bambuManualEdits?.first?.operation,op);XCTAssertTrue(restored.replayable(origin:ep.origin.absoluteString,serverID:sid).isEmpty)
     }
 }
+
+
+extension CoreTests {
+    func testScopedA1RequiresIndependentPhysicalSlotClearAndExactPayload() throws {
+        let token=String(repeating:"a",count:64),ep=try XCTUnwrap(ServerEndpoint("https://filament.example.lan"))
+        var row:[String:Any]=["id":42,"hl_id":"HL-000042","archived":false,"rfid_protected":false,"native_bambu_tagged":false,"possibly_device_location":false,"native_filament_id":8,"remaining_weight":820,"package_form":"complete"]
+        let writer:[String:Any]=["status":"ACTIVE_DB_BOUNDARY","native_write":"ACTIVE_SQLITE_CAS","reason":"VERIFIED_EXCLUSIVE_SQLITE_TRIGGER_BOUNDARY","pending_assign":[],"pending_release":[],"observed_revision":7,"legacy_native_sync_field":"OFF_LEGACY_TRANSPORT_ONLY"]
+        var centralRaw:[String:Any]=["revision":7,"snapshot_token":token,"fixture":false,"authority":"MANUAL_UI_ONLY","native_sync":"OFF","usage_sync":"OFF","errors":[],"rows":[row],"slots":[],"native_writer":writer]
+        func central()throws->SlotState {try JSONDecoder().decode(SlotState.self,from:JSONSerialization.data(withJSONObject:centralRaw))}
+        var heads:[[String:Any]]=[["slot":"A1","status":"MANUAL_CONFIRM_REQUIRED","reason":"fresh paired no-positive; not proof empty"],["slot":"A2","status":"PROTECTED_ORIGINAL","reason":"detected original","spool_id":3],["slot":"A3","status":"PROTECTED_ORIGINAL","reason":"detected original","spool_id":4],["slot":"A4","status":"PROTECTED_ORIGINAL","reason":"detected original","spool_id":5],["slot":"EXT","status":"READY_MANUAL","reason":"manual"]]
+        var raw:[String:Any]=["schema":"manual-bambu-placement-v1","revision":1,"snapshot_token":token,"fixture":false,"native_sync":"OFF","usage_sync":"OFF","manual_only":true,"writes_enabled":true,"writable_slots":["A1","EXT"],"slots":heads]
+        func state()throws->BambuManualState {try JSONDecoder().decode(BambuManualState.self,from:JSONSerialization.data(withJSONObject:raw))}
+        let before=try state();XCTAssertTrue(before.valid);XCTAssertEqual(BambuManualPolicy.targets(state:before,central:try central(),spoolID:42).map(\.slot),["A1","EXT"])
+        XCTAssertNil(BambuManualOperation.make(state:before,central:try central(),spoolID:42,slot:"A1",action:.assign,confirmed:true));XCTAssertNil(BambuManualOperation.make(state:before,central:try central(),spoolID:42,slot:"A1",action:.assign,confirmed:false,slotClearConfirmed:true));XCTAssertNil(BambuManualOperation.make(state:before,central:try central(),spoolID:42,slot:"A2",action:.assign,confirmed:true,slotClearConfirmed:true))
+        let a1=try XCTUnwrap(BambuManualOperation.make(state:before,central:try central(),spoolID:42,slot:"A1",action:.assign,confirmed:true,slotClearConfirmed:true))
+        let ext=try XCTUnwrap(BambuManualOperation.make(state:before,central:try central(),spoolID:42,slot:"EXT",action:.assign,confirmed:true))
+        let a1Body=try XCTUnwrap(JSONSerialization.jsonObject(with:XCTUnwrap(a1.request(endpoint:ep).httpBody)) as? [String:Any]);let extBody=try XCTUnwrap(JSONSerialization.jsonObject(with:XCTUnwrap(ext.request(endpoint:ep).httpBody)) as? [String:Any])
+        XCTAssertEqual(a1Body["physical_slot_clear_confirmed"] as? Bool,true);XCTAssertNil(extBody["physical_slot_clear_confirmed"]);XCTAssertEqual(Set(a1Body.keys).subtracting(Set(extBody.keys)),Set(["physical_slot_clear_confirmed"]))
+        raw["writes_enabled"]=false;XCTAssertTrue(BambuManualPolicy.targets(state:try state(),central:try central(),spoolID:42).isEmpty);raw["writes_enabled"]=true
+        heads[0]["status"]="UNKNOWN_HOLD";raw["slots"]=heads;XCTAssertEqual(BambuManualPolicy.targets(state:try state(),central:try central(),spoolID:42).map(\.slot),["EXT"])
+        raw["writable_slots"]=["A2","EXT"];XCTAssertFalse((try state()).valid);raw["writable_slots"]=["A1","EXT"]
+        heads[0]["status"]="MANUALLY_CONFIRMED";heads[0]["spool_id"]=42;raw["slots"]=heads;raw["revision"]=2;row["manual_bambu_slot"]="A1";centralRaw["rows"]=[row]
+        let assigned=try state();XCTAssertTrue(BambuManualPolicy.canRelease(state:assigned,central:try central(),spoolID:42,slot:"A1"));XCTAssertNil(BambuManualOperation.make(state:assigned,central:try central(),spoolID:42,slot:"A1",action:.release,confirmed:true))
+        let release=try XCTUnwrap(BambuManualOperation.make(state:assigned,central:try central(),spoolID:42,slot:"A1",action:.release,confirmed:true,slotClearConfirmed:true))
+        let receiptRaw:[String:Any]=["status":"CENTRAL_BAMBU_MANUAL_SAVED","operation_id":release.operationID,"action":"release","spool_id":42,"slot":"A1","revision":3,"native_sync":"OFF","usage_sync":"OFF","native_changed":false,"weight_changed":false,"fixture":false,"replayed":false]
+        let receipt=try JSONDecoder().decode(BambuManualReceipt.self,from:JSONSerialization.data(withJSONObject:receiptRaw));XCTAssertFalse(receipt.readback(assigned,central:try central(),operation:release,spool:42))
+        heads[0]["status"]="CONFLICT_HOLD";raw["slots"]=heads;XCTAssertFalse(BambuManualPolicy.canRelease(state:try state(),central:try central(),spoolID:42,slot:"A1"))
+        heads[0]["status"]="UNKNOWN_HOLD";heads[0].removeValue(forKey:"spool_id");raw["slots"]=heads;raw["revision"]=3;row.removeValue(forKey:"manual_bambu_slot");centralRaw["rows"]=[row]
+        XCTAssertTrue(receipt.readback(try state(),central:try central(),operation:release,spool:42));XCTAssertEqual(BambuManualPolicy.targets(state:try state(),central:try central(),spoolID:42).map(\.slot),["EXT"])
+    }
+}
