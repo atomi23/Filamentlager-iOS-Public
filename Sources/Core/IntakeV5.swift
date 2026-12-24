@@ -1,0 +1,102 @@
+import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+
+public enum IntakeCondition:String,Codable,Equatable {case sealed,used,unknown}
+public enum DensityProvenance:String,Codable,Equatable {case manufacturerValue="manufacturer_value",userApprovedMaterialEstimate="user_approved_material_estimate"}
+public enum RemainingProvenance:String,Codable,Equatable {case labelNominal="label_nominal",userEstimate="user_estimate",measuredNet="measured_net"}
+public enum IntakeDraftPolicy {
+    public static func number(_ text:String?)->Double? {
+        guard let text=text,let value=Double(text.replacingOccurrences(of:",",with:".")),value.isFinite else{return nil};return value
+    }
+    public static func materialDensityReference(_ material:String)->Double? {
+        switch material.trimmingCharacters(in:.whitespacesAndNewlines).uppercased(){case "PETG":return 1.27;case "PLA":return 1.24;case "ABS":return 1.04;default:return nil}
+    }
+    public static func remainingValid(_ draft:EnrollmentDraft)->Bool {
+        guard let condition=draft.condition,let nominal=number(draft.labelNet),nominal>0,let value=number(draft.remainingText),value>=0,value<=nominal,
+              let provenance=draft.remainingProvenance,draft.confirmedRemaining==true else{return false}
+        switch condition {
+        case .sealed:return value==nominal && provenance == .labelNominal
+        case .used:return draft.form == .spool && (provenance == .userEstimate || provenance == .measuredNet)
+        case .unknown:return false
+        }
+    }
+    public static func densityValid(_ draft:EnrollmentDraft)->Bool {
+        guard let density=number(draft.densityText),(0.1...30).contains(density),let provenance=draft.densityProvenance else{return false}
+        return draft.confirmedDensityEstimate == (provenance == .userApprovedMaterialEstimate)
+    }
+}
+public struct V5Preflight:Decodable {
+    public let schema:String
+    public let serverID:String
+    public let catalogIdentity:String
+    public let capability:String
+    enum CodingKeys:String,CodingKey{case schema,capability;case serverID="server_id",catalogIdentity="catalog_identity"}
+    public var valid:Bool {schema=="mobile-inventory-edit-v1" && capability=="confirmed-new-product-v2-provenance" && UUID(uuidString:serverID) != nil && catalogIdentity.range(of:#"^[a-f0-9]{64}$"#,options:.regularExpression) != nil}
+}
+public struct V5Operation:Codable,Equatable {
+    public let base:NewProductOperation
+    public let densityProvenance:DensityProvenance
+    public let confirmedDensityEstimate:Bool
+    public let condition:IntakeCondition
+    public let remainingGrams:Double
+    public let remainingProvenance:RemainingProvenance
+    public let confirmedRemaining:Bool
+    public var operationID:String{base.operationID}
+    public var serverID:String{base.serverID}
+    public static func make(preflight:V5Preflight,draft:EnrollmentDraft,productConfirmed:Bool,physicalConfirmed:Bool,createVendor:Bool)->V5Operation? {
+        guard preflight.valid,IntakeDraftPolicy.densityValid(draft),IntakeDraftPolicy.remainingValid(draft),
+              let density=draft.densityProvenance,let estimated=draft.confirmedDensityEstimate,let condition=draft.condition,
+              let remaining=IntakeDraftPolicy.number(draft.remainingText),let remainingSource=draft.remainingProvenance,
+              let base=NewProductOperation.makeConfirmedDraft(serverID:preflight.serverID,catalogIdentity:preflight.catalogIdentity,draft:draft,productConfirmed:productConfirmed,physicalConfirmed:physicalConfirmed,createVendor:createVendor) else{return nil}
+        let op=V5Operation(base:base,densityProvenance:density,confirmedDensityEstimate:estimated,condition:condition,remainingGrams:remaining,remainingProvenance:remainingSource,confirmedRemaining:true)
+        return op.valid ? op:nil
+    }
+    public var valid:Bool {
+        guard base.valid,confirmedRemaining,remainingGrams.isFinite,remainingGrams>=0,remainingGrams<=base.confirmedLabelNetGrams,
+              confirmedDensityEstimate==(densityProvenance == .userApprovedMaterialEstimate) else{return false}
+        switch condition{case .sealed:return remainingProvenance == .labelNominal && remainingGrams==base.confirmedLabelNetGrams
+        case .used:return base.form == .spool && (remainingProvenance == .userEstimate || remainingProvenance == .measuredNet)
+        case .unknown:return false}
+    }
+    public func request(endpoint ep:ServerEndpoint)throws->URLRequest {
+        guard valid,var body=try JSONSerialization.jsonObject(with:JSONEncoder().encode(base)) as? [String:Any] else{throw APIError.invalidData}
+        body["density_provenance"]=densityProvenance.rawValue;body["confirmed_density_estimate"]=confirmedDensityEstimate;body["condition"]=condition.rawValue
+        body["remaining_grams"]=remainingGrams;body["remaining_provenance"]=remainingProvenance.rawValue;body["confirmed_remaining"]=confirmedRemaining
+        var r=URLRequest(url:ep.url("/mobile/api/v1/enroll/new-product-v5"));r.httpMethod = "POST";r.setValue(ep.origin.absoluteString,forHTTPHeaderField:"Origin");r.setValue("application/json",forHTTPHeaderField:"Content-Type");r.setValue("application/json",forHTTPHeaderField:"Accept");r.httpBody=try JSONSerialization.data(withJSONObject:body,options:[.sortedKeys]);return r
+    }
+}
+public struct V5Receipt:Decodable {
+    public let status:String
+    public let operationID:String?
+    public let serverID:String?
+    public let productID:Int?
+    public let vendorID:Int?
+    public let spoolID:Int?
+    public let rowIdentity:String?
+    public let spoolReference:String?
+    public let form:EnrollmentForm?
+    public let initialWeight:Double?
+    public let remainingWeight:Double?
+    public let densityProvenance:DensityProvenance?
+    public let remainingProvenance:RemainingProvenance?
+    public let automaticUsageProvenanceOK:Bool?
+    public let replayed:Bool?
+    public let reason:String?
+    enum CodingKeys:String,CodingKey{case status,form,replayed,reason;case operationID="operation_id",serverID="server_id",productID="product_id",vendorID="vendor_id",spoolID="spool_id",rowIdentity="row_identity",spoolReference="spool_reference",initialWeight="initial_weight",remainingWeight="remaining_weight",densityProvenance="density_provenance",remainingProvenance="remaining_provenance",automaticUsageProvenanceOK="automatic_usage_provenance_ok"}
+    public func matches(_ op:V5Operation)->Bool {
+        guard status=="APPLIED",operationID==op.operationID,serverID==op.serverID,let product=productID,product>0,let vendor=vendorID,vendor>0,let id=spoolID,id>0,
+              let identity=rowIdentity,identity.range(of:#"^[a-f0-9]{64}$"#,options:.regularExpression) != nil,
+              form==op.base.form,initialWeight==op.base.confirmedLabelNetGrams,remainingWeight==op.remainingGrams,densityProvenance==op.densityProvenance,remainingProvenance==op.remainingProvenance,automaticUsageProvenanceOK == (op.densityProvenance == .manufacturerValue && op.remainingProvenance != .userEstimate),replayed != nil else{return false}
+        return spoolReference=="HL-"+String(repeating:"0",count:max(0,6-String(id).count))+String(id)
+    }
+}
+public struct PendingV5:Codable,Identifiable,Equatable {
+    public var id:String{operation.operationID}
+    public let origin:String
+    public let draftID:UUID
+    public let operation:V5Operation
+    public var status:MobileQueueStatus
+    public var message:String?
+}

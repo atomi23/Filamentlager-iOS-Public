@@ -133,7 +133,7 @@ public struct CarrierOperation:Codable,Equatable {
         return CarrierOperation(action:.issue,operationID:UUID().uuidString.lowercased(),revision:revision,snapshotToken:token,fillID:row.id,fillRef:row.hlID,carrierRef:nil,epoch:nil)
     }
     public static func makeActivate(state:CarrierState,carrier:Carrier,endpoint:ServerEndpoint,verified:URL?,confirmed:Bool)->CarrierOperation? {
-        guard confirmed,let verified=verified,let expected=state.pilotURL(endpoint:endpoint,carrier:carrier),verified==expected,
+        guard confirmed,state.poolActivationPermitted,let verified=verified,let expected=state.pilotURL(endpoint:endpoint,carrier:carrier),verified==expected,
               let revision=state.revision,let token=state.carrierSnapshotToken else{return nil}
         return CarrierOperation(action:.activate,operationID:UUID().uuidString.lowercased(),revision:revision,snapshotToken:token,fillID:carrier.currentFillID,fillRef:nil,carrierRef:carrier.id,epoch:carrier.epoch)
     }
@@ -207,7 +207,7 @@ extension CarrierState {
         return true
     }
     private func verifiedShelf(_ row:SlotRow)->Bool {
-        row.eligible && row.localManualSlot==nil && row.nativeFilamentID.map{$0>0}==true &&
+        row.eligible && row.localManualSlot==nil && row.manualBambuSlot==nil && row.nativeFilamentID.map{$0>0}==true &&
         row.remainingWeight.map{$0.isFinite && $0>=0}==true && (row.nativeDBProjectionStatus==nil || row.nativeDBProjectionStatus=="OFF")
     }
     public func canIssue(_ row:SlotRow)->Bool {
@@ -215,8 +215,13 @@ extension CarrierState {
         verifiedShelf(row) && !(packs.contains{$0.fillID==row.id}) && rows?.contains(where:{$0.id==row.id && $0.hlID==row.hlID && verifiedShelf($0) && $0.carrierID==nil && $0.packageForm=="complete"})==true
     }
     // Issued inactive carrier only, never a generic URL. Actual write still requires blank tag + explicit confirmation + exact readback.
+    public var poolActivationPermitted:Bool {
+        if labelPoolCapability==nil{return true}
+        guard poolAvailable,let policy=carrierPolicy else{return false}
+        return carriers.filter{$0.active}.count<policy.activeLimit
+    }
     public func pilotURL(endpoint:ServerEndpoint,carrier:Carrier)->URL? {
-        guard canPilot,carriers.count==1,let current=carriers.first,current.id==carrier.id,current.epoch==carrier.epoch,current.currentFillID==carrier.currentFillID,!current.active,!carrier.active,
+        guard canPilot,(poolAvailable || carriers.count==1),let current=carriers.first(where:{$0.id==carrier.id}),current.epoch==carrier.epoch,current.currentFillID==carrier.currentFillID,!current.active,!carrier.active,
               let row=rows?.first(where:{$0.id==carrier.currentFillID}),verifiedShelf(row),row.packageForm != "refill",row.carrierID==carrier.id,
               let url=endpoint.carrierURL(carrier.id),current.label?.kind=="carrier",current.label?.labelID==carrier.id,current.label?.url==url.absoluteString,current.label?.nfcURL==url.absoluteString else{return nil}
         return url
