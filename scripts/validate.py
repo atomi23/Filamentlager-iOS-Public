@@ -37,7 +37,7 @@ check((width,height,depth,color_type)==(1024,1024,8,2),"app icon RGB opaque 1024
 pbx=(ROOT/"Filamentlager.xcodeproj/project.pbxproj").read_text()
 asset_id=hashlib.sha256(b"App/Assets.xcassetsbuild").hexdigest()[:24].upper()
 check("lastKnownFileType=folder.assetcatalog" in pbx and ("isa=PBXResourcesBuildPhase;buildActionMask=2147483647;files=("+asset_id) in pbx and pbx.count("ASSETCATALOG_COMPILER_APPICON_NAME=AppIcon")==2,"Xcode resource and AppIcon config")
-check(pbx.count("MARKETING_VERSION=0.1.9;CURRENT_PROJECT_VERSION=10")==2,"version 0.1.9 build 10")
+check(pbx.count("MARKETING_VERSION=0.1.10;CURRENT_PROJECT_VERSION=11")==2,"version 0.1.10 build 11")
 print("ICON_AND_COLOR_STATIC_PASS")
 check('endpoint.url("/mobile/api/v1/edit")' in source and 'get("/mobile/api/v1/state"' in source and 'options:.atomic' in source,"atomic mobile edit queue and restricted endpoint")
 check("markAttempt(id:" in ui and "canWriteNFC" in ui and "freshPhysical" in ui,"persisted retry and online physical gates")
@@ -120,7 +120,7 @@ print("V4_NEW_PRODUCT_STATIC_PASS")
 
 assignment=(ROOT/'App/NativeAssignmentWizard.swift').read_text(encoding='utf-8')
 placement=(ROOT/'Sources/Core/PlacementPolicy.swift').read_text(encoding='utf-8')
-check('selectedTab=4' in main and 'homeTab.tabItem' in main and all(title in main for title in ['Rolle erfassen','Rolle zuweisen / umsetzen','Etiketten drucken','Rolle scannen / anzeigen']),"four action default home menu")
+check('selectedTab=4' in main and 'homeTab.tabItem' in main and all(title in main for title in ['Rolle erfassen','Rolle zuweisen / umsetzen','Etiketten drucken','Rollen-Info']),"four action default home menu")
 check('.sheet(item:$assignmentInput)' in main and 'assignmentInput==nil' in main and 'directPoolClaim' not in main,"single root assignment sheet and NFC result isolation")
 check('case .claim(let proof)' in assignment and 'onContinueCarrier' in assignment and 'onPlacement' in assignment and 'onVerified' in assignment,"single route transitions without stacking claim/setup/place modals")
 check('onDismiss:{if let raw=cameraCode' in assignment and 'awaitingNFC' in assignment and 'raw==url.absoluteString' in assignment,"scan source provenance and camera dismissal before routing")
@@ -129,7 +129,7 @@ check('model.saveSlot(input:t,spoolID:spoolID,confirmed:true)' in assignment and
 check('Nur beobachtet bzw. geschützt' in assignment and 'ordinaryShelf' in placement,"Bambu and external feed remain read-only")
 print("HOME_GUIDED_ASSIGNMENT_STATIC_PASS")
 
-check("Rolle nicht gefunden? Neue Rolle aufnehmen" in claim and "Neue Rolle: Herstelleretikett fotografieren" in claim and "Neue Rolle manuell aufnehmen" in claim and "else if selected != nil {stockSection;newRollSection}" in claim,"prominent missing roll capture and preselected verified new role before stock list")
+check("Rolle nicht gefunden? Neue Rolle aufnehmen" in claim and "Neue Rolle: Herstelleretikett fotografieren" in claim and "Neue Rolle manuell aufnehmen" in claim and "else if selected != nil {stockSection}" in claim,"prominent missing roll capture and preselected verified new role before stock list")
 check("Unbekannte Produkte bleiben ein Entwurf" not in claim and "Neue oder unklare Produkte bleiben Entwürfe" not in main,"V4 online unknown product guidance not misleading")
 print("PROMINENT_NEW_ROLL_STATIC_PASS")
 
@@ -145,3 +145,14 @@ check('bekanntem Produkt' not in intake or 'Gebrauchte Rolle zu bereits vorhande
 check('NativeIntakeWizard(model:model,input:value' in claim and 'resumeAfterEnrollment' in claim,"free HC context retained through intake and verified new spool callback")
 check("enrollmentInput=EnrollmentInput" not in main and "$enrollmentInput" not in main and "photoAlreadyCaptured:true" in main,"all main enrollment entrances route into the same one-question intake wizard")
 print("V5_ONE_QUESTION_INTAKE_STATIC_PASS")
+
+finish=(ROOT/'App/GuidedCarrierFinish.swift').read_text(encoding='utf-8')
+check('GuidedCarrierFinish(model:model' in assignment and 'case .attach:' in finish and 'case .write:' in finish and 'case .read:' in finish and 'case .activate:' in finish and 'GuidedFinishPolicy.exactAttachment' in finish and 'awaitingRead' in finish and 'awaitingWrite' in finish,"guided HC separate pages and exact proof")
+check('model.activateCarrier(c,verified:scanned,confirmed:attached)' in finish and 'model.onlineCarrierEdits.isEmpty' in finish and 'carrier?.active==true' in finish,"explicit activation, no duplicate reservation and online readback")
+check('locationVerified' in assignment and 'mobileLocation:model.mobileRow(spoolID)?.fields.location' in assignment and 'model.queuedEdits.contains' in assignment and 'GuidedFinishPolicy.slotVerified' in assignment,"placement summary gated on verified stock/slot readback")
+print("GUIDED_COMPLETION_STATIC_PASS")
+
+info=(ROOT/'App/NativeRollInfo.swift').read_text(encoding='utf-8')
+check('homeAction("Rollen-Info"' in main and 'sheet(isPresented:$rollInfo)' in main and 'assignmentInput==nil && !rollInfo' in main and 'model.refresh(allowReplay:false)' in info and 'nfc.write(' not in info and 'model.claim' not in info and 'model.saveSlot' not in info,"explicit separate read-only roll info action with no mutation")
+check('RollInfoPolicy.resolve' in info and 'case .freeCarrier' in info and 'case .pack' in info and 'Geschützter Original-RFID' in info and 'RollInfoPolicy.weightDescription' in info,"roll info exact HC/RP/HL and weight provenance")
+print("READ_ONLY_ROLL_INFO_STATIC_PASS")

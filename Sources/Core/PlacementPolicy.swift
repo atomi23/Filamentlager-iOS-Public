@@ -26,3 +26,59 @@ public enum PlacementPolicy {
         return !trimmed.isEmpty && trimmed==value && MobileEditOperation.validValue(value,field:.location) && !value.localizedCaseInsensitiveContains("Externe Zufuhr") && !value.localizedCaseInsensitiveContains("External") && !["A1","A2","A3","A4"].contains(value.uppercased())
     }
 }
+
+/// Completion UI never substitutes an inferred or stale identity for fresh readback.
+public enum GuidedFinishPolicy {
+    public static func exactAttachment(raw:String,expected:URL,current:URL?,attached:Bool)->Bool {
+        attached && current==expected && raw==expected.absoluteString
+    }
+    public static func slotVerified(fresh:Bool,state:SlotState?,spoolID:Int,slot:String)->Bool {
+        guard fresh,let state=state else{return false}
+        return PlacementPolicy.currentLocalSlot(state:state,spoolID:spoolID)?.slot==slot
+    }
+    public static func shelfVerified(fresh:Bool,reportedPlacement:Bool,eligible:Bool,pending:Bool,stockLocation:String?,mobileLocation:String?,expected:String)->Bool {
+        fresh && !reportedPlacement && eligible && !pending && PlacementPolicy.ordinaryShelf(expected) && stockLocation==expected && mobileLocation==expected
+    }
+}
+
+/// Read-only identity resolution: product barcodes never select a physical roll.
+public enum RollInfoIdentity:Equatable {
+    case spool(Int),carrier(String,Int,Bool),freeCarrier(String),pack(String,Int,Bool),unknown
+}
+public enum RollInfoPolicy {
+    private static func exactCarrier(_ c:Carrier,_ ep:ServerEndpoint)->Bool {
+        guard let u=ep.carrierURL(c.id) else{return false}
+        return c.label?.kind=="carrier" && c.label?.labelID==c.id && c.label?.url==u.absoluteString && c.label?.nfcURL==u.absoluteString
+    }
+    public static func resolve(_ raw:String,endpoint:ServerEndpoint,stock:[Spool],carriers:CarrierState?)->RollInfoIdentity {
+        func validStock(_ id:Int)->Bool {stock.filter{$0.id==id && $0.archived != true}.count==1}
+        switch endpoint.classify(raw) {
+        case .spool(let id):return validStock(id) ? .spool(id):.unknown
+        case .carrier(let ref):
+            let matches=carriers?.carriers.filter{$0.id==ref} ?? []
+            let pool=carriers?.labelPool?.filter{$0.id==ref} ?? []
+            guard matches.count<=1,pool.count<=1 else{return .unknown}
+            if let c=matches.first,exactCarrier(c,endpoint),validStock(c.currentFillID),pool.first.map({row in row.state=="claimed" && (row.claimedFillID==c.currentFillID || c.history?.contains(where:{entry in entry.fillID==row.claimedFillID})==true) && row.exactURL(endpoint) != nil}) ?? true {return .carrier(ref,c.currentFillID,c.active)}
+            if matches.isEmpty,let p=pool.first,p.state=="reserved",p.claimedFillID==nil,p.exactURL(endpoint) != nil{return .freeCarrier(ref)}
+            return .unknown
+        case .pack(let ref):
+            let matches=carriers?.packs.filter{$0.id==ref} ?? []
+            guard matches.count==1,let p=matches.first,let u=endpoint.packURL(ref),p.label?.kind=="pack",p.label?.labelID==ref,p.label?.url==u.absoluteString,p.label?.nfcURL==nil,validStock(p.fillID) else{return .unknown}
+            if p.state=="ready",p.consumedCarrier==nil,p.consumedEpoch==nil{return .pack(ref,p.fillID,false)}
+            if p.state=="consumed",let hc=p.consumedCarrier,ServerEndpoint.validCarrier(hc),p.consumedEpoch.map({$0>0})==true{return .pack(ref,p.fillID,true)}
+            return .unknown
+        default:return .unknown
+        }
+    }
+    public static func weightDescription(_ spool:Spool)->String {
+        guard let g=spool.remainingWeight,g.isFinite,g>=0 else{return "Restgewicht unbekannt"}
+        let prefix:String
+        switch spool.extra?.decodedRemainingProvenance {
+        case "user_estimate":prefix="Geschätzter Rest"
+        case "measured_net":prefix="Bestand (Basis: gemessenes Netto)"
+        case "label_nominal":prefix="Bestand (Etikett-Nennwert als Ausgangspunkt)"
+        default:prefix="Erfasster Rest (Mess-/Schätzquelle unbekannt)"
+        }
+        return prefix+": "+String(format:"%.0f g",g)
+    }
+}

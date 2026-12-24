@@ -40,13 +40,13 @@ struct NativeAssignmentWizard:View {
                 // Replaces the content of this one sheet rather than presenting another assignment sheet.
                 NativePoolClaim(model:model,nfc:nfc,input:proof,onContinueCarrier:{value in stage = .setup(value)})
             case .setup(let carrier):
-                NativeCarrierSetup(model:model,nfc:nfc,input:carrier,onPlacement:{id in stage = .location(id)})
+                GuidedCarrierFinish(model:model,nfc:nfc,input:carrier,onPlacement:{id in stage = .location(id)})
             case .location(let id):
                 NativePlacementPage(model:model,origin:input.origin,spoolID:id,onRescan:{nfc.cancel();stage = .scan})
             case .intake(let intake):
                 NativeIntakeWizard(model:model,input:intake,onVerified:{id in stage = .label(id)})
             case .label(let id):
-                IntakeLabelPage(model:model,nfc:nfc,origin:input.origin,spoolID:id,onPool:{stage = .claim($0)},onSkip:{routeToSpool(id)})
+                IntakeLabelPage(model:model,nfc:nfc,origin:input.origin,spoolID:id,onPool:{stage = .claim($0)},onSkip:{routeToSpool(id)},onOwnLabel:{stage = .setup(CarrierSetupInput(origin:input.origin,spoolID:id))})
             }
         }
     }
@@ -141,11 +141,14 @@ private struct NativePlacementPage:View {
     let onRescan:()->Void
     @Environment(\.dismiss) private var dismiss
     @State private var target:SlotEditorInput?
-    @State private var confirmed=false
     @State private var shelf=""
     @State private var shelfConfirmed=false
     @State private var saving=false
     @State private var message=""
+    @State private var desiredSlot:String?
+    @State private var desiredShelf:String?
+    @State private var showShelf=false
+    @State private var showReadOnly=false
     private var spool:Spool?{model.stock.first(where:{$0.id==spoolID})}
     private var row:SlotRow?{model.slots?.rows?.first(where:{$0.id==spoolID})}
     private var fresh:Bool{origin==model.origin && model.verifiedServerID != nil && model.pending==nil && !model.busy && !model.mutationBusy && !model.dataMutationBusy && !saving}
@@ -153,83 +156,102 @@ private struct NativePlacementPage:View {
     private var current:Slot?{guard let state=model.slots else{return nil};return PlacementPolicy.currentLocalSlot(state:state,spoolID:spoolID)}
     private var targets:[Slot]{guard fresh,let state=model.slots else{return []};return PlacementPolicy.eligibleTargets(state:state,spoolID:spoolID)}
     private var shelfChoices:[String]{Array(Set(["Regal","Lager"]+model.stock.compactMap(\.location))).filter(PlacementPolicy.ordinaryShelf).sorted()}
+    private var locationVerified:Bool {
+        guard fresh else{return false}
+        if let key=desiredSlot{return GuidedFinishPolicy.slotVerified(fresh:fresh,state:model.slots,spoolID:spoolID,slot:key)}
+        if let value=desiredShelf{return GuidedFinishPolicy.shelfVerified(fresh:fresh,reportedPlacement:hasReportedPlacement,eligible:row?.eligible==true,pending:model.queuedEdits.contains(where:{$0.operation.spoolID==spoolID}),stockLocation:spool?.location,mobileLocation:model.mobileRow(spoolID)?.fields.location,expected:value)}
+        return false
+    }
     var body:some View {
         NavigationStack {
-            Form {
-                identitySection
-                if let current=current {releaseSection(current)}
-                else if row?.localManualSlot != nil || hasReportedPlacement {Text("Bisheriger Druckerplatz ist nicht exakt freigegeben oder wird geschützt beobachtet. Erst online prüfen, nicht überschreiben.").foregroundStyle(.orange)}
-                else{headSection;shelfSection}
-                bambuSection
-                Section{Button("Server aktualisieren"){Task{await model.refresh()}}.buttonStyle(.borderless);Button("Andere Rolle scannen",action:onRescan).buttonStyle(.borderless)}
-                if !model.mutationStatus.isEmpty{Text(model.mutationStatus).font(.caption)}
-                if !model.mobileStatus.isEmpty{Text(model.mobileStatus).font(.caption)}
-                if !message.isEmpty{Text(message).font(.caption)}
-            }.navigationTitle("Wo ist diese Rolle?")
-                .toolbar{ToolbarItem(placement:.cancellationAction){Button("Fertig"){dismiss()}.disabled(saving)}}
+            VStack(alignment:.leading,spacing:16){
+                identity
+                if locationVerified {summary}
+                else if desiredSlot != nil || desiredShelf != nil {pendingPage}
+                else if let t=target {slotConfirmation(t)}
+                else if showShelf {shelfPage}
+                else if showReadOnly {readonlyPage}
+                else {destinationPage}
+                if saving{ProgressView()}
+                if !message.isEmpty{Text(message).font(.caption).foregroundStyle(.orange)}
+                Spacer(minLength:0)
+            }.padding(20).navigationTitle("Rolle zuweisen").navigationBarTitleDisplayMode(.inline)
+                .toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){dismiss()}.disabled(saving)}}
         }.interactiveDismissDisabled(saving)
     }
-    private var identitySection:some View {
-        Section("Erkannte Rolle"){
-            if let spool=spool{Text(spool.hl+" · "+spool.title).font(.headline);MaterialColorSwatches(colors:spool.filament?.colors ?? []);Text("Aktueller Lagerort: "+(spool.location ?? "unbekannt")).font(.caption)}
-            if let carrier=model.carriers?.carriers.first(where:{$0.currentFillID==spoolID}){Text(carrier.id).font(.caption)}
-            if !fresh{Text("Serverstand nicht frisch oder Vorgang läuft. Keine physische Zuordnung möglich.").foregroundStyle(.orange).font(.caption)}
+    private var identity:some View {VStack(alignment:.leading,spacing:5){
+        if let s=spool{Text(s.hl+" · "+s.title).font(.headline);MaterialColorSwatches(colors:s.filament?.colors ?? [])}
+        if let c=model.carriers?.carriers.first(where:{$0.currentFillID==spoolID}){Text(c.id).font(.caption.monospaced())}
+    }}
+    private func big(_ title:String,action:@escaping()->Void)->some View {Button(action:action){Text(title).frame(maxWidth:.infinity,minHeight:44)}.buttonStyle(.borderedProminent).controlSize(.large)}
+    private var destinationPage:some View {VStack(alignment:.leading,spacing:12){
+        Text("Wo befindet sich die Rolle?").font(.largeTitle.bold())
+        if !fresh{Text("Serverstand nicht frisch. Bitte aktualisieren.").foregroundStyle(.orange);Button("Server aktualisieren"){Task{await model.refresh()}}.buttonStyle(.bordered)}
+        if let slot=current {
+            Text("Aktuell: "+slot.display).font(.headline)
+            big("Sie bleibt in diesem Kopf"){desiredSlot=slot.slot}.disabled(!fresh)
+            Button("Rolle entnommen – Platz freigeben"){select(slot)}.buttonStyle(.bordered).disabled(!fresh)
+        }else if row?.localManualSlot != nil || hasReportedPlacement {
+            Text("Der bestehende Druckerplatz ist geschützt oder nicht eindeutig. Erst prüfen; kein Überschreiben.").foregroundStyle(.orange)
+        }else{
+            ForEach(targets){slot in big(slot.display){select(slot)}}
+            if targets.isEmpty{Text("Kein sicher freier WonderMaker-Kopf.").font(.caption)}
+            big("Regal / Lager"){shelf=spool?.location ?? "";showShelf=true}.disabled(!fresh || model.mobileRow(spoolID)?.allows(.location) != true || row?.eligible != true)
         }
-    }
-    private func releaseSection(_ slot:Slot)->some View {
-        Section("Aktueller Druckerplatz"){
-            Text(slot.display).font(.headline)
-            Button("Rolle entnommen – Platz freigeben"){select(slot)}.buttonStyle(.borderless).disabled(!fresh)
-            if target?.slot.id==slot.id {slotConfirmation(release:true)}
-            Text("Erst den bisherigen Platz physisch freigeben, danach den neuen wählen.").font(.caption)
-        }
-    }
-    private var headSection:some View {
-        Section("WonderMaker · freie Köpfe"){
-            ForEach(targets){slot in Button(slot.display){select(slot)}.buttonStyle(.borderless)}
-            if targets.isEmpty{Text("Kein freigegebener leerer Kopf oder keine sichere Rolle. Belegte/unbekannte oder geschützte Plätze werden nicht überschrieben.").font(.caption)}
-            if let target=target,target.slot.spoolID==nil {slotConfirmation(release:false)}
-        }
-    }
+        Button("Bambu AMS / externe Zufuhr"){showReadOnly=true}.buttonStyle(.bordered)
+        Button("Andere Rolle scannen",action:onRescan).buttonStyle(.bordered)
+    }}
     private func select(_ slot:Slot){
-        confirmed=false;shelfConfirmed=false
-        guard let editor=model.openEditor(slot) else{target=nil;message="Platz nicht sicher freigegeben.";return}
+        guard let editor=model.openEditor(slot) else{message="Platz nicht sicher freigegeben.";return}
         target=SlotEditorInput(slot:editor.slot,origin:editor.origin,revision:editor.revision,snapshotToken:editor.snapshotToken,preferredSpoolID:spoolID)
     }
-    private func slotConfirmation(release:Bool)->some View {
-        VStack(alignment:.leading){
-            if let t=target{Text(t.slot.display).font(.headline)}
-            Toggle(release ? "Genau diese Rolle wurde physisch entnommen.":"Genau diese Rolle liegt physisch in diesem Kopf.",isOn:$confirmed)
-            Button(release ? "Freigabe speichern":"Zuweisung speichern"){
-                guard confirmed,let t=target,fresh else{return};saving=true
-                Task{await model.saveSlot(input:t,spoolID:spoolID,confirmed:true);saving=false;confirmed=false;target=nil}
-            }.buttonStyle(.borderless).disabled(!confirmed || !fresh || target?.revision != model.slots?.revision || target?.snapshotToken != model.slots?.snapshotToken)
-        }
-    }
-    private var shelfSection:some View {
-        Section("Regal / Lager"){
-            if !hasReportedPlacement,row?.eligible==true,let mobile=model.mobileRow(spoolID),mobile.allows(.location){
-                Menu("Lagerort auswählen"){ForEach(shelfChoices,id:\.self){value in Button(value){shelf=value;shelfConfirmed=false;target=nil;confirmed=false}}}
-                TextField("Eigener Lagerort",text:$shelf).onChange(of:shelf){_ in shelfConfirmed=false}
-                Toggle("Rolle tatsächlich hier abgelegt.",isOn:$shelfConfirmed)
-                Button("Lagerort speichern"){saveShelf(mobile)}.buttonStyle(.borderless).disabled(!shelfConfirmed || !fresh || !PlacementPolicy.ordinaryShelf(shelf) || mobile.fields.location==shelf || model.queuedEdits.contains(where:{$0.operation.spoolID==spoolID}))
-            }else{Text("Kein freigegebenes Lagerort-Feld für diese Rolle. Bestehende Schutz-/Zuordnungsregeln bleiben aktiv.").font(.caption)}
-        }
-    }
+    private func slotConfirmation(_ t:SlotEditorInput)->some View {VStack(alignment:.leading,spacing:16){
+        Text(t.slot.spoolID==nil ? "Rolle eingelegt?":"Rolle entnommen?").font(.largeTitle.bold())
+        Text(t.slot.display).font(.headline)
+        Text(t.slot.spoolID==nil ? "Genau diese Rolle liegt physisch in diesem Kopf.":"Genau diese Rolle wurde physisch aus diesem Kopf entnommen.")
+        big(t.slot.spoolID==nil ? "Ja, Zuweisung speichern":"Ja, Platz freigeben"){
+            guard fresh,target?.revision==model.slots?.revision,target?.snapshotToken==model.slots?.snapshotToken else{return};saving=true
+            let release=t.slot.spoolID != nil
+            Task{await model.saveSlot(input:t,spoolID:spoolID,confirmed:true);saving=false;target=nil
+                if !release {desiredSlot=t.slot.slot};message=model.mutationStatus}
+        }.disabled(!fresh || t.revision != model.slots?.revision || t.snapshotToken != model.slots?.snapshotToken)
+        Button("Zurück"){target=nil}.buttonStyle(.bordered).disabled(saving)
+    }}
+    private var shelfPage:some View {VStack(alignment:.leading,spacing:16){
+        if !shelfConfirmed {Text("Welcher Lagerort?").font(.largeTitle.bold())
+        Menu("Lagerort auswählen"){ForEach(shelfChoices,id:\.self){value in Button(value){shelf=value;shelfConfirmed=false}}}.buttonStyle(.bordered)
+        TextField("Lagerort",text:$shelf).textFieldStyle(.roundedBorder).onChange(of:shelf){_ in shelfConfirmed=false}
+        big("Weiter"){shelfConfirmed=true}.disabled(!PlacementPolicy.ordinaryShelf(shelf))}
+        else {Text("Liegt die Rolle tatsächlich hier?").font(.largeTitle.bold());Text(shelf).font(.headline);big("Ja, Lagerort speichern"){if let mobile=model.mobileRow(spoolID){saveShelf(mobile)}}.disabled(!fresh || !PlacementPolicy.ordinaryShelf(shelf))}
+        Button("Zurück"){if shelfConfirmed{shelfConfirmed=false}else{showShelf=false}}.buttonStyle(.bordered).disabled(saving)
+    }}
     private func saveShelf(_ mobile:MobileRow){
         guard fresh,shelfConfirmed,PlacementPolicy.ordinaryShelf(shelf),let spool=spool,model.mobileRow(spoolID)==mobile,current==nil,!hasReportedPlacement,row?.eligible==true else{return}
-        target=nil;confirmed=false;saving=true
-        let input=model.editInput(spool),fields=MobileFields(location:shelf,comment:mobile.fields.comment,lotNumber:mobile.fields.lotNumber)
-        Task{let ok=await model.queueEdit(input,proposed:fields);saving=false;shelfConfirmed=false;message=ok ? "Lagerort zur sicheren Synchronisierung vorgemerkt.":"Lagerort nicht gespeichert. Serverstand prüfen."}
+        let value=shelf
+        if mobile.fields.location==value && spool.location==value{desiredShelf=value;return}
+        saving=true;let input=model.editInput(spool),fields=MobileFields(location:value,comment:mobile.fields.comment,lotNumber:mobile.fields.lotNumber)
+        Task{let ok=await model.queueEdit(input,proposed:fields);saving=false;if ok{desiredShelf=value;await model.refresh()}else{message="Lagerort nicht gespeichert. Serverstand prüfen."}}
     }
-    private var bambuSection:some View {
-        Section("Bambu AMS / externe Zufuhr"){
-            Text("Nur beobachtet bzw. geschützt. Hier keine neue AMS-/externe Zuordnung schreiben.").font(.caption)
-            ForEach((model.slots?.slots ?? []).filter{$0.printerID != 1}){slot in if slot.spoolID==spoolID{Text(slot.display+" · gemeldet").font(.caption)}}
-        }
-    }
+    private var readonlyPage:some View {VStack(alignment:.leading,spacing:16){
+        Text("Bambu AMS").font(.largeTitle.bold());Text("Nur beobachtet bzw. geschützt. Keine neue AMS- oder externe Zuordnung schreiben.")
+        ForEach((model.slots?.slots ?? []).filter{$0.printerID != 1 && $0.spoolID==spoolID}){slot in Text(slot.display+" · gemeldet")}
+        Button("Zurück"){showReadOnly=false}.buttonStyle(.bordered)
+    }}
+    private var pendingPage:some View {VStack(alignment:.leading,spacing:16){
+        Text("Standort wird geprüft").font(.title2.bold());Text("Erst nach exakter Serverbestätigung ist die Zuordnung fertig.")
+        big("Serverstand erneut prüfen"){Task{await model.refresh()}}
+        if model.pending != nil{Button("Denselben Vorgang prüfen"){Task{await model.retryPending()}}.buttonStyle(.bordered)}
+        if model.pending==nil && !model.queuedEdits.contains(where:{$0.operation.spoolID==spoolID}){Button("Zurück zur Ortswahl"){desiredSlot=nil;desiredShelf=nil;showShelf=false}.buttonStyle(.bordered)}
+    }}
+    private var summary:some View {VStack(alignment:.leading,spacing:15){
+        Label("Standort zentral bestätigt",systemImage:"checkmark.circle.fill").font(.title2.bold()).foregroundStyle(.green)
+        if let slot=desiredSlot,let c=current,c.slot==slot{Text(c.display).font(.headline);Text("Native Spoolman-Projektion: "+(c.nativeDBProjectionStatus ?? "unbekannt")).font(.caption)}
+        if let value=desiredShelf{Text(value).font(.headline)}
+        if let s=spool,let grams=s.remainingWeight {Text((s.extra?.decodedRemainingProvenance=="user_estimate" ? "Geschätzter Rest: ":"Erfasster Rest: ")+String(format:"%.0f g",grams))}
+        Text("Keine Druckerbefehle gesendet.").font(.caption)
+        big("Fertig"){dismiss()}
+    }}
 }
-
 
 private struct IntakeLabelPage:View {
     @ObservedObject var model:Lager
@@ -238,6 +260,7 @@ private struct IntakeLabelPage:View {
     let spoolID:Int
     let onPool:(PoolClaimInput)->Void
     let onSkip:()->Void
+    let onOwnLabel:()->Void
     @State private var camera=false
     @State private var pending:String?
     @State private var note=""

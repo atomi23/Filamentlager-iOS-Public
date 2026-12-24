@@ -88,3 +88,8 @@ Die Entwicklungsprüfung auf Windows beinhaltet Projektgenerator und statische R
 - Startseite „Rolle erfassen“: je eine eigene Frage, Zustand neu/gebraucht, Herstelleretikett fotografieren/auswählen, lokale OCR, nur fehlende Angaben ergänzen. Bestand durchsuchen hat einen eigenen Haupteinstieg. Bestehende Entwürfe behalten ihre Werte; Dichteherkunft wird ausdrücklich bestätigt.
 - Neue gebrauchte Rollen: Restmenge netto gemessen oder ausdrücklich geschätzt, keine automatische Nennfüllung. Verschweißte neue Rolle nur nach Bestätigung mit Etikett-Netto. Unbekannte Restmenge bleibt Entwurf. Dichte-Richtwert (z. B. PETG 1,27) ist eine ausdrückliche Schätzung, kein Herstellerwert. V5 nur nach bestätigter Serverfähigkeit, atomar, gleiche Vorgangs-ID bei unklarem Ausgang; geschätzte Provenienz sperrt automatische Verbrauchsfreigabe. Bereits bekanntes Produkt gebraucht bleibt mangels freigegebenem API im Entwurf.
 - Danach exakt zurückgelesene HL-Rolle: freies vorgedrucktes HC-Etikett optional scannen, NFC optional, physisch bestätigte Ortswahl. Bestehender HC-Kontext bleibt bei Aufnahme aus bereits gescanntem Etikett erhalten.
+
+### 0.1.10 (Build 11)
+Geführter Abschluss nach Rollenaufnahme: vorhandene HC-ID beibehalten, physisches Anbringen, optional NFC schreiben oder QR prüfen, Aktivierung erst nach exaktem Readback, Zielort einzeln bestätigen. Zentraler Erfolg erst nach Server-Readback; Bambu weiterhin beobachtet/geschützt.
+
+Rollen-Info: direkt aus Startseite NFC/QR lesen; HC/HL/RP-Status, Farbe, Hersteller, Material, Restgewicht (mit Quelle) und Standort nur anzeigen, kein Schreib-/Zuordnungsvorgang.

@@ -743,6 +743,7 @@ struct MainView: View {
     @State private var mobileEditor:MobileEditorInput?
     @State private var labelChooser=false
     @State private var assignmentInput:AssignmentInput?
+    @State private var rollInfo=false
     @State private var cameraPoolProof:PoolClaimInput?
     @State private var batchLabels=false
     @State private var carrierSetup:CarrierSetupInput?
@@ -846,15 +847,18 @@ struct MainView: View {
     private var assignmentSheetView:AnyView {
         AnyView(AnyView(enrollmentSheetView).sheet(item:$assignmentInput){input in NativeAssignmentWizard(model:model,nfc:nfc,input:input)})
     }
+    private var rollInfoSheetView:AnyView {
+        AnyView(AnyView(assignmentSheetView).sheet(isPresented:$rollInfo){NativeRollInfo(model:model,origin:model.origin)})
+    }
     private var basicObservedView: AnyView {
         AnyView(
-        AnyView(assignmentSheetView)
+        AnyView(rollInfoSheetView)
             .task {
                 if model.endpoint == nil { selectedTab = 3 }
                 await model.refresh()
             }
             .onReceive(nfc.$result.compactMap { $0 }) { value in
-                if carrierSetup == nil && refillSetup == nil && mobileEditor == nil && !labelChooser && assignmentInput==nil { selectedTab = 1; handleScanned(value) }
+                if carrierSetup == nil && refillSetup == nil && mobileEditor == nil && !labelChooser && assignmentInput==nil && !rollInfo { selectedTab = 1; handleScanned(value) }
             }
             .onChange(of: photo, perform: photoChanged)
         )
@@ -919,7 +923,7 @@ struct MainView: View {
                     }
                     homeAction("Etiketten drucken",detail:"A4-Bogen mit permanenten HC/RP-QRs",icon:"printer.fill"){batchLabels=true}
                     homeAction("Bestand durchsuchen",detail:"Rollen, Farben und Restbestand",icon:"shippingbox"){selectedTab=0}
-                    homeAction("Rolle scannen / anzeigen",detail:"Rolleninfo, Restbestand, NFC und QR",icon:"barcode.viewfinder"){selectedTab=1}
+                    homeAction("Rollen-Info",detail:"NFC oder QR lesen · nur anzeigen",icon:"info.circle.fill"){nfc.cancel();rollInfo=true}
                     Text(model.status).font(.caption).foregroundStyle(.secondary)
                 }.padding()
             }.navigationTitle("Filamentlager")

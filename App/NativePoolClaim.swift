@@ -36,7 +36,7 @@ struct NativePoolClaim:View {
             Form {
                 Section("Gelesener vorgedruckter HC-QR") {Text(input.hc).font(.headline);Text("Noch keine Zuordnung durch den Scan allein.").font(.caption)}
                 if let carrier=bound{boundSection(carrier)}
-                else if selected != nil {stockSection;newRollSection}
+                else if selected != nil {stockSection}
                 else{newRollSection;stockSection}
                 if !model.mutationStatus.isEmpty{Text(model.mutationStatus).font(.caption)}
             }.navigationTitle("Rolle zuordnen")

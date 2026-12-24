@@ -600,3 +600,43 @@ extension CoreTests {
         XCTAssertEqual(facts.vendor,"Eono");XCTAssertEqual(facts.density,1.27);XCTAssertNil(LabelFacts.parse("PETG White").density)
     }
 }
+
+
+extension CoreTests {
+    func testGuidedFinishRequiresExactAttachmentAndFreshStorageReadback() throws {
+        let expected=try XCTUnwrap(URL(string:"https://filament.example.lan/c/HC-ABCDEF0123456789"))
+        let different=try XCTUnwrap(URL(string:"https://filament.example.lan/c/HC-0000000000000000"))
+        XCTAssertTrue(GuidedFinishPolicy.exactAttachment(raw:expected.absoluteString,expected:expected,current:expected,attached:true))
+        XCTAssertFalse(GuidedFinishPolicy.exactAttachment(raw:expected.absoluteString,expected:expected,current:expected,attached:false))
+        XCTAssertFalse(GuidedFinishPolicy.exactAttachment(raw:different.absoluteString,expected:expected,current:expected,attached:true))
+        XCTAssertFalse(GuidedFinishPolicy.exactAttachment(raw:expected.absoluteString,expected:expected,current:different,attached:true))
+        XCTAssertFalse(GuidedFinishPolicy.exactAttachment(raw:expected.absoluteString,expected:expected,current:nil,attached:true))
+        XCTAssertTrue(GuidedFinishPolicy.shelfVerified(fresh:true,reportedPlacement:false,eligible:true,pending:false,stockLocation:"Regal",mobileLocation:"Regal",expected:"Regal"))
+        XCTAssertFalse(GuidedFinishPolicy.shelfVerified(fresh:false,reportedPlacement:false,eligible:true,pending:false,stockLocation:"Regal",mobileLocation:"Regal",expected:"Regal"))
+        XCTAssertFalse(GuidedFinishPolicy.shelfVerified(fresh:true,reportedPlacement:false,eligible:true,pending:true,stockLocation:"Regal",mobileLocation:"Regal",expected:"Regal"))
+        XCTAssertFalse(GuidedFinishPolicy.shelfVerified(fresh:true,reportedPlacement:true,eligible:true,pending:false,stockLocation:"Regal",mobileLocation:"Regal",expected:"Regal"))
+        XCTAssertFalse(GuidedFinishPolicy.shelfVerified(fresh:true,reportedPlacement:false,eligible:true,pending:false,stockLocation:"Lager",mobileLocation:"Regal",expected:"Regal"))
+        XCTAssertFalse(GuidedFinishPolicy.slotVerified(fresh:true,state:nil,spoolID:42,slot:"T1"))
+    }
+}
+
+
+extension CoreTests {
+    func testRollInfoReadsExactIdentityWithoutPhysicalBarcodeGuess() throws {
+        let ep=try XCTUnwrap(ServerEndpoint("https://filament.example.lan")),id="HC-ABCDEF0123456789",free="HC-0123456789ABCDEF",rp="RP-0123456789ABCDEF0123456789ABCDEF"
+        let stock=try JSONDecoder().decode([Spool].self,from:Data(#"[{"id":3,"remaining_weight":250,"extra":{"hl_remaining_provenance":"user_estimate"}},{"id":8,"remaining_weight":1000}]"#.utf8))
+        var state=try pilotState(active:true)
+        XCTAssertEqual(RollInfoPolicy.resolve(ep.carrierURL(id)!.absoluteString,endpoint:ep,stock:stock,carriers:state),.carrier(id,3,true))
+        XCTAssertEqual(RollInfoPolicy.resolve("HL-000003",endpoint:ep,stock:stock,carriers:state),.spool(3))
+        XCTAssertEqual(RollInfoPolicy.resolve("https://other.example.lan/slots/carriers/show/"+id,endpoint:ep,stock:stock,carriers:state),.unknown)
+        XCTAssertEqual(RollInfoPolicy.resolve("0123456789012",endpoint:ep,stock:stock,carriers:state),.unknown)
+        var json=try XCTUnwrap(JSONSerialization.jsonObject(with:JSONEncoder().encode(state)) as? [String:Any])
+        let freeURL=ep.carrierURL(free)!.absoluteString,rpURL=ep.packURL(rp)!.absoluteString
+        json["label_pool"]=[["carrier_id":free,"batch_id":"HB-0123456789ABCDEF","ordinal":1,"state":"reserved","label":["kind":"carrier","id":free,"url":freeURL,"nfc_url":freeURL]]]
+        json["packs"]=[["pack_id":rp,"fill_id":8,"state":"ready","label":["kind":"pack","id":rp,"url":rpURL]]]
+        state=try JSONDecoder().decode(CarrierState.self,from:JSONSerialization.data(withJSONObject:json))
+        XCTAssertEqual(RollInfoPolicy.resolve(freeURL,endpoint:ep,stock:stock,carriers:state),.freeCarrier(free))
+        XCTAssertEqual(RollInfoPolicy.resolve(rpURL,endpoint:ep,stock:stock,carriers:state),.pack(rp,8,false))
+        XCTAssertTrue(RollInfoPolicy.weightDescription(stock[0]).contains("Geschätzter Rest"));XCTAssertTrue(RollInfoPolicy.weightDescription(stock[1]).contains("unbekannt"))
+    }
+}
