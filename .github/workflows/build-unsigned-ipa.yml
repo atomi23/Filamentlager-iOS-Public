@@ -27,20 +27,22 @@ jobs:
           set -euo pipefail
           app="$RUNNER_TEMP/filament-build/Build/Products/Release-iphoneos/Filamentlager.app"
           test -x "$app/Filamentlager"
-          lipo -verify_arch arm64 "$app/Filamentlager"
+          lipo "$app/Filamentlager" -verify_arch arm64
           test ! -e "$app/_CodeSignature/CodeResources"
           test ! -e "$app/embedded.mobileprovision"
           mkdir -p packaging/Payload output
           ditto "$app" packaging/Payload/Filamentlager.app
           (cd packaging; /usr/bin/zip -qr "$GITHUB_WORKSPACE/output/Filamentlager-unsigned.ipa" Payload)
           unzip -t output/Filamentlager-unsigned.ipa
-          (cd output; shasum -a 256 Filamentlager-unsigned.ipa > SHA256SUMS)
+          cp App/Filamentlager.entitlements output/Filamentlager.entitlements
+          (cd output; shasum -a 256 Filamentlager-unsigned.ipa Filamentlager.entitlements > SHA256SUMS)
       - uses: actions/upload-artifact@v7
         with:
           name: Filamentlager-unsigned-IPA
           path: |
             output/Filamentlager-unsigned.ipa
             output/SHA256SUMS
+            output/Filamentlager.entitlements
           retention-days: 1
           compression-level: 0
           if-no-files-found: error
