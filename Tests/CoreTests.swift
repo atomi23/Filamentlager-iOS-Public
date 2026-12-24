@@ -393,3 +393,250 @@ extension CoreTests {
         XCTAssertFalse(measured.valid)
     }
 }
+
+extension CoreTests {
+    func testBatchLabelSelectionAndPhysicalGeometry() throws {
+        let ep=try XCTUnwrap(ServerEndpoint("https://filament.example.lan"))
+        let issued=BatchLabelPolicy.issued(state:try pilotState(active:false),endpoint:ep)
+        XCTAssertEqual(issued.map(\.kind),["HC"])
+        XCTAssertEqual(issued.first?.url,ep.carrierURL("HC-ABCDEF0123456789"))
+        let ready=BatchLabelPolicy.issued(state:try refillState(),endpoint:ep)
+        XCTAssertEqual(Set(ready.map(\.kind)),Set(["HC","RP"]))
+        XCTAssertEqual(BatchLabelPolicy.issued(state:try refillState(after:true),endpoint:ep).map(\.kind),["HC"])
+        XCTAssertTrue(BatchLabelPolicy.issued(state:try refillState(),endpoint:ServerEndpoint("https://other.example.lan")!).isEmpty)
+        let printed=[ready[0].id]
+        let automatic=BatchLabelPolicy.automatic(available:ready,printed:printed,saved:[ready[0].id,ready[1].id])
+        XCTAssertEqual(automatic,[ready[1].id]);XCTAssertNil(BatchLabelPolicy.selected([ready[0].id,ready[0].id],available:ready))
+        XCTAssertNil(BatchLabelPolicy.selected(["not-issued"],available:ready))
+        XCTAssertEqual(BatchLabelPolicy.selected(automatic,available:ready)?.first?.id,ready[1].id)
+        XCTAssertEqual(BatchLabelPolicy.position(0)?.x,16);XCTAssertEqual(BatchLabelPolicy.position(0)?.y,13.5)
+        XCTAssertEqual(BatchLabelPolicy.position(3)?.x,154);XCTAssertEqual(BatchLabelPolicy.position(23)?.y,243.5)
+        XCTAssertNil(BatchLabelPolicy.position(24));XCTAssertEqual(BatchLabelPolicy.diameterMM,40)
+        XCTAssertEqual(NDEFPolicy.decide(access:.readWrite,evidence:.matchingURI,writeRequested:true),.alreadyCorrect)
+        XCTAssertEqual(NDEFPolicy.decide(access:.readWrite,evidence:.otherContent,writeRequested:true),.refuse)
+    }
+}
+
+
+extension CoreTests {
+    func testPreprintedExactPoolAndOwnRewrite() throws {
+        let ep=try XCTUnwrap(ServerEndpoint("https://filament.example.lan"))
+        let batchID="HB-ABCDEF0123456789"
+        let encoded=try JSONEncoder().encode(pilotState())
+        var base=try XCTUnwrap(JSONSerialization.jsonObject(with:encoded) as? [String:Any])
+        base["carrier_policy"]=["issue_limit":25,"active_limit":2]
+        func capability(_ reserved:Int,_ claimed:Int,_ active:Int)->[String:Any] {
+            ["schema":"hc-preprint-pool-v1","batch_size":24,"reserved_count":reserved,"can_reserve":reserved==0,"claimed_limit":25,"active_limit":2,"claimed_count":claimed,"active_count":active]
+        }
+        base["label_pool_capability"]=capability(0,0,0);base["label_pool"]=[]
+        let initial=try JSONDecoder().decode(CarrierState.self,from:JSONSerialization.data(withJSONObject:base))
+        let reserve=try XCTUnwrap(PoolOperation.makeReserve(state:initial))
+        let body=try XCTUnwrap(JSONSerialization.jsonObject(with:XCTUnwrap(reserve.request(endpoint:ep).httpBody)) as? [String:Any])
+        XCTAssertEqual(Set(body.keys),Set(["operation_id","revision","snapshot_token","count","confirm_print_batch"]))
+        XCTAssertEqual(body["count"] as? Int,24)
+        var labels:[[String:String]]=[];var rows:[[String:Any]]=[]
+        for ordinal in 1...24 {
+            let id=String(format:"HC-%016llX",Int64(ordinal));let url=try XCTUnwrap(ep.carrierURL(id)).absoluteString
+            let label=["kind":"carrier","id":id,"url":url,"nfc_url":url]
+            labels.append(label);rows.append(["carrier_id":id,"batch_id":batchID,"ordinal":ordinal,"state":"reserved","label":label,"claimed_fill_id":NSNull()])
+        }
+        base["revision"]=2;base["label_pool_capability"]=capability(24,0,0);base["label_pool"]=rows
+        let state=try JSONDecoder().decode(CarrierState.self,from:JSONSerialization.data(withJSONObject:base))
+        XCTAssertTrue(state.poolAvailable);XCTAssertNil(PoolOperation.makeReserve(state:state))
+        XCTAssertEqual(BatchLabelPolicy.reserved(state:state,endpoint:ep).count,24)
+        let receiptCommon:[String:Any]=["status":"CARRIER_SAVED","fixture":false,"native_sync":"OFF","usage_sync":"OFF","production_native_changed":false,"weight_changed":false,"rfid_changed":false]
+        var r=receiptCommon;r["action"]="reserve_batch";r["revision"]=2;r["batch_id"]=batchID;r["labels"]=labels
+        let rr=try JSONDecoder().decode(PoolReceipt.self,from:JSONSerialization.data(withJSONObject:r))
+        XCTAssertTrue(rr.readback(state,operation:reserve,endpoint:ep))
+        let hc=try XCTUnwrap(state.labelPool?.first);let row=try XCTUnwrap(state.rows?.first);let url=try XCTUnwrap(hc.exactURL(ep))
+        XCTAssertNil(PoolOperation.makeClaim(state:state,carrier:hc,row:row,endpoint:ep,scan:url,confirmed:false))
+        let claim=try XCTUnwrap(PoolOperation.makeClaim(state:state,carrier:hc,row:row,endpoint:ep,scan:url,confirmed:true))
+        let claimBody=try XCTUnwrap(JSONSerialization.jsonObject(with:XCTUnwrap(claim.request(endpoint:ep).httpBody)) as? [String:Any])
+        XCTAssertEqual(Set(claimBody.keys),Set(["operation_id","revision","snapshot_token","carrier_ref","fill_ref","physical_label"]))
+        XCTAssertNil(PoolOperation.makeClaim(state:state,carrier:hc,row:row,endpoint:ep,scan:URL(string:"https://other.example.lan")!,confirmed:true))
+        rows[0]["state"]="claimed";rows[0]["claimed_fill_id"]=row.id
+        base["revision"]=3;base["label_pool"]=rows;base["label_pool_capability"]=capability(23,1,0)
+        base["carriers"]=[["carrier_id":hc.id,"current_fill_id":row.id,"epoch":1,"active":false,"label":labels[0]]]
+        var stockRows=try XCTUnwrap(base["rows"] as? [[String:Any]]);stockRows[0]["carrier_id"]=hc.id;stockRows[0]["carrier_active"]=false;base["rows"]=stockRows
+        let claimed=try JSONDecoder().decode(CarrierState.self,from:JSONSerialization.data(withJSONObject:base))
+        var cr=receiptCommon;cr["action"]="claim_carrier";cr["revision"]=3;cr["carrier_id"]=hc.id;cr["current_fill_id"]=row.id;cr["epoch"]=1;cr["active"]=false;cr["label"]=labels[0]
+        let receipt=try JSONDecoder().decode(PoolReceipt.self,from:JSONSerialization.data(withJSONObject:cr))
+        XCTAssertTrue(receipt.readback(claimed,operation:claim,endpoint:ep))
+        XCTAssertEqual(claimed.carriers.first?.active,false);XCTAssertEqual(BatchLabelPolicy.reserved(state:claimed,endpoint:ep).count,23)
+        let pending=PendingPool(origin:ep.origin.absoluteString,serverID:"11111111-2222-4333-8444-555555555555",operation:claim,status:.uncertain,message:nil)
+        var disk=OfflineData();disk.poolEdits=[pending];let restored=try JSONDecoder().decode(OfflineData.self,from:JSONEncoder().encode(disk))
+        XCTAssertEqual(restored.poolEdits?.first?.operation,claim);XCTAssertTrue(restored.replayable(origin:pending.origin,serverID:pending.serverID).isEmpty)
+        XCTAssertEqual(NDEFPolicy.decide(access:.readWrite,evidence:.matchingURI,writeRequested:true,rewriteMatching:true),.rewriteMatching)
+        XCTAssertEqual(NDEFPolicy.decide(access:.readOnly,evidence:.matchingURI,writeRequested:true,rewriteMatching:true),.alreadyCorrect)
+        XCTAssertEqual(NDEFPolicy.decide(access:.readWrite,evidence:.otherContent,writeRequested:true,rewriteMatching:true),.refuse)
+        XCTAssertEqual(NDEFPolicy.decide(access:.readWrite,evidence:.verifiedZeroLength,writeRequested:true,rewriteMatching:true),.refuse)
+    }
+}
+
+
+extension CoreTests {
+    func testHumanDraftColorAndMissingFacts() throws {
+        let ep="https://filament.example.lan"
+        let oldJSON=#"{"draftID":"11111111-2222-4333-8444-555555555555","origin":"https://filament.example.lan","serverID":null,"code":"","name":"","material":"PLA","labelNet":"1000","serial":"","location":""}"#
+        let old=try JSONDecoder().decode(EnrollmentDraft.self,from:Data(oldJSON.utf8))
+        XCTAssertNil(old.color);XCTAssertTrue(old.missingFacts.contains(.vendor));XCTAssertTrue(old.missingFacts.contains(.color))
+        XCTAssertFalse(old.missingFacts.contains(.material));XCTAssertFalse(old.missingFacts.contains(.weight))
+        let red=try XCTUnwrap(EnrollmentDraftColor.swatches.first(where:{$0.name=="Rot"}))
+        XCTAssertFalse(red.exactHex);XCTAssertFalse(red.matchesExact(FilamentColor.read(single:red.hex,multi:nil)))
+        let exact=try XCTUnwrap(EnrollmentDraftColor.custom(name:"Red",hex:"#d32f2f",exact:true))
+        XCTAssertEqual(exact.hex,"D32F2F");XCTAssertTrue(exact.matchesExact(FilamentColor.read(single:"D32F2FFF",multi:nil)))
+        XCTAssertFalse(exact.matchesExact(FilamentColor.read(single:nil,multi:"D32F2F,FFFFFF")))
+        XCTAssertNil(EnrollmentDraftColor.custom(name:"Rot",hex:"garbage",exact:true))
+        XCTAssertNil(EnrollmentDraftColor.custom(name:"Rot",hex:"D32F2F80",exact:true))
+        var draft=EnrollmentDraft(origin:ep,serverID:nil,name:"PLA Red",material:"PLA",labelNet:"1000",vendor:"Fixture",color:red,diameterText:"1,75",densityText:"1.24")
+        XCTAssertTrue(draft.missingFacts.isEmpty)
+        draft.densityText="unbekannt";XCTAssertTrue(draft.missingFacts.contains(.density))
+        let roundTrip=try JSONDecoder().decode(EnrollmentDraft.self,from:JSONEncoder().encode(draft));XCTAssertEqual(roundTrip,draft)
+    }
+}
+
+
+extension CoreTests {
+    func testRound40LabelArtGeometry() {
+        let q=BatchLabelPolicy.qrSizeMM,l=BatchLabelPolicy.qrLeftMM,t=BatchLabelPolicy.qrTopMM
+        for x in [l,l+q] {for y in [t,t+q]{XCTAssertLessThan(hypot(x-20,y-20),20-BatchLabelPolicy.ringInsetMM)}}
+        let lowestHeading=20-cos(BatchLabelPolicy.headingHalfArc)*BatchLabelPolicy.headingRadiusMM+1.2
+        XCTAssertLessThan(lowestHeading,t)
+        XCTAssertEqual(BatchLabelPolicy.quietModules,4)
+        let hc="HC-ABCDEF0123456789",rp="RP-0123456789ABCDEF0123456789ABCDEF"
+        XCTAssertEqual(BatchLabelPolicy.labelIDLines(hc).joined(),hc);XCTAssertEqual(BatchLabelPolicy.labelIDLines(rp).joined(),rp)
+        XCTAssertEqual(BatchLabelPolicy.position(0)?.x,16);XCTAssertEqual(BatchLabelPolicy.position(0)?.y,13.5)
+        XCTAssertEqual(BatchLabelPolicy.position(23)?.x,154);XCTAssertEqual(BatchLabelPolicy.position(23)?.y,243.5)
+    }
+}
+
+
+extension CoreTests {
+    func testV4AtomicNewProductContractAndPendingRecovery() throws {
+        let server="11111111-2222-4333-8444-555555555555",host="https://filament.example.lan"
+        let raw:[String:Any]=["schema":"mobile-inventory-edit-v1","server_id":server,"catalog_identity":String(repeating:"a",count:64),"capability":"confirmed-new-product-v1"]
+        let pf=try JSONDecoder().decode(NewProductPreflight.self,from:JSONSerialization.data(withJSONObject:raw))
+        let red=try XCTUnwrap(EnrollmentDraftColor.custom(name:"Red",hex:"ff0000",exact:false))
+        var draft=EnrollmentDraft(origin:host,serverID:server,code:"X-123",name:"Red PLA",material:"PLA",labelNet:"1000",serial:"SER-1",location:"Regal",form:.spool,vendor:"Fixture",color:red,diameterText:"1.75",densityText:"1.24")
+        XCTAssertNil(NewProductOperation.make(preflight:pf,draft:draft,productConfirmed:false,physicalConfirmed:true,createVendor:true))
+        XCTAssertNil(NewProductOperation.make(preflight:pf,draft:draft,productConfirmed:true,physicalConfirmed:false,createVendor:true))
+        let op=try XCTUnwrap(NewProductOperation.make(preflight:pf,draft:draft,productConfirmed:true,physicalConfirmed:true,createVendor:true))
+        draft.densityText="31";XCTAssertNil(NewProductOperation.make(preflight:pf,draft:draft,productConfirmed:true,physicalConfirmed:true,createVendor:true))
+        draft.densityText="1.24";draft.color=nil;XCTAssertNil(NewProductOperation.make(preflight:pf,draft:draft,productConfirmed:true,physicalConfirmed:true,createVendor:true))
+        let ep=try XCTUnwrap(ServerEndpoint(host));let body=try XCTUnwrap(JSONSerialization.jsonObject(with:XCTUnwrap(op.request(endpoint:ep).httpBody)) as? [String:Any])
+        XCTAssertEqual(Set(body.keys),Set(["operation_id","server_id","catalog_identity","confirmed_new_physical","confirmed_product_facts","confirmed_create_vendor","vendor","name","material","color_hex","diameter","density","confirmed_label_net_grams","form","article_number","manufacturer_serial","location"]))
+        XCTAssertEqual(body["color_hex"] as? String,"FF0000")
+        let r:[String:Any]=["status":"APPLIED","operation_id":op.operationID,"server_id":server,"product_id":8,"vendor_id":2,"spool_id":17,"row_identity":String(repeating:"b",count:64),"spool_reference":"HL-000017","form":"spool","initial_weight":1000,"remaining_weight":1000,"replayed":false]
+        let receipt=try JSONDecoder().decode(NewProductReceipt.self,from:JSONSerialization.data(withJSONObject:r));XCTAssertTrue(receipt.matches(op))
+        let pending=PendingNewProduct(origin:host,draftID:draft.draftID,operation:op,status:.uncertain,message:nil)
+        var disk=OfflineData();disk.newProductEdits=[pending]
+        let restored=try JSONDecoder().decode(OfflineData.self,from:JSONEncoder().encode(disk));XCTAssertEqual(restored.newProductEdits?.first?.operation,op)
+        XCTAssertTrue(restored.replayable(origin:host,serverID:server).isEmpty)
+    }
+}
+
+
+extension CoreTests {
+    func testGuidedPlacementIdentityAndPhysicalTargets() throws {
+        let stock=try JSONDecoder().decode([Spool].self,from:Data(#"[{"id":3,"filament":{"id":4,"name":"PETG","material":"PETG"},"archived":false},{"id":8,"archived":true}]"#.utf8))
+        let carriers=try pilotState(active:true)
+        XCTAssertEqual(PlacementPolicy.resolvedSpool(.carrier("HC-ABCDEF0123456789"),stock:stock,carriers:carriers),3)
+        XCTAssertEqual(PlacementPolicy.resolvedSpool(.spool(3),stock:stock,carriers:carriers),3)
+        XCTAssertNil(PlacementPolicy.resolvedSpool(.spool(8),stock:stock,carriers:carriers))
+        XCTAssertNil(PlacementPolicy.resolvedSpool(.product("ABC"),stock:stock,carriers:carriers))
+        XCTAssertNil(PlacementPolicy.resolvedSpool(.pack("RP-0123456789ABCDEF0123456789ABCDEF"),stock:stock,carriers:carriers))
+        let row:[String:Any]=["id":3,"hl_id":"HL-000003","archived":false,"rfid_protected":false,"possibly_device_location":false,"native_printer_id":NSNull(),"local_manual_slot":NSNull(),"package_form":"complete","carrier_id":"HC-ABCDEF0123456789","carrier_active":true,"native_filament_id":4,"remaining_weight":1000]
+        var slots:[[String:Any]]=[
+            ["printer_id":1,"slot":"T0","status":"LOCAL_CONFIRMED","spool_id":6,"protected":false],
+            ["printer_id":1,"slot":"T1","status":"UNASSIGNED_UNKNOWN","spool_id":NSNull(),"protected":false],
+            ["printer_id":1,"slot":"T2","status":"UNASSIGNED_UNKNOWN","spool_id":NSNull(),"protected":true],
+            ["printer_id":2,"slot":"A1","status":"UNKNOWN","spool_id":NSNull(),"protected":false]
+        ]
+        var state:[String:Any]=["revision":7,"snapshot_token":String(repeating:"a",count:64),"authority":"MANUAL_UI_ONLY","fixture":false,"native_sync":"OFF","usage_sync":"OFF","errors":[],"rows":[row],"slots":slots]
+        let free=try JSONDecoder().decode(SlotState.self,from:JSONSerialization.data(withJSONObject:state))
+        XCTAssertEqual(PlacementPolicy.eligibleTargets(state:free,spoolID:3).map(\.slot),["T1"])
+        XCTAssertNil(PlacementPolicy.currentLocalSlot(state:free,spoolID:3))
+        // If this physical role is already reported elsewhere, never offer another assignment.
+        slots[3]["spool_id"]=3;state["slots"]=slots
+        let observed=try JSONDecoder().decode(SlotState.self,from:JSONSerialization.data(withJSONObject:state))
+        XCTAssertTrue(PlacementPolicy.eligibleTargets(state:observed,spoolID:3).isEmpty)
+        slots[3]["spool_id"]=NSNull();slots[0]["spool_id"]=3;state["slots"]=slots
+        var local=row;local["local_manual_slot"]="T0";state["rows"]=[local]
+        let assigned=try JSONDecoder().decode(SlotState.self,from:JSONSerialization.data(withJSONObject:state))
+        XCTAssertEqual(PlacementPolicy.currentLocalSlot(state:assigned,spoolID:3)?.slot,"T0")
+        XCTAssertTrue(PlacementPolicy.eligibleTargets(state:assigned,spoolID:3).isEmpty)
+        XCTAssertTrue(PlacementPolicy.ordinaryShelf("Regal A"));XCTAssertTrue(PlacementPolicy.ordinaryShelf("Lager"))
+        XCTAssertFalse(PlacementPolicy.ordinaryShelf("AMS A1"));XCTAssertFalse(PlacementPolicy.ordinaryShelf("Externe Zufuhr"));XCTAssertFalse(PlacementPolicy.ordinaryShelf("A1"))
+    }
+}
+
+
+extension CoreTests {
+    func testV5UsedConditionProvenanceAndImmutableRecovery() throws {
+        let server="11111111-2222-4333-8444-555555555555",host="https://filament.example.lan"
+        let pf=try JSONDecoder().decode(V5Preflight.self,from:JSONSerialization.data(withJSONObject:["schema":"mobile-inventory-edit-v1","server_id":server,"catalog_identity":String(repeating:"a",count:64),"capability":"confirmed-new-product-v2-provenance"]))
+        let white=try XCTUnwrap(EnrollmentDraftColor.custom(name:"White",hex:"FFFFFF",exact:false))
+        var draft=EnrollmentDraft(origin:host,serverID:server,name:"PETG White",material:"PETG",labelNet:"1000",form:.spool,vendor:"Fixture",color:white,diameterText:"1.75",densityText:"1.27")
+        XCTAssertFalse(IntakeDraftPolicy.densityValid(draft));XCTAssertFalse(IntakeDraftPolicy.remainingValid(draft))
+        draft.condition = .used;draft.remainingProvenance = .userEstimate;draft.confirmedRemaining=true
+        XCTAssertNil(V5Operation.make(preflight:pf,draft:draft,productConfirmed:true,physicalConfirmed:true,createVendor:true))
+        draft.remainingText="650";draft.densityProvenance = .userApprovedMaterialEstimate;draft.confirmedDensityEstimate=false
+        XCTAssertNil(V5Operation.make(preflight:pf,draft:draft,productConfirmed:true,physicalConfirmed:true,createVendor:true))
+        draft.confirmedDensityEstimate=true
+        let op=try XCTUnwrap(V5Operation.make(preflight:pf,draft:draft,productConfirmed:true,physicalConfirmed:true,createVendor:true))
+        let ep=try XCTUnwrap(ServerEndpoint(host));let body=try XCTUnwrap(JSONSerialization.jsonObject(with:XCTUnwrap(op.request(endpoint:ep).httpBody)) as? [String:Any])
+        XCTAssertEqual(body["condition"] as? String,"used");XCTAssertEqual(body["remaining_grams"] as? Double,650);XCTAssertEqual(body["remaining_provenance"] as? String,"user_estimate");XCTAssertEqual(body["density_provenance"] as? String,"user_approved_material_estimate");XCTAssertEqual(body["confirmed_density_estimate"] as? Bool,true)
+        XCTAssertEqual(Set(body.keys),Set(["operation_id","server_id","catalog_identity","confirmed_new_physical","confirmed_product_facts","confirmed_create_vendor","vendor","name","material","color_hex","diameter","density","confirmed_label_net_grams","form","article_number","manufacturer_serial","location","density_provenance","confirmed_density_estimate","condition","remaining_grams","remaining_provenance","confirmed_remaining"]))
+        let result:[String:Any]=["status":"APPLIED","operation_id":op.operationID,"server_id":server,"product_id":8,"vendor_id":2,"spool_id":17,"row_identity":String(repeating:"b",count:64),"spool_reference":"HL-000017","form":"spool","initial_weight":1000,"remaining_weight":650,"density_provenance":"user_approved_material_estimate","remaining_provenance":"user_estimate","automatic_usage_provenance_ok":false,"replayed":false]
+        let receipt=try JSONDecoder().decode(V5Receipt.self,from:JSONSerialization.data(withJSONObject:result));XCTAssertTrue(receipt.matches(op))
+        var wrong=result;wrong["automatic_usage_provenance_ok"]=true;XCTAssertFalse(try JSONDecoder().decode(V5Receipt.self,from:JSONSerialization.data(withJSONObject:wrong)).matches(op))
+        draft.remainingText="1001";XCTAssertFalse(IntakeDraftPolicy.remainingValid(draft));draft.remainingText="650";draft.remainingProvenance = .labelNominal;XCTAssertFalse(IntakeDraftPolicy.remainingValid(draft))
+        draft.condition = .sealed;XCTAssertFalse(IntakeDraftPolicy.remainingValid(draft));draft.remainingText="1000";XCTAssertTrue(IntakeDraftPolicy.remainingValid(draft))
+        draft.condition = .unknown;XCTAssertFalse(IntakeDraftPolicy.remainingValid(draft))
+        let pending=PendingV5(origin:host,draftID:draft.draftID,operation:op,status:.uncertain,message:nil)
+        var data=OfflineData();data.v5Edits=[pending];let restored=try JSONDecoder().decode(OfflineData.self,from:JSONEncoder().encode(data));XCTAssertEqual(restored.v5Edits?.first?.operation,op);XCTAssertTrue(restored.replayable(origin:host,serverID:server).isEmpty)
+        XCTAssertEqual(IntakeDraftPolicy.materialDensityReference("PETG"),1.27);XCTAssertNil(IntakeDraftPolicy.materialDensityReference("PETG-CF"))
+        let facts=LabelFacts.parse("Manufacturer: Eono\nPETG White 1.75 mm\n1kg\nDensity: 1.27 g/cm³")
+        XCTAssertEqual(facts.vendor,"Eono");XCTAssertEqual(facts.density,1.27);XCTAssertNil(LabelFacts.parse("PETG White").density)
+    }
+}
+
+
+extension CoreTests {
+    func testGuidedFinishRequiresExactAttachmentAndFreshStorageReadback() throws {
+        let expected=try XCTUnwrap(URL(string:"https://filament.example.lan/c/HC-ABCDEF0123456789"))
+        let different=try XCTUnwrap(URL(string:"https://filament.example.lan/c/HC-0000000000000000"))
+        XCTAssertTrue(GuidedFinishPolicy.exactAttachment(raw:expected.absoluteString,expected:expected,current:expected,attached:true))
+        XCTAssertFalse(GuidedFinishPolicy.exactAttachment(raw:expected.absoluteString,expected:expected,current:expected,attached:false))
+        XCTAssertFalse(GuidedFinishPolicy.exactAttachment(raw:different.absoluteString,expected:expected,current:expected,attached:true))
+        XCTAssertFalse(GuidedFinishPolicy.exactAttachment(raw:expected.absoluteString,expected:expected,current:different,attached:true))
+        XCTAssertFalse(GuidedFinishPolicy.exactAttachment(raw:expected.absoluteString,expected:expected,current:nil,attached:true))
+        XCTAssertTrue(GuidedFinishPolicy.shelfVerified(fresh:true,reportedPlacement:false,eligible:true,pending:false,stockLocation:"Regal",mobileLocation:"Regal",expected:"Regal"))
+        XCTAssertFalse(GuidedFinishPolicy.shelfVerified(fresh:false,reportedPlacement:false,eligible:true,pending:false,stockLocation:"Regal",mobileLocation:"Regal",expected:"Regal"))
+        XCTAssertFalse(GuidedFinishPolicy.shelfVerified(fresh:true,reportedPlacement:false,eligible:true,pending:true,stockLocation:"Regal",mobileLocation:"Regal",expected:"Regal"))
+        XCTAssertFalse(GuidedFinishPolicy.shelfVerified(fresh:true,reportedPlacement:true,eligible:true,pending:false,stockLocation:"Regal",mobileLocation:"Regal",expected:"Regal"))
+        XCTAssertFalse(GuidedFinishPolicy.shelfVerified(fresh:true,reportedPlacement:false,eligible:true,pending:false,stockLocation:"Lager",mobileLocation:"Regal",expected:"Regal"))
+        XCTAssertFalse(GuidedFinishPolicy.slotVerified(fresh:true,state:nil,spoolID:42,slot:"T1"))
+    }
+}
+
+
+extension CoreTests {
+    func testRollInfoReadsExactIdentityWithoutPhysicalBarcodeGuess() throws {
+        let ep=try XCTUnwrap(ServerEndpoint("https://filament.example.lan")),id="HC-ABCDEF0123456789",free="HC-0123456789ABCDEF",rp="RP-0123456789ABCDEF0123456789ABCDEF"
+        let stock=try JSONDecoder().decode([Spool].self,from:Data(#"[{"id":3,"remaining_weight":250,"extra":{"hl_remaining_provenance":"user_estimate"}},{"id":8,"remaining_weight":1000}]"#.utf8))
+        var state=try pilotState(active:true)
+        XCTAssertEqual(RollInfoPolicy.resolve(ep.carrierURL(id)!.absoluteString,endpoint:ep,stock:stock,carriers:state),.carrier(id,3,true))
+        XCTAssertEqual(RollInfoPolicy.resolve("HL-000003",endpoint:ep,stock:stock,carriers:state),.spool(3))
+        XCTAssertEqual(RollInfoPolicy.resolve("https://other.example.lan/slots/carriers/show/"+id,endpoint:ep,stock:stock,carriers:state),.unknown)
+        XCTAssertEqual(RollInfoPolicy.resolve("0123456789012",endpoint:ep,stock:stock,carriers:state),.unknown)
+        var json=try XCTUnwrap(JSONSerialization.jsonObject(with:JSONEncoder().encode(state)) as? [String:Any])
+        let freeURL=ep.carrierURL(free)!.absoluteString,rpURL=ep.packURL(rp)!.absoluteString
+        json["label_pool"]=[["carrier_id":free,"batch_id":"HB-0123456789ABCDEF","ordinal":1,"state":"reserved","label":["kind":"carrier","id":free,"url":freeURL,"nfc_url":freeURL]]]
+        json["packs"]=[["pack_id":rp,"fill_id":8,"state":"ready","label":["kind":"pack","id":rp,"url":rpURL]]]
+        state=try JSONDecoder().decode(CarrierState.self,from:JSONSerialization.data(withJSONObject:json))
+        XCTAssertEqual(RollInfoPolicy.resolve(freeURL,endpoint:ep,stock:stock,carriers:state),.freeCarrier(free))
+        XCTAssertEqual(RollInfoPolicy.resolve(rpURL,endpoint:ep,stock:stock,carriers:state),.pack(rp,8,false))
+        XCTAssertTrue(RollInfoPolicy.weightDescription(stock[0]).contains("Geschätzter Rest"));XCTAssertTrue(RollInfoPolicy.weightDescription(stock[1]).contains("unbekannt"))
+    }
+}

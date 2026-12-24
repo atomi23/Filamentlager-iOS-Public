@@ -53,7 +53,7 @@ struct NativePackSetup:View {
         }.interactiveDismissDisabled(busy)
     }
 }
-private struct NativeQRLabel:View {
+struct NativeQRLabel:View {
     let url:URL
     @State private var label:UIImage?
     @State private var shareFile:URL?
@@ -61,10 +61,10 @@ private struct NativeQRLabel:View {
         VStack(alignment:.leading,spacing:8){
             if let img=label {
                 Image(uiImage:img).interpolation(.none).resizable().scaledToFit().frame(width:190,height:190)
-                    .padding(12).background(Color.white).accessibilityLabel("QR für Nachfüllpackung")
+                    .padding(12).background(Color.white).accessibilityLabel("Permanenter Filament-QR")
                 Button("QR-Datei für Drucken / Teilen vorbereiten"){
                     if let bytes=img.pngData(){
-                        let file=FileManager.default.temporaryDirectory.appendingPathComponent("Refill-"+UUID().uuidString+".png")
+                        let file=FileManager.default.temporaryDirectory.appendingPathComponent("Filament-QR-"+UUID().uuidString+".png")
                         if (try? bytes.write(to:file,options:.atomic)) != nil {shareFile=file}
                     }
                 }
@@ -106,7 +106,7 @@ struct NativeRefillWorkflow:View {
     @State private var busy=false
     private var current:Carrier?{model.carriers?.carriers.first(where:{$0.id==input.carrierID})}
     private var readyPack:RefillPack? {
-        guard let ep=model.endpoint,case .pack(let id)? = ep.classify(packScan) else{return nil}
+        guard let ep=model.endpoint,case .pack(let id) = ep.classify(packScan) else{return nil}
         return model.carriers?.packs.first(where:{$0.id==id && $0.state=="ready"})
     }
     var body:some View {
