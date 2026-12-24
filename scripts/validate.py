@@ -37,7 +37,7 @@ check((width,height,depth,color_type)==(1024,1024,8,2),"app icon RGB opaque 1024
 pbx=(ROOT/"Filamentlager.xcodeproj/project.pbxproj").read_text()
 asset_id=hashlib.sha256(b"App/Assets.xcassetsbuild").hexdigest()[:24].upper()
 check("lastKnownFileType=folder.assetcatalog" in pbx and ("isa=PBXResourcesBuildPhase;buildActionMask=2147483647;files=("+asset_id) in pbx and pbx.count("ASSETCATALOG_COMPILER_APPICON_NAME=AppIcon")==2,"Xcode resource and AppIcon config")
-check(pbx.count("MARKETING_VERSION=0.1.4;CURRENT_PROJECT_VERSION=5")==2,"version 0.1.4 build 5")
+check(pbx.count("MARKETING_VERSION=0.1.5;CURRENT_PROJECT_VERSION=6")==2,"version 0.1.5 build 6")
 print("ICON_AND_COLOR_STATIC_PASS")
 check('endpoint.url("/mobile/api/v1/edit")' in source and 'get("/mobile/api/v1/state"' in source and 'options:.atomic' in source,"atomic mobile edit queue and restricted endpoint")
 check("markAttempt(id:" in ui and "canWriteNFC" in ui and "freshPhysical" in ui,"persisted retry and online physical gates")
@@ -54,3 +54,19 @@ check('endpoint.url("/mobile/api/v1/enroll")' in source and 'expected_existing_s
 check('savedEnrollmentDraft' in ui and 'retryEnrollment' in ui and 'NativeEnrollmentEditor' in ui,"native enrollment draft and durable manual retry")
 check('/slots/api/usage-estimate' in source and 'usage_measured' in source and 'estimate.fresh()' in ui,"read-only estimated usage")
 print("NATIVE_ENROLLMENT_USAGE_STATIC_PASS")
+# Independent row buttons: automatic List style can trigger multiple actions in one row.
+main=(ROOT/'App/FilamentlagerApp.swift').read_text(encoding='utf-8')
+mobile=(ROOT/'App/MobileEditor.swift').read_text(encoding='utf-8')
+carrier=(ROOT/'App/OnlineEditors.swift').read_text(encoding='utf-8')
+refill=(ROOT/'App/RefillEditors.swift').read_text(encoding='utf-8')
+spoolrow=main.split('private func spoolRow(',1)[1].split('private func carrierRow(',1)[0]
+check(spoolrow.count('Button(')==3 and spoolrow.count('.buttonStyle(.borderless)')==3,'all inventory row actions independent')
+carrierrow=main.split('private func carrierRow(',1)[1].split('private func productScanResult(',1)[0]
+check(carrierrow.count('Button(')==4 and carrierrow.count('.buttonStyle(.borderless)')==4,'all carrier row actions independent')
+check('mobileEditor == nil && !labelChooser' in main,'NFC results not routed to main while nested editor active')
+check('MobileDetailSheet:Identifiable' in mobile and '.sheet(item:$detailSheet' in mobile and 'showProduct' not in mobile,'one details sheet route preserving fields')
+check('model.canStartCarrier(spoolID:input.spool.id)' in mobile and 'model.canWriteNFC(url)' in mobile and 'confirmed && origin==model.origin' in mobile,'existing protected NFC eligibility and explicit confirm')
+check('NFC & Etikett erstellen' in main and 'LabelInventoryChooser' in mobile and 'case .pack(let ref)' in mobile,'native scan label chooser resolves exact known identity')
+check('Permanenter HC-QR (gleiche ID wie NFC)' in carrier and 'model.ownNFC(carrier):pilotURL' in carrier and 'NativeQRLabel(url:url)' in carrier,'same verified HC URI for QR and NFC')
+check('struct NativeQRLabel:View' in refill and 'p.label?.nfcURL==nil' in refill,'RP QR remains separate from NFC')
+print("INDEPENDENT_LABEL_ACTION_STATIC_PASS")

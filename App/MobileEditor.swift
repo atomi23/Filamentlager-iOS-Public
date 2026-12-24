@@ -22,17 +22,25 @@ final class ConnectivityObserver:ObservableObject {
     deinit{monitor.cancel()}
 }
 
+private enum MobileDetailSheet:Identifiable {
+    case product(Int),carrier,pack,activeTag(URL)
+    var id:String {
+        switch self {case .product(let id):return "product-\(id)";case .carrier:return "carrier";case .pack:return "pack";case .activeTag(let url):return "tag-"+url.absoluteString}
+    }
+}
+
 struct NativeMobileEditor:View {
     @ObservedObject var model:Lager
+    @ObservedObject var nfc:NFCController
     let input:MobileEditorInput
     @Environment(\.dismiss) private var dismiss
     @State private var location:String
     @State private var comment:String
     @State private var lot:String
     @State private var saving=false
-    @State private var showProduct=false
-    init(model:Lager,input:MobileEditorInput){
-        self.model=model;self.input=input
+    @State private var detailSheet:MobileDetailSheet?
+    init(model:Lager,nfc:NFCController,input:MobileEditorInput){
+        self.model=model;self.nfc=nfc;self.input=input
         _location=State(initialValue:input.row?.fields.location ?? "")
         _comment=State(initialValue:input.row?.fields.comment ?? "")
         _lot=State(initialValue:input.row?.fields.lotNumber ?? "")
@@ -61,6 +69,7 @@ struct NativeMobileEditor:View {
                     Text(input.spool.location ?? "Lagerort unbekannt")
                     if let date=input.baselineAt{Text("Bearbeitungsstand: "+date.formatted()).font(.caption)}
                 }
+                labelActions
                 if let row=input.row {
                     Section("Daten bearbeiten") {
                         TextField("Lagerort (Regal / Fach)",text:$location).disabled(!row.allows(.location))
@@ -86,7 +95,7 @@ struct NativeMobileEditor:View {
                 }
                 if let productID=input.spool.filament?.id,productID>0 {
                     Section("Gemeinsames Produkt") {
-                        Button("Produktdaten online bearbeiten"){showProduct=true}
+                        Button("Produktdaten online bearbeiten"){detailSheet = .product(productID)}.buttonStyle(.borderless)
                             .disabled(model.verifiedServerID==nil || model.dataMutationBusy || model.mutationBusy)
                     }
                 }
@@ -95,6 +104,134 @@ struct NativeMobileEditor:View {
             }
             .navigationTitle("Spulendetails")
             .toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){dismiss()}.disabled(saving)}}
-        }.sheet(isPresented:$showProduct){if let productID=input.spool.filament?.id{NativeProductEditor(model:model,productID:productID,spoolID:input.spool.id)}}.interactiveDismissDisabled(saving)
+        }.sheet(item:$detailSheet,onDismiss:{nfc.cancel()}){sheet in detailContent(sheet)}.interactiveDismissDisabled(saving)
+    }
+    private var canShowPack:Bool {
+        model.canIssuePack(input.spool.id) || model.carriers?.packs.contains(where:{$0.fillID==input.spool.id && $0.state=="ready"})==true
+    }
+    private var existingTagURL:URL? {
+        guard let carrier=model.carriers?.carriers.first(where:{$0.currentFillID==input.spool.id && $0.active}) else{return nil}
+        return model.ownNFC(carrier)
+    }
+    private var labelActions:some View {
+        Section("NFC & QR"){
+            if input.origin==model.origin {
+                if model.canStartCarrier(spoolID:input.spool.id) {
+                    Button("NFC-Träger einrichten"){detailSheet = .carrier}.buttonStyle(.borderless).disabled(saving)
+                }
+                if let url=existingTagURL {
+                    Button("Eigenen leeren NFC-Aufkleber beschreiben"){detailSheet = .activeTag(url)}.buttonStyle(.borderless).disabled(saving || !NFCController.available)
+                }
+                if canShowPack {
+                    Button("Refill-QR einrichten / anzeigen"){detailSheet = .pack}.buttonStyle(.borderless).disabled(saving)
+                }
+                if !model.canStartCarrier(spoolID:input.spool.id) && existingTagURL==nil && !canShowPack {
+                    Text("Keine freigegebene Etikettaktion für diese Spule. Geschützte Originaltags bleiben unverändert; zur Einrichtung muss der Server aktuell verbunden sein.").font(.caption)
+                }
+            }else{Text("Server gewechselt. Details neu öffnen.").font(.caption)}
+            Text("Deine noch nicht gespeicherten Angaben bleiben beim Öffnen einer Etikettaktion erhalten.").font(.caption)
+        }
+    }
+    @ViewBuilder private func detailContent(_ sheet:MobileDetailSheet)->some View {
+        switch sheet {
+        case .product(let productID):NativeProductEditor(model:model,productID:productID,spoolID:input.spool.id)
+        case .carrier:NativeCarrierSetup(model:model,nfc:nfc,input:CarrierSetupInput(origin:input.origin,spoolID:input.spool.id))
+        case .pack:NativePackSetup(model:model,input:PackSetupInput(origin:input.origin,spoolID:input.spool.id))
+        case .activeTag(let url):DetailNFCWriter(model:model,nfc:nfc,origin:input.origin,url:url)
+        }
+    }
+
+}
+
+
+private struct DetailNFCWriter:View {
+    @ObservedObject var model:Lager
+    @ObservedObject var nfc:NFCController
+    @Environment(\.dismiss) private var dismiss
+    let origin:String
+    let url:URL
+    @State private var confirmed=false
+    var body:some View {
+        NavigationStack {
+            Form {
+                Section("Permanenter HC-QR & NFC"){
+                    if origin==model.origin && model.canWriteNFC(url){NativeQRLabel(url:url)}
+                    Text(url.absoluteString).font(.caption).textSelection(.enabled)
+                    Toggle("Eigener leerer Aufkleber, kein Bambu-Originaltag.",isOn:$confirmed)
+                    Button("Permanente NFC-URL schreiben"){
+                        if confirmed && origin==model.origin && model.canWriteNFC(url){confirmed=false;nfc.write(url)}
+                        else{model.nfcRequiresRefresh()}
+                    }.buttonStyle(.borderless).disabled(!confirmed || origin != model.origin || !model.canWriteNFC(url) || !NFCController.available)
+                    Text(nfc.status).font(.caption)
+                    if nfc.verifiedWriteURL==url{Text("Exakt zurückgelesen.").foregroundStyle(.green).font(.caption)}
+                }
+            }.navigationTitle("NFC beschreiben")
+                .toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){nfc.cancel();dismiss()}}}
+        }.onAppear{nfc.cancel()}.onDisappear{nfc.cancel()}
+    }
+}
+
+
+struct LabelInventoryChooser:View {
+    @ObservedObject var model:Lager
+    @ObservedObject var nfc:NFCController
+    @Environment(\.dismiss) private var dismiss
+    @State private var search=""
+    @State private var camera=false
+    @State private var selectedID:Int?
+    @State private var detail:MobileEditorInput?
+    @State private var status="Bekannte Rolle auswählen oder ihren QR scannen. Keine automatische Etikettausgabe."
+    private var selected:Spool?{model.stock.first(where:{$0.id==selectedID})}
+    private var candidates:[Spool] {
+        model.stock.filter{spool in
+            search.isEmpty || spool.hl.localizedCaseInsensitiveContains(search) || spool.title.localizedCaseInsensitiveContains(search)
+        }
+    }
+    private func actionTitle(_ spool:Spool)->String? {
+        if let carrier=model.carriers?.carriers.first(where:{$0.currentFillID==spool.id && $0.active}),model.ownNFC(carrier) != nil{return "HC-QR / eigener NFC"}
+        if model.canStartCarrier(spoolID:spool.id){return "HC-QR / NFC einrichten"}
+        if model.canIssuePack(spool.id) || model.carriers?.packs.contains(where:{$0.fillID==spool.id && $0.state=="ready"})==true{return "Refill: nur RP-QR"}
+        return nil
+    }
+    private func selectScan(_ raw:String){
+        guard let ep=model.endpoint else{return}
+        let id:Int?
+        switch ep.classify(raw){
+        case .spool(let sid):id=sid
+        case .carrier(let ref):id=model.carriers?.carriers.first(where:{$0.id==ref})?.currentFillID
+        case .pack(let ref):id=model.carriers?.packs.first(where:{$0.id==ref && $0.state=="ready"})?.fillID
+        default:id=nil
+        }
+        guard let id=id,let spool=model.stock.first(where:{$0.id==id}) else{selectedID=nil;status="Keine eindeutige bekannte physische Rolle auf diesem Server.";return}
+        selectedID=id;search="";status=actionTitle(spool) ?? "Diese Rolle ist aktuell nicht für eigene Etiketten freigegeben."
+    }
+    var body:some View {
+        NavigationStack {
+            List {
+                Section("Bekannte Rolle"){
+                    Button("Rollen-QR scannen"){camera=true}.buttonStyle(.borderless)
+                    Text(status).font(.caption)
+                    if let spool=selected,let action=actionTitle(spool){
+                        Text(spool.hl+" · "+spool.title).font(.headline)
+                        Button(action){detail=model.editInput(spool)}.buttonStyle(.borderless)
+                    }
+                }
+                Section("Bestand") { ForEach(candidates){spool in chooserRow(spool)} }
+            }.searchable(text:$search).navigationTitle("NFC & Etikett")
+                .toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){dismiss()}}}
+        }
+        .sheet(isPresented:$camera){CodeScanner{raw in selectScan(raw);camera=false}}
+        .sheet(item:$detail){value in NativeMobileEditor(model:model,nfc:nfc,input:value)}
+    }
+    private func chooserRow(_ spool:Spool)->some View {
+        let action=actionTitle(spool)
+        return Button {
+            selectedID=spool.id;status=action ?? "Nicht freigegeben."
+        }label:{
+            VStack(alignment:.leading,spacing:4){
+                Text(spool.hl+" · "+spool.title)
+                Text(action ?? "Nicht freigegeben / offline").font(.caption)
+            }
+        }.buttonStyle(.borderless).disabled(action==nil)
     }
 }

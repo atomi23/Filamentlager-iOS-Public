@@ -56,3 +56,8 @@ Neue Artikel: Foto-OCR und Barcode liefern weiterhin überprüfbare Vorschläge.
 - Separate, frische serverseitige Verbrauchsschätzung für vollständig beobachtete Ein-Kopf-Drucke; nicht gemessen und keine Mehrkopf-Zusage.
 
 Die Entwicklungsprüfung auf Windows beinhaltet Projektgenerator und statische Regeln. Swift/Xcode und echtes iPhone-NFC müssen separat geprüft werden. Keine Live-POST-Tests.
+### 0.1.5 (Build 6)
+
+- Separat antippbare Aktionen in Bestands- und Trägerlisten. In Spulendetails bleibt die Bearbeitungsmaske erhalten, während eine einzelne NFC-/QR-Aktion geöffnet ist.
+- Scannen → NFC & Etikett erstellen: bekannte Rolle auswählen oder ihren Rollen-QR scannen; nur freigegebene Aktionen sichtbar bzw. aktiv. Keine automatische Etikettausgabe.
+- Verifizierte HC-URI als QR zum Teilen und Drucken und identische permanente NFC-URI. Refill-Packungen bleiben RP-QR ohne NFC. Eigene leere NFC-Aufkleber nur nach ausdrücklicher Bestätigung und aktuellem Serverabgleich.
