@@ -1,0 +1,46 @@
+name: Filamentlager iOS – unsigned IPA
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Validate source and project
+        run: |
+          python3 scripts/generate_project.py --check
+          python3 scripts/validate.py
+          plutil -lint App/Info.plist App/Filamentlager.entitlements Filamentlager.xcodeproj/project.pbxproj
+      - name: Core tests
+        run: swift test
+      - name: Build unsigned iPhone archive
+        run: |
+          xcodebuild -project Filamentlager.xcodeproj -scheme Filamentlager -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/filament-build" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+      - name: Package and verify unsigned IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/filament-build/Build/Products/Release-iphoneos/Filamentlager.app"
+          test -x "$app/Filamentlager"
+          lipo -verify_arch arm64 "$app/Filamentlager"
+          test ! -e "$app/_CodeSignature/CodeResources"
+          test ! -e "$app/embedded.mobileprovision"
+          mkdir -p packaging/Payload output
+          ditto "$app" packaging/Payload/Filamentlager.app
+          (cd packaging; /usr/bin/zip -qr "$GITHUB_WORKSPACE/output/Filamentlager-unsigned.ipa" Payload)
+          unzip -t output/Filamentlager-unsigned.ipa
+          (cd output; shasum -a 256 Filamentlager-unsigned.ipa > SHA256SUMS)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Filamentlager-unsigned-IPA
+          path: |
+            output/Filamentlager-unsigned.ipa
+            output/SHA256SUMS
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error

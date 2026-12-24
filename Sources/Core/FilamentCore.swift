@@ -1,0 +1,431 @@
+import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+
+public enum ScanValue: Equatable {
+    case spool(Int), carrier(String), pack(String), product(String), unrecognized
+}
+public struct ServerEndpoint: Equatable {
+    public let origin: URL
+    public init?(_ raw: String) {
+        guard var c = URLComponents(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+              c.scheme?.lowercased() == "https", let host = c.host, !host.isEmpty,
+              c.user == nil, c.password == nil, c.query == nil, c.fragment == nil,
+              c.path.isEmpty || c.path == "/", !host.contains("%"),
+              (c.port.map({ (1...65535).contains($0) }) ?? true) else { return nil }
+        c.scheme = "https"; c.host = host.lowercased(); c.path = ""; if c.port == 443 { c.port = nil }
+        guard let u = c.url else { return nil }; origin = u
+    }
+    public func owns(_ url: URL) -> Bool {
+        guard let c = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              c.scheme?.lowercased() == "https", c.host?.lowercased() == origin.host?.lowercased(),
+              (c.port ?? 443) == (origin.port ?? 443), c.user == nil, c.password == nil else { return false }
+        return true
+    }
+    public func url(_ path: String) -> URL {
+        // Only static or strictly validated path segments are provided by callers.
+        var c = URLComponents(url: origin, resolvingAgainstBaseURL: false)!
+        c.path = path
+        return c.url!
+    }
+    public func classify(_ raw: String) -> ScanValue {
+        let v = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if v.count > 512 || v.isEmpty { return .unrecognized }
+        if let c = URLComponents(string: v), c.scheme != nil {
+            guard let u = c.url, owns(u), c.query == nil, c.fragment == nil,
+                  c.percentEncodedPath == c.path else { return .unrecognized }
+            if c.path.hasPrefix("/spool/show/"), let i = positive(String(c.path.dropFirst(12))) { return .spool(i) }
+            if c.path.hasPrefix("/slots/carriers/show/") {
+                let x = String(c.path.dropFirst(21)); if Self.validCarrier(x) { return .carrier(x) }
+            }
+            if c.path.hasPrefix("/slots/carriers/refill/") {
+                let x = String(c.path.dropFirst(23)); if Self.validPack(x) { return .pack(x) }
+            }
+            return .unrecognized
+        }
+        let upper = v.uppercased()
+        if Self.validCarrier(upper) { return .carrier(upper) }
+        if Self.validPack(upper) { return .pack(upper) }
+        if upper.hasPrefix("HL-"), let i = positive(String(upper.dropFirst(3))) { return .spool(i) }
+        if v.hasPrefix("#"), let i = positive(String(v.dropFirst())) { return .spool(i) }
+        if upper.hasPrefix("HC-") || upper.hasPrefix("RP-") || upper.hasPrefix("HL-") { return .unrecognized }
+        return v.range(of: #"^[A-Za-z0-9._+\-]{4,64}$"#, options: .regularExpression) != nil ? .product(v) : .unrecognized
+    }
+    private func positive(_ s: String) -> Int? {
+        guard s.range(of: #"^[0-9]{1,12}$"#, options: .regularExpression) != nil,
+              let n = Int(s), n > 0 else { return nil }; return n
+    }
+    public static func validCarrier(_ s: String) -> Bool { s.range(of: #"^HC-[A-F0-9]{16}$"#, options: .regularExpression) != nil }
+    public static func validPack(_ s: String) -> Bool { s.range(of: #"^RP-[A-F0-9]{32}$"#, options: .regularExpression) != nil }
+    public func carrierURL(_ id: String) -> URL? { Self.validCarrier(id) ? url("/slots/carriers/show/" + id) : nil }
+    public func packURL(_ id: String) -> URL? { Self.validPack(id) ? url("/slots/carriers/refill/" + id) : nil }
+    public func carrierSlotURL(_ id: String) -> URL? {
+        guard Self.validCarrier(id) else { return nil }
+        var c = URLComponents(url: url("/slots/"), resolvingAgainstBaseURL: false)!
+        c.queryItems = [URLQueryItem(name: "carrier", value: id)]
+        return c.url
+    }
+}
+
+public struct Vendor: Decodable { public let name: String? }
+public struct Filament: Decodable {
+    public let id: Int?
+    public let name: String?
+    public let vendor: Vendor?
+    public let material: String?
+    public let articleNumber: String?
+    enum CodingKeys: String, CodingKey { case id, name, vendor, material; case articleNumber = "article_number" }
+}
+public struct Spool: Decodable, Identifiable {
+    public let id: Int
+    public let filament: Filament?
+    public let remainingWeight: Double?
+    public let location: String?
+    public let archived: Bool?
+    public var hl: String { "HL-" + String(repeating: "0", count: max(0, 6 - String(id).count)) + String(id) }
+    public var title: String { [filament?.vendor?.name,filament?.name].compactMap{$0}.joined(separator:" · ") }
+    enum CodingKeys: String, CodingKey { case id, filament, location, archived; case remainingWeight = "remaining_weight" }
+}
+public struct Slot: Decodable, Identifiable {
+    public let printerID: Int
+    public let slot: String
+    public let status: String?
+    public let spoolID: Int?
+    public let protected: Bool?
+    public let nativeProjectionStatus: String?
+    public var id: String { "\(printerID)-\(slot)" }
+    public var display: String {
+        if printerID == 1, let tool = Int(slot.dropFirst()), slot.hasPrefix("T") { return "WonderMaker · Kopf \(tool + 1)" }
+        return "Drucker \(printerID) · \(slot)"
+    }
+    enum CodingKeys: String,CodingKey {
+        case slot,status,protected
+        case printerID = "printer_id",spoolID = "spool_id",nativeProjectionStatus = "native_projection_status"
+    }
+}
+public struct SlotState: Decodable {
+    public let revision: Int
+    public let slots: [Slot]
+    public let nativeSync: String?
+    public let usageSync: String?
+    public let errors: [String]?
+    public let snapshotToken:String?
+    public let authority:String?
+    public let fixture:Bool?
+    public let rows:[SlotRow]?
+    public var canSave:Bool {
+        authority=="MANUAL_UI_ONLY" && fixture == false && nativeSync=="OFF" && usageSync=="OFF" && errors == [] && rows != nil && snapshotToken?.range(of:#"^[a-f0-9]{64}$"#,options:.regularExpression) != nil
+    }
+    enum CodingKeys: String,CodingKey { case revision,slots,errors,authority,fixture,rows; case snapshotToken = "snapshot_token"; case nativeSync = "native_sync",usageSync = "usage_sync" }
+}
+public struct CarrierLabel: Decodable {
+    public let url: String?
+    public let nfcURL: String?
+    enum CodingKeys: String,CodingKey { case url; case nfcURL = "nfc_url" }
+}
+public struct Carrier: Decodable, Identifiable {
+    public var id: String { carrierID }
+    public let carrierID: String
+    public let epoch: Int
+    public let active: Bool
+    public let currentFillID: Int
+    public let label: CarrierLabel?
+    enum CodingKeys: String,CodingKey { case carrierID="carrier_id", currentFillID="current_fill_id"; case epoch,active,label }
+}
+public struct RefillPack: Decodable, Identifiable {
+    public var id: String { packID }
+    public let packID: String
+    public let fillID: Int
+    public let state: String
+    public let label: CarrierLabel?
+    enum CodingKeys: String,CodingKey { case packID="pack_id",fillID="fill_id"; case state,label }
+}
+public struct CarrierState: Decodable {
+    public let carriers: [Carrier]
+    public let packs: [RefillPack]
+    public let carrierErrors: [String]?
+    public let errors: [String]?
+    enum CodingKeys: String,CodingKey { case carriers,packs,errors; case carrierErrors="carrier_errors" }
+}
+
+public struct LabelFacts: Equatable {
+    public var name: String?
+    public var material: String?
+    public var diameter: Double?
+    public var netGrams: Double?
+    public var articleCode: String?
+    public var nozzleMin: Int?, nozzleMax: Int?, bedMin: Int?, bedMax: Int?
+    public init() {}
+    public static func parse(_ text: String) -> LabelFacts {
+        var facts = LabelFacts()
+        let lines = text.components(separatedBy: .newlines)
+        let materials = captures(#"(?<![A-Z0-9])(?:PLA\+|PLA|PETG|ABS|ASA|TPU(?:[- ](?:95A|85A))?|HIPS|PVA|PA(?:6|12)?|PC|PP)(?![A-Z0-9+])"#, in:text).compactMap{$0.first?.uppercased()}
+        let unique = Set(materials)
+        if unique.count == 1 { facts.material=materials.first }
+        let diameters = captures(#"(?<![\d.,])((?:1[.,]75|2[.,]85|3[.,]0))\s*mm\b"#, in:text).compactMap { $0.count>1 ? number($0[1]) : nil }
+        if Set(diameters).count == 1 { facts.diameter=diameters.first }
+        let weights = captures(#"(?<![\d.,])(\d+(?:[.,]\d+)?)\s*(kg|g)\b"#, in:text).compactMap { x -> Double? in
+            guard x.count>2, let n=number(x[1]) else{return nil}
+            let grams=x[2].lowercased()=="kg" ? n*1000 : n
+            return grams>0 && grams<=30000 ? grams : nil
+        }
+        if Set(weights).count == 1 { facts.netGrams=weights.first }
+        if let mat=facts.material {
+            for line in lines {
+                let trimmed=line.trimmingCharacters(in:.whitespacesAndNewlines)
+                let upper=trimmed.uppercased()
+                guard upper.hasPrefix(mat+" "), !upper.contains("TEMP"), !upper.contains("PRINT"), !upper.contains("SPOOL") else { continue }
+                var remainder=String(trimmed.dropFirst(mat.count)).trimmingCharacters(in:.whitespaces)
+                if let range=remainder.range(of:#"(?:[Ø⌀]?\s*)?(?:1[.,]75|2[.,]85|3[.,]0)\s*mm\b"#,options:[.regularExpression,.caseInsensitive]) { remainder=String(remainder[..<range.lowerBound]).trimmingCharacters(in:.whitespacesAndNewlines) }
+                if !remainder.isEmpty, remainder.count <= 64, remainder.range(of:#"[A-Za-zÀ-ÿ]"#,options:.regularExpression) != nil { facts.name=remainder;break }
+            }
+        }
+        let codes=lines.compactMap{ line -> String? in
+            let t=line.trimmingCharacters(in:.whitespacesAndNewlines)
+            guard t.range(of:#"^(?=[A-Z0-9]*\d)[A-Z0-9]{7,20}$"#,options:.regularExpression) != nil else{return nil}
+            return t
+        }
+        if Set(codes).count == 1 {facts.articleCode=codes.first}
+        if let t = captures(#"(?:Print\s*Temp(?:erature)?|Nozzle(?:\s*Temp(?:erature)?)?|Düse)\s*[:=]?\s*(\d{2,3})\s*[-–—]\s*(\d{2,3})"#,in:text).first, t.count>2,
+           let a=Int(t[1]), let b=Int(t[2]), a>=100, b<=450, a<=b { facts.nozzleMin=a;facts.nozzleMax=b }
+        if let t = captures(#"(?:Bed\s*Temp(?:erature)?|Bett)\s*[:=]?\s*(\d{2,3})\s*[-–—]\s*(\d{2,3})"#,in:text).first, t.count>2,
+           let a=Int(t[1]),let b=Int(t[2]),a>=0,b<=150,a<=b {facts.bedMin=a;facts.bedMax=b}
+        return facts
+    }
+    private static func captures(_ pattern:String,in text:String)->[[String]] {
+        guard let r=try? NSRegularExpression(pattern:pattern,options:[.caseInsensitive]) else{return []}
+        let ns=text as NSString
+        return r.matches(in:text,range:NSRange(location:0,length:ns.length)).map { m in
+            (0..<m.numberOfRanges).map{ m.range(at:$0).location == NSNotFound ? "" : ns.substring(with:m.range(at:$0)) }
+        }
+    }
+    private static func number(_ s:String)->Double? {Double(s.replacingOccurrences(of:",",with:"."))}
+    public static func norm(_ s:String)->String {
+        s.decomposedStringWithCompatibilityMapping.lowercased()
+            .replacingOccurrences(of:#"\p{M}"#,with:"",options:.regularExpression)
+            .replacingOccurrences(of:#"[^a-z0-9+]+"#,with:" ",options:.regularExpression)
+            .trimmingCharacters(in:.whitespacesAndNewlines)
+    }
+    public static func key(name:String, material:String, diameter:Double, net:Double)->String? {
+        var n=norm(name);let m=norm(material)
+        if n.hasPrefix(m+" ") { n=String(n.dropFirst(m.count+1)) }
+        guard !n.isEmpty,!m.isEmpty,diameter.isFinite,net.isFinite,diameter>0,diameter<=10,net>0,net<=100000 else{return nil}
+        func fmt(_ x:Double)->String {floor(x)==x ? String(Int(x)) : String(x)}
+        return [m,n,fmt(diameter),fmt(net)].joined(separator:"|")
+    }
+    public var catalogKey:String? {
+        guard let n=name,let m=material,let d=diameter,let w=netGrams else{return nil}
+        return Self.key(name:n,material:m,diameter:d,net:w)
+    }
+    public static func bucket(_ k:String)->String {
+        var h:UInt32=2166136261
+        for c in k.utf16 { h=(h ^ UInt32(c)) &* 16777619 }
+        return String(format:"%02x", h & 31)
+    }
+}
+public struct CatalogMaker:Decodable {public let name:String;public let file:String}
+public struct CatalogRow:Decodable {
+    public let id:String
+    public let name:String?
+    public let material:String?
+    public let diameter:Double?
+    public let weight:Double?
+    public let density:Double?
+    public let isRefill:Bool?
+    enum CodingKeys:String,CodingKey{case id,name,material,diameter,weight,density;case isRefill="is_refill"}
+    var key:String? {guard let n=name,let m=material,let d=diameter,let w=weight else{return nil};return LabelFacts.key(name:n,material:m,diameter:d,net:w)}
+}
+struct CatalogRef:Decodable {
+    var maker:Int;var row:Int;var id:String
+    init(from decoder:Decoder)throws{var c=try decoder.unkeyedContainer();maker=try c.decode(Int.self);row=try c.decode(Int.self);id=try c.decode(String.self);if !c.isAtEnd {throw APIError.invalidData}}
+}
+public struct CatalogSuggestion:Identifiable {
+    public let maker:String;public let row:CatalogRow
+    public var id:String {maker+"|"+row.id}
+}
+public enum APIError:Error,LocalizedError {
+    case badResponse, invalidData, tooMany, staleCatalog
+    public var errorDescription:String? {
+        switch self{case .badResponse:return "Server antwortet nicht wie erwartet. WLAN, HTTPS-Adresse und Zugriff prüfen."
+        case .invalidData:return "Serverdaten konnten nicht verifiziert werden."
+        case .tooMany:return "Zu viele gleichnamige Artikel. Hersteller im Web prüfen."
+        case .staleCatalog:return "Katalogindex ist veraltet. Keine automatische Zuordnung."}
+    }
+}
+final class NoRedirectDelegate:NSObject,URLSessionTaskDelegate {
+    func urlSession(_ session:URLSession,task:URLSessionTask,willPerformHTTPRedirection response:HTTPURLResponse,newRequest request:URLRequest,completionHandler:@escaping(URLRequest?)->Void){completionHandler(nil)}
+}
+public final class LANClient {
+    public let endpoint:ServerEndpoint
+    private let session:URLSession
+    public init(_ endpoint:ServerEndpoint) {
+        self.endpoint=endpoint
+        let config=URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest=20;config.timeoutIntervalForResource=45
+        config.httpShouldSetCookies=false;config.httpCookieAcceptPolicy = .never
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        session=URLSession(configuration:config,delegate:NoRedirectDelegate(),delegateQueue:nil)
+    }
+    deinit{session.finishTasksAndInvalidate()}
+    private func get<T:Decodable>(_ path:String,as type:T.Type) async throws ->T{
+        let url=endpoint.url(path)
+        var r=URLRequest(url:url);r.httpMethod = "GET";r.setValue("application/json",forHTTPHeaderField:"Accept")
+        let (data,response)=try await session.data(for:r)
+        guard let http=response as? HTTPURLResponse,http.statusCode==200,
+              let final=http.url,endpoint.owns(final),data.count<=12*1024*1024 else{throw APIError.badResponse}
+        return try JSONDecoder().decode(T.self,from:data)
+    }
+    public func stock() async throws->[Spool]{try await get("/api/v1/spool",as:[Spool].self)}
+    public func slots() async throws->SlotState{try await get("/slots/api/state",as:SlotState.self)}
+    public func carriers() async throws->CarrierState{try await get("/slots/carriers/api/state",as:CarrierState.self)}
+    public func catalog(_ facts:LabelFacts) async throws->[CatalogSuggestion] {
+        guard let key=facts.catalogKey else{return []}
+        let root="/wiegung/scannen/catalog/"
+        let refsIndex=try await get(root+"global-v1-"+LabelFacts.bucket(key)+".json",as:[String:[CatalogRef]].self)
+        guard let refs=refsIndex[key],!refs.isEmpty else{return []}
+        guard refs.count<=40 else{throw APIError.tooMany}
+        let manufacturers=try await get(root+"manufacturers.json",as:[CatalogMaker].self)
+        var cache:[Int:[CatalogRow]]=[:],out:[CatalogSuggestion]=[],seen=Set<String>()
+        for ref in refs {
+            guard manufacturers.indices.contains(ref.maker) else{throw APIError.staleCatalog}
+            let maker=manufacturers[ref.maker]
+            guard maker.file.range(of:#"^m\d{3}\.json$"#,options:.regularExpression) != nil else{throw APIError.staleCatalog}
+            if cache[ref.maker]==nil {cache[ref.maker]=try await get(root+maker.file,as:[CatalogRow].self)}
+            guard let rows=cache[ref.maker],rows.indices.contains(ref.row),rows[ref.row].id==ref.id,rows[ref.row].key==key else{throw APIError.staleCatalog}
+            let item=CatalogSuggestion(maker:maker.name,row:rows[ref.row]);if seen.insert(item.id).inserted {out.append(item)}
+        }
+        return out.sorted{$0.id.localizedCaseInsensitiveCompare($1.id) == .orderedAscending}
+    }
+}
+
+public struct SlotRow: Decodable,Identifiable {
+    public let id:Int
+    public let hlID:String
+    public let archived:Bool
+    public let rfidProtected:Bool
+    public let possiblyDeviceLocation:Bool
+    public let nativePrinterID:Int?
+    public let localManualSlot:String?
+    public let packageForm:String?
+    public let carrierID:String?
+    public let carrierActive:Bool?
+    public let carrierAssignBlocked:Bool?
+    enum CodingKeys:String,CodingKey {
+        case id,archived
+        case hlID="hl_id",rfidProtected="rfid_protected",possiblyDeviceLocation="possibly_device_location",nativePrinterID="native_printer_id",localManualSlot="local_manual_slot",packageForm="package_form",carrierID="carrier_id",carrierActive="carrier_active",carrierAssignBlocked="carrier_assign_blocked"
+    }
+    public var eligible:Bool { !archived && !rfidProtected && !possiblyDeviceLocation && nativePrinterID == nil }
+    public var reference:String { if let c=carrierID,carrierActive==true {return c};return hlID }
+    public var assignable:Bool {
+        eligible && localManualSlot==nil && carrierAssignBlocked != true &&
+        (carrierActive == true || (carrierID == nil && packageForm != "refill"))
+    }
+}
+public enum SlotAction:String,Codable {case assign,release}
+public struct SlotOperation:Codable,Equatable {
+    public let operationID:String
+    public let snapshotToken:String
+    public let revision:Int
+    public let spoolRef:String
+    public let printerID:Int
+    public let slot:String
+    public let action:SlotAction
+    public let physicallyConfirmed:Bool
+    enum CodingKeys:String,CodingKey {case operationID="operation_id",snapshotToken="snapshot_token",spoolRef="spool_ref",printerID="printer_id",physicallyConfirmed="physically_confirmed";case revision,slot,action}
+    public static func make(state:SlotState,reference:String,spoolID:Int,slot:String,action:SlotAction)->SlotOperation? {
+        guard state.canSave,let token=state.snapshotToken,let row=state.rows?.first(where:{$0.id==spoolID}),row.eligible,
+              let target=state.slots.first(where:{$0.printerID==1 && $0.slot==slot}),
+              ["T0","T1","T2","T3"].contains(slot), target.protected == false,
+              reference==row.reference else{return nil}
+        switch action {
+        case .assign:guard row.assignable,target.spoolID==nil else{return nil}
+        case .release:guard target.status=="LOCAL_CONFIRMED",target.spoolID==spoolID,row.localManualSlot==slot else{return nil}
+        }
+        let op=SlotOperation(operationID:UUID().uuidString.lowercased(),snapshotToken:token,revision:state.revision,spoolRef:reference,printerID:1,slot:slot,action:action,physicallyConfirmed:true)
+        return op.valid ? op:nil
+    }
+    private var valid:Bool {
+        printerID==1 && physicallyConfirmed && revision>=0 && UUID(uuidString:operationID) != nil && operationID==operationID.lowercased() &&
+        snapshotToken.range(of:#"^[a-f0-9]{64}$"#,options:.regularExpression) != nil &&
+        ["T0","T1","T2","T3"].contains(slot) &&
+        (ServerEndpoint.validCarrier(spoolRef) || spoolRef.range(of:#"^HL-[0-9]{6,12}$"#,options:.regularExpression) != nil)
+    }
+    public func request(endpoint:ServerEndpoint)throws->URLRequest {
+        guard valid else{throw APIError.invalidData}
+        var request=URLRequest(url:endpoint.url("/slots/api/save"))
+        request.httpMethod = "POST"
+        request.setValue(endpoint.origin.absoluteString,forHTTPHeaderField:"Origin")
+        request.setValue("application/json",forHTTPHeaderField:"Content-Type")
+        request.setValue("application/json",forHTTPHeaderField:"Accept")
+        let encoder=JSONEncoder();encoder.outputFormatting=[.sortedKeys]
+        request.httpBody=try encoder.encode(self)
+        return request
+    }
+    public func readback(_ state:SlotState,expectedSpool:Int)->Bool {
+        guard state.errors==[],state.revision>revision,let target=state.slots.first(where:{$0.printerID==1 && $0.slot==slot}) else{return false}
+        switch action {case .assign:return target.status=="LOCAL_CONFIRMED" && target.spoolID==expectedSpool;case .release:return target.spoolID==nil}
+    }
+}
+public struct SlotReceipt:Decodable {
+    public let status:String
+    public let reason:String?
+    public let spoolID:Int?
+    public let slot:String?
+    public let action:SlotAction?
+    public let revision:Int?
+    public let nativeSync:String?
+    public let usageSync:String?
+    public let fixture:Bool?
+    public let productionNativeChanged:Bool?
+    enum CodingKeys:String,CodingKey{case status,reason,slot,action,revision,fixture; case spoolID="spool_id",nativeSync="native_sync",usageSync="usage_sync",productionNativeChanged="production_native_changed"}
+    public func matches(_ op:SlotOperation,expectedSpool:Int)->Bool {
+        status=="CENTRAL_SAVED" && spoolID==expectedSpool && slot==op.slot && action==op.action &&
+        (revision ?? -1)>op.revision && nativeSync=="OFF" && usageSync=="OFF" && fixture==false && productionNativeChanged==false
+    }
+}
+extension LANClient {
+    public func saveCentral(_ operation:SlotOperation) async throws->SlotReceipt {
+        let request=try operation.request(endpoint:endpoint)
+        let (data,response)=try await session.data(for:request)
+        guard let http=response as? HTTPURLResponse,http.statusCode==200,
+              let final=http.url,endpoint.owns(final),data.count<=65536 else{throw APIError.badResponse}
+        return try JSONDecoder().decode(SlotReceipt.self,from:data)
+    }
+}
+
+public struct ServerPairing: Equatable,Identifiable {
+    public let origin:String
+    public let name:String
+    public var id:String { origin }
+    public static func parse(_ raw:String)->ServerPairing? {
+        let value=raw.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard value.utf8.count<=1024, value.first=="{",value.last=="}",
+              let data=value.data(using:.utf8),
+              let obj=(try? JSONSerialization.jsonObject(with:data)) as? [String:Any],
+              Set(obj.keys)==Set(["type","version","origin","name"]),
+              obj["type"] as? String=="filamentlager-server",
+              let version=obj["version"] as? Int,version==1,
+              let origin=obj["origin"] as? String,!origin.contains("%"),!origin.contains("\\"),origin.unicodeScalars.allSatisfy({!CharacterSet.whitespacesAndNewlines.contains($0) && !CharacterSet.controlCharacters.contains($0)}),let ep=ServerEndpoint(origin),
+              let nameRaw=obj["name"] as? String else{return nil}
+        // Four literal field names, each once: reject duplicate or escaped keys. Version must be integer token 1.
+        let ns=value as NSString
+        let range=NSRange(location:0,length:ns.length)
+        guard let keys=try? NSRegularExpression(pattern:#"(?:\{|,)\s*"(type|version|origin|name)"\s*:"#),
+              keys.numberOfMatches(in:value,range:range)==4,
+              let anyKeys=try? NSRegularExpression(pattern:#"(?:\{|,)\s*"(?:[^"\\]|\\.)+"\s*:"#),
+              anyKeys.numberOfMatches(in:value,range:range)==4,
+              let v=try? NSRegularExpression(pattern:#"(?:\{|,)\s*"version"\s*:\s*1\s*[,}]"#),
+              v.numberOfMatches(in:value,range:range)==1 else{return nil}
+        let name=nameRaw.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !name.isEmpty,name.count<=64,nameRaw==name,
+              name.unicodeScalars.allSatisfy({ scalar in
+                  !CharacterSet.controlCharacters.contains(scalar) &&
+                  !CharacterSet.illegalCharacters.contains(scalar) &&
+                  scalar.properties.generalCategory != .format &&
+                  scalar.properties.generalCategory != .lineSeparator &&
+                  scalar.properties.generalCategory != .paragraphSeparator
+              }) else{return nil}
+        return ServerPairing(origin:ep.origin.absoluteString,name:name)
+    }
+}
