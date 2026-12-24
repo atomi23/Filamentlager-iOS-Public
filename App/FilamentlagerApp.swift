@@ -171,100 +171,362 @@ struct MainView: View {
     @State private var labelText=""
     @State private var ocrStatus=""
     var body: some View {
-        TabView(selection:$selectedTab) {
-            NavigationStack { List {
-                Section { Text(model.origin.isEmpty ? "Kein Server ausgewählt" : model.origin).font(.caption); Text(model.status); if let date=model.lastSync { Text(date.formatted()).font(.caption) }; Button("Jetzt synchronisieren") { Task {await model.refresh()} }.disabled(model.busy || model.endpoint == nil) }
+        dialogView
+    }
+
+    private var tabs: some View {
+        TabView(selection: $selectedTab) {
+            inventoryTab.tabItem { Label("Bestand", systemImage: "shippingbox") }.tag(0)
+            scanTab.tabItem { Label("Scannen", systemImage: "barcode.viewfinder") }.tag(1)
+            printerTab.tabItem { Label("Drucker", systemImage: "printer") }.tag(2)
+            serverTab.tabItem { Label("Server", systemImage: "server.rack") }.tag(3)
+        }
+    }
+
+    private var sheetView: some View {
+        tabs
+            .sheet(isPresented: $camera, onDismiss: cameraDismissed) {
+                CodeScanner { code in
+                    handleScanned(code, deferPairing: true, configOnly: selectedTab == 3)
+                    camera = false
+                }
+            }
+            .sheet(item: $pairingSheet) { profile in pairingView(profile) }
+            .sheet(item: $slotEditor) { input in NativeSlotEditor(model: model, input: input) }
+    }
+
+    private var observedView: some View {
+        sheetView
+            .task {
+                if model.endpoint == nil { selectedTab = 3 }
+                await model.refresh()
+            }
+            .onReceive(nfc.$result.compactMap { $0 }) { value in
+                selectedTab = 1
+                handleScanned(value)
+            }
+            .onChange(of: photo, perform: photoChanged)
+    }
+
+    private var dialogView: some View {
+        observedView
+            .confirmationDialog("Denselben Vorgang erneut prüfen?", isPresented: $confirmRetry, titleVisibility: .visible) {
+                Button("Originalen Vorgang senden") { Task { await model.retryPending() } }
+                Button("Abbrechen", role: .cancel) {}
+            } message: {
+                Text("Nur wenn der physische Zustand weiterhin bestätigt ist. Die bisherige Vorgangs-ID und exakt dieselben Daten werden erneut gesendet. Kein neuer Vorgang.")
+            }
+            .confirmationDialog("Eigenen leeren NFC-Aufkleber beschreiben?", isPresented: $confirmWrite, titleVisibility: .visible) {
+                Button("Eigenen Aufkleber beschreiben", action: writeConfirmedNFC)
+                Button("Abbrechen", role: .cancel) { pendingURL = nil }
+            } message: {
+                Text("Nur eigene leere Aufkleber, keine Bambu-Originaltags. Diese Träger-ID bleibt bestehen, auch wenn das Filament gewechselt wird.")
+            }
+    }
+
+    private var filteredStock: [Spool] {
+        model.stock.filter { spool in
+            let searchText = spool.hl + " " + spool.title + " " + (spool.filament?.material ?? "")
+            return query.isEmpty || searchText.localizedCaseInsensitiveContains(query)
+        }
+    }
+
+    private var inventoryTab: some View {
+        NavigationStack {
+            List {
+                inventorySummary
                 Section("Filamente (\(model.stock.count))") {
-                    ForEach(model.stock.filter{query.isEmpty || ($0.hl+" "+$0.title+" "+($0.filament?.material ?? "")).localizedCaseInsensitiveContains(query)}) { s in spoolRow(s) }
+                    ForEach(filteredStock) { spool in spoolRow(spool) }
                 }
-            }.searchable(text:$query).refreshable{await model.refresh()}.navigationTitle("Bestand") }.tabItem{Label("Bestand",systemImage:"shippingbox")}.tag(0)
-            NavigationStack { List {
-                Section("Lesen") {
-                    Button("NFC-Tag lesen") { nfc.read() }.disabled(!NFCController.available)
-                    Button("Barcode / QR scannen") { camera=true }
-                    TextField("HL-ID, Artikelcode oder Einrichtungs-QR-Text", text:$manual).textInputAutocapitalization(.never).autocorrectionDisabled()
-                    Button("Code prüfen") {handleScanned(manual)}
-                    Text(nfc.status).font(.caption)
-                    if !pairingError.isEmpty {Text(pairingError).font(.caption).foregroundStyle(.red)}
-                }
-                if let scan=model.scan { Section("Scanergebnis") { Text(model.raw).font(.caption); result(scan) } }
-                Section("Etikett vom Foto") {
-                    PhotosPicker("Foto auswählen", selection:$photo, matching:.images)
-                    if !ocrStatus.isEmpty { Text(ocrStatus).font(.caption) }
-                    if !labelText.isEmpty {
-                        TextEditor(text:$labelText).frame(minHeight:120)
-                        Button("Text erneut auswerten") {facts=LabelFacts.parse(labelText);model.suggestions=[]}
-                        factFields
-                        Button("Exakte Katalogvorschläge suchen") {Task{await model.catalog(facts)}}.disabled(facts.catalogKey == nil || model.endpoint == nil)
-                        Text(model.status).font(.caption)
-                        ForEach(model.suggestions) { s in VStack(alignment:.leading){Text(s.maker+" · "+(s.row.name ?? ""));Text("Dichte: "+(s.row.density.map{String($0)} ?? "unbekannt")+" · "+(s.row.isRefill == true ? "Refill":"Kaufform prüfen")).font(.caption)} }
+            }
+            .searchable(text: $query)
+            .refreshable { await model.refresh() }
+            .navigationTitle("Bestand")
+        }
+    }
+
+    private var inventorySummary: some View {
+        Section {
+            Text(model.origin.isEmpty ? "Kein Server ausgewählt" : model.origin).font(.caption)
+            Text(model.status)
+            if let date = model.lastSync { Text(date.formatted()).font(.caption) }
+            Button("Jetzt synchronisieren") { Task { await model.refresh() } }
+                .disabled(model.busy || model.endpoint == nil)
+        }
+    }
+
+    private var scanTab: some View {
+        NavigationStack {
+            List {
+                scannerSection
+                if let scan = model.scan {
+                    Section("Scanergebnis") {
+                        Text(model.raw).font(.caption)
+                        result(scan)
                     }
-                    if let ep=model.endpoint { Link("Artikel im Lager erfassen",destination:ep.url("/wiegung/scannen/")) }
                 }
-            }.navigationTitle("Scannen") }.tabItem{Label("Scannen",systemImage:"barcode.viewfinder")}.tag(1)
-            NavigationStack { List {
-                Section("Druckerplätze") {
-                    if !model.mutationStatus.isEmpty {Text(model.mutationStatus).font(.caption)}
-                    if let pending=model.pending {
-                        Text("Offener Vorgang: "+pending.operation.spoolRef+" · "+pending.operation.slot).font(.caption)
-                        Button("Bestand neu ablesen"){Task{await model.refresh()}}.disabled(model.busy || model.mutationBusy)
-                        Button("Denselben Vorgang prüfen / wiederholen"){confirmRetry=true}.disabled(model.busy || model.mutationBusy || model.lastSync==nil)
-                    }
-                    if let st=model.slots { Text("Native-Sync: "+(st.nativeSync ?? "?")+" · Verbrauch: "+(st.usageSync ?? "?")).font(.caption)
-                        ForEach(st.slots) { s in VStack(alignment:.leading){Text(s.display);Text(s.status ?? "Unbekannt").font(.caption);if let id=s.spoolID {Text(model.stock.first{$0.id==id}?.title ?? "#\(id)")};if s.protected == true {Text("Original geschützt").font(.caption)};if let input=model.openEditor(s){Button(s.spoolID==nil ? "Rolle zuordnen":"Rolle entnommen – freigeben"){slotEditor=input}}} }
-                    } else {Text("Keine bestätigten Daten")}
-                    if let ep=model.endpoint {Link("Druckerplätze im Web zuordnen", destination:ep.url("/slots/"))}
-                }
-                Section("Wiederverwendbare Träger") {
-                    ForEach(model.carriers?.carriers ?? []) { c in carrierRow(c) }
-                    if let ep=model.endpoint { Link("Trägerverwaltung öffnen", destination:ep.url("/slots/carriers/")) }
-                }
-                Section("Refill-Packungen · nur QR") {
-                    ForEach(model.carriers?.packs ?? []) { p in VStack(alignment:.leading){Text(p.id);Text(p.state).font(.caption);if let u=model.endpoint?.packURL(p.id){Link("Refill im Web öffnen",destination:u)}} }
-                }
-            }.navigationTitle("Drucker & Träger").refreshable{await model.refresh()} }.tabItem{Label("Drucker",systemImage:"printer")}.tag(2)
-            NavigationStack { Form {
-                Section("Gespeicherte Server") {
-                    ForEach(model.servers,id:\.self) { s in Button { nfc.cancel(); model.select(s); resetScan(); Task{await model.refresh()} } label:{ HStack{VStack(alignment:.leading){Text(model.serverNames[s] ?? s);if model.serverNames[s] != nil{Text(s).font(.caption)}};Spacer();if model.origin==s{Image(systemName:"checkmark")}} } }
-                    .onDelete { offsets in let values=offsets.map{model.servers[$0]};nfc.cancel();for v in values{model.remove(v)};resetScan() }.disabled(model.mutationBusy)
-                }
-                Section("Server hinzufügen") {
-                    Button("Einrichtungs-QR vom Filament Manager scannen"){pairingError="";camera=true}.disabled(model.mutationBusy)
-                    TextField("Einrichtungs-QR-Text einfügen",text:$manualPairing).textInputAutocapitalization(.never).autocorrectionDisabled()
-                    Button("QR-Text prüfen"){handleScanned(manualPairing,configOnly:true)}.disabled(model.mutationBusy)
-                    if !pairingError.isEmpty{Text(pairingError).font(.caption).foregroundStyle(.red)}
-                    TextField("https://filament.example.lan",text:$newServer).keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
-                    Button("Speichern und testen") {nfc.cancel();if model.add(newServer){resetScan();newServer="";Task{await model.refresh()}}}
-                    Text(model.status).font(.caption)
-                }
-                Section("Sicherheit") { Text("Die App liest den ausgewählten Server und speichert bestätigte WonderMaker-Kopfzuordnungen zentral. Neue Artikel, Refills und Träger werden im Web verwaltet. Nur vertrauenswürdige HTTPS-Zertifikate; Original-Tags bleiben geschützt.") }
-            }.navigationTitle("Server") }.tabItem{Label("Server",systemImage:"server.rack")}.tag(3)
-        }.task{if model.endpoint == nil {selectedTab=3};await model.refresh()}
-        .sheet(isPresented:$camera,onDismiss:{
-            if let profile=pendingPairing {pendingPairing=nil;pairingSheet=profile}
-        }){CodeScanner{code in handleScanned(code,deferPairing:true,configOnly:selectedTab==3);camera=false}}
-        .sheet(item:$pairingSheet){profile in
-            NavigationStack {
-                Form {
-                    Section("Serverprofil") {
-                        Text(profile.name).font(.headline)
-                        Text(profile.origin).textSelection(.enabled)
-                        Text("Die Einrichtung speichert nur den Namen und die HTTPS-Adresse. Es werden keine Kennwörter oder Zugriffstoken importiert. Erst nach deiner Bestätigung werden die Bestands-, Druckerplatz- und Träger-APIs dieses Servers gelesen.").font(.caption)
-                    }
-                    Section {
-                        Button("Server speichern und verbinden"){
-                            if model.importPairing(profile){nfc.cancel();resetScan();manualPairing="";pairingSheet=nil;selectedTab=0;Task{await model.refresh()}}
-                        }.disabled(model.mutationBusy)
-                    }
-                }.navigationTitle("Server einrichten").toolbar{ToolbarItem(placement:.cancellationAction){Button("Abbrechen"){pairingSheet=nil}}}
+                photoSection
+            }
+            .navigationTitle("Scannen")
+        }
+    }
+
+    private var scannerSection: some View {
+        Section("Lesen") {
+            Button("NFC-Tag lesen") { nfc.read() }.disabled(!NFCController.available)
+            Button("Barcode / QR scannen") { camera = true }
+            TextField("HL-ID, Artikelcode oder Einrichtungs-QR-Text", text: $manual)
+                .textInputAutocapitalization(.never).autocorrectionDisabled()
+            Button("Code prüfen") { handleScanned(manual) }
+            Text(nfc.status).font(.caption)
+            pairingErrorView
+        }
+    }
+
+    @ViewBuilder private var pairingErrorView: some View {
+        if !pairingError.isEmpty {
+            Text(pairingError).font(.caption).foregroundStyle(.red)
+        }
+    }
+
+    private var photoSection: some View {
+        Section("Etikett vom Foto") {
+            PhotosPicker("Foto auswählen", selection: $photo, matching: .images)
+            if !ocrStatus.isEmpty { Text(ocrStatus).font(.caption) }
+            if !labelText.isEmpty { ocrFields }
+            if let ep = model.endpoint {
+                Link("Artikel im Lager erfassen", destination: ep.url("/wiegung/scannen/"))
             }
         }
-        .sheet(item:$slotEditor){input in NativeSlotEditor(model:model,input:input)}
-        .confirmationDialog("Denselben Vorgang erneut prüfen?",isPresented:$confirmRetry,titleVisibility:.visible){ Button("Originalen Vorgang senden"){Task{await model.retryPending()}};Button("Abbrechen",role:.cancel){} } message:{Text("Nur wenn der physische Zustand weiterhin bestätigt ist. Die bisherige Vorgangs-ID und exakt dieselben Daten werden erneut gesendet. Kein neuer Vorgang.")}
-        .onReceive(nfc.$result.compactMap{$0}) { value in selectedTab=1;handleScanned(value) }
-        .onChange(of:photo){v in guard let v=v else{return};let host=model.origin;Task{ocrStatus="Foto wird lokal gelesen …";do{guard let data=try await v.loadTransferable(type:Data.self) else{return};let text=try await LabelOCR.read(data);guard model.origin==host,photo==v else{return};labelText=text;facts=LabelFacts.parse(text);model.suggestions=[];ocrStatus="Erkannt – Angaben bitte prüfen"}catch{ocrStatus=error.localizedDescription}}}
-        .confirmationDialog("Eigenen leeren NFC-Aufkleber beschreiben?",isPresented:$confirmWrite,titleVisibility:.visible){ Button("Eigenen Aufkleber beschreiben"){if let u=pendingURL,model.endpoint?.owns(u)==true {nfc.write(u)};pendingURL=nil};Button("Abbrechen",role:.cancel){pendingURL=nil} } message:{Text("Nur eigene leere Aufkleber, keine Bambu-Originaltags. Diese Träger-ID bleibt bestehen, auch wenn das Filament gewechselt wird.")}
     }
+
+    @ViewBuilder private var ocrFields: some View {
+        TextEditor(text: $labelText).frame(minHeight: 120)
+        Button("Text erneut auswerten") {
+            facts = LabelFacts.parse(labelText)
+            model.suggestions = []
+        }
+        factFields
+        Button("Exakte Katalogvorschläge suchen") { Task { await model.catalog(facts) } }
+            .disabled(facts.catalogKey == nil || model.endpoint == nil)
+        Text(model.status).font(.caption)
+        ForEach(model.suggestions) { item in suggestionRow(item) }
+    }
+
+    private func suggestionRow(_ item: CatalogSuggestion) -> some View {
+        let density = item.row.density.map { String($0) } ?? "unbekannt"
+        let form = item.row.isRefill == true ? "Refill" : "Kaufform prüfen"
+        return VStack(alignment: .leading) {
+            Text(item.maker + " · " + (item.row.name ?? ""))
+            Text("Dichte: " + density + " · " + form).font(.caption)
+        }
+    }
+
+    private var printerTab: some View {
+        NavigationStack {
+            List {
+                printerSection
+                carrierSection
+                refillSection
+            }
+            .navigationTitle("Drucker & Träger")
+            .refreshable { await model.refresh() }
+        }
+    }
+
+    private var printerSection: some View {
+        Section("Druckerplätze") {
+            if !model.mutationStatus.isEmpty { Text(model.mutationStatus).font(.caption) }
+            if let pending = model.pending { pendingOperationRows(pending) }
+            if let state = model.slots {
+                Text("Native-Sync: " + (state.nativeSync ?? "?") + " · Verbrauch: " + (state.usageSync ?? "?")).font(.caption)
+                ForEach(state.slots) { slot in printerSlotRow(slot) }
+            } else {
+                Text("Keine bestätigten Daten")
+            }
+            if let ep = model.endpoint { Link("Druckerplätze im Web zuordnen", destination: ep.url("/slots/")) }
+        }
+    }
+
+    @ViewBuilder private func pendingOperationRows(_ pending: PendingSlot) -> some View {
+        Text("Offener Vorgang: " + pending.operation.spoolRef + " · " + pending.operation.slot).font(.caption)
+        Button("Bestand neu ablesen") { Task { await model.refresh() } }
+            .disabled(model.busy || model.mutationBusy)
+        Button("Denselben Vorgang prüfen / wiederholen") { confirmRetry = true }
+            .disabled(model.busy || model.mutationBusy || model.lastSync == nil)
+    }
+
+    private func printerSlotRow(_ slot: Slot) -> some View {
+        VStack(alignment: .leading) {
+            Text(slot.display)
+            Text(slot.status ?? "Unbekannt").font(.caption)
+            if let id = slot.spoolID {
+                Text(model.stock.first { $0.id == id }?.title ?? "#\(id)")
+            }
+            if slot.protected == true { Text("Original geschützt").font(.caption) }
+            if let input = model.openEditor(slot) {
+                Button(slot.spoolID == nil ? "Rolle zuordnen" : "Rolle entnommen - freigeben") {
+                    slotEditor = input
+                }
+            }
+        }
+    }
+
+    private var carrierSection: some View {
+        Section("Wiederverwendbare Träger") {
+            ForEach(model.carriers?.carriers ?? []) { carrier in carrierRow(carrier) }
+            if let ep = model.endpoint { Link("Trägerverwaltung öffnen", destination: ep.url("/slots/carriers/")) }
+        }
+    }
+
+    private var refillSection: some View {
+        Section("Refill-Packungen · nur QR") {
+            ForEach(model.carriers?.packs ?? []) { pack in refillRow(pack) }
+        }
+    }
+
+    private func refillRow(_ pack: RefillPack) -> some View {
+        VStack(alignment: .leading) {
+            Text(pack.id)
+            Text(pack.state).font(.caption)
+            if let url = model.endpoint?.packURL(pack.id) { Link("Refill im Web öffnen", destination: url) }
+        }
+    }
+
+    private var serverTab: some View {
+        NavigationStack {
+            Form {
+                savedServersSection
+                addServerSection
+                Section("Sicherheit") {
+                    Text("Die App liest den ausgewählten Server und speichert bestätigte WonderMaker-Kopfzuordnungen zentral. Neue Artikel, Refills und Träger werden im Web verwaltet. Nur vertrauenswürdige HTTPS-Zertifikate; Original-Tags bleiben geschützt.")
+                }
+            }
+            .navigationTitle("Server")
+        }
+    }
+
+    private var savedServersSection: some View {
+        Section("Gespeicherte Server") {
+            ForEach(model.servers, id: \.self) { server in savedServerRow(server) }
+                .onDelete(perform: deleteServers)
+                .disabled(model.mutationBusy)
+        }
+    }
+
+    private func savedServerRow(_ server: String) -> some View {
+        Button {
+            nfc.cancel()
+            model.select(server)
+            resetScan()
+            Task { await model.refresh() }
+        } label: {
+            HStack {
+                VStack(alignment: .leading) {
+                    Text(model.serverNames[server] ?? server)
+                    if model.serverNames[server] != nil { Text(server).font(.caption) }
+                }
+                Spacer()
+                if model.origin == server { Image(systemName: "checkmark") }
+            }
+        }
+    }
+
+    private var addServerSection: some View {
+        Section("Server hinzufügen") {
+            Button("Einrichtungs-QR vom Filament Manager scannen") {
+                pairingError = ""
+                camera = true
+            }.disabled(model.mutationBusy)
+            TextField("Einrichtungs-QR-Text einfügen", text: $manualPairing)
+                .textInputAutocapitalization(.never).autocorrectionDisabled()
+            Button("QR-Text prüfen") { handleScanned(manualPairing, configOnly: true) }
+                .disabled(model.mutationBusy)
+            pairingErrorView
+            TextField("https://filament.example.lan", text: $newServer)
+                .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+            Button("Speichern und testen", action: addManualServer)
+            Text(model.status).font(.caption)
+        }
+    }
+
+    private func pairingView(_ profile: ServerPairing) -> some View {
+        NavigationStack {
+            Form {
+                Section("Serverprofil") {
+                    Text(profile.name).font(.headline)
+                    Text(profile.origin).textSelection(.enabled)
+                    Text("Die Einrichtung speichert nur den Namen und die HTTPS-Adresse. Es werden keine Kennwörter oder Zugriffstoken importiert. Erst nach deiner Bestätigung werden die Bestands-, Druckerplatz- und Träger-APIs dieses Servers gelesen.").font(.caption)
+                }
+                Section {
+                    Button("Server speichern und verbinden") { connectProfile(profile) }
+                        .disabled(model.mutationBusy)
+                }
+            }
+            .navigationTitle("Server einrichten")
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Abbrechen") { pairingSheet = nil } } }
+        }
+    }
+
+    private func cameraDismissed() {
+        if let profile = pendingPairing {
+            pendingPairing = nil
+            pairingSheet = profile
+        }
+    }
+
+    private func deleteServers(_ offsets: IndexSet) {
+        let values = offsets.map { model.servers[$0] }
+        nfc.cancel()
+        for value in values { model.remove(value) }
+        resetScan()
+    }
+
+    private func addManualServer() {
+        nfc.cancel()
+        if model.add(newServer) {
+            resetScan()
+            newServer = ""
+            Task { await model.refresh() }
+        }
+    }
+
+    private func connectProfile(_ profile: ServerPairing) {
+        if model.importPairing(profile) {
+            nfc.cancel()
+            resetScan()
+            manualPairing = ""
+            pairingSheet = nil
+            selectedTab = 0
+            Task { await model.refresh() }
+        }
+    }
+
+    private func writeConfirmedNFC() {
+        if let url = pendingURL, model.endpoint?.owns(url) == true { nfc.write(url) }
+        pendingURL = nil
+    }
+
+    private func photoChanged(_ value: PhotosPickerItem?) {
+        guard let value = value else { return }
+        let host = model.origin
+        Task {
+            ocrStatus = "Foto wird lokal gelesen …"
+            do {
+                guard let data = try await value.loadTransferable(type: Data.self) else { return }
+                let text = try await LabelOCR.read(data)
+                guard model.origin == host, photo == value else { return }
+                labelText = text
+                facts = LabelFacts.parse(text)
+                model.suggestions = []
+                ocrStatus = "Erkannt - Angaben bitte prüfen"
+            } catch {
+                guard model.origin == host, photo == value else { return }
+                ocrStatus = error.localizedDescription
+            }
+        }
+    }
+
     private func handleScanned(_ raw:String,deferPairing:Bool=false,configOnly:Bool=false) {
         pairingError=""
         let value=raw.trimmingCharacters(in:.whitespacesAndNewlines)
