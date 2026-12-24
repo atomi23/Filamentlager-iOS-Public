@@ -6,9 +6,16 @@ struct EnrollmentChoice:Identifiable,Equatable {
     let title:String
     let article:String?
 }
+struct VerifiedEnrollmentResult {
+    let origin:String
+    let serverID:String
+    let draftID:UUID
+    let spoolID:Int
+}
 struct EnrollmentInput:Identifiable {
     let id=UUID()
     let draft:EnrollmentDraft
+    var guided:Bool=false
 }
 struct NativeEnrollmentEditor:View {
     @ObservedObject var model:Lager
@@ -20,8 +27,9 @@ struct NativeEnrollmentEditor:View {
     @State private var saving=false
     @State private var confirmed=false
     @State private var note=""
+    private let guided:Bool
     init(model:Lager,input:EnrollmentInput){
-        self.model=model;_draft=State(initialValue:input.draft)
+        self.model=model;guided=input.guided;_draft=State(initialValue:input.draft)
     }
     private var canEnroll:Bool {
         guard !saving,!model.dataMutationBusy,!model.mutationBusy,draft.origin==model.origin,confirmed,
@@ -33,9 +41,12 @@ struct NativeEnrollmentEditor:View {
     var body:some View {
         NavigationStack {
             Form {
-                labelSection
-                productChoices
-                if let product=product{productSection(product);physicalSection(product)}
+                if !guided || product==nil{labelSection;productChoices}
+                if let product=product{
+                    productSection(product)
+                    physicalSection(product)
+                    if guided{Section{Button("Anderes Produkt wählen"){self.product=nil;draft.productID=nil;confirmed=false}}}
+                }
                 else{Text("Neue oder unklare Produkte werden nicht automatisch angelegt. Du kannst einen lokalen Entwurf speichern und später ein tatsächlich passendes vorhandenes Produkt auswählen.").font(.caption)}
                 draftSection
             }
@@ -106,10 +117,10 @@ struct NativeEnrollmentEditor:View {
     }
     private func physicalSection(_ product:EnrollmentProduct)->some View {
         Section("3 · Tatsächliche neue Rolle bestätigen"){
-            Picker("Kaufart",selection:$draft.form){
+            if guided{Text("Komplettrolle · HC-QR")}else{Picker("Kaufart",selection:$draft.form){
                 Text("Auswählen").tag(EnrollmentForm?.none)
                 ForEach(EnrollmentForm.allCases,id:\.self){form in Text(form.display).tag(Optional(form))}
-            }.onChange(of:draft.form){_ in confirmed=false}
+            }.onChange(of:draft.form){_ in confirmed=false}}
             TextField("Nettogewicht auf Label (g)",text:$draft.labelNet).keyboardType(.decimalPad).onChange(of:draft.labelNet){_ in confirmed=false}
             TextField("Hersteller-Seriennummer (optional)",text:$draft.serial).textInputAutocapitalization(.never).autocorrectionDisabled().onChange(of:draft.serial){_ in confirmed=false}
             TextField("Lagerort (optional)",text:$draft.location).onChange(of:draft.location){_ in confirmed=false}
@@ -134,7 +145,7 @@ struct NativeEnrollmentEditor:View {
         searching=false
         if let product=product {
             draft.serverID=product.serverID
-            if draft.form==nil{draft.form=product.product.packageForm}
+            if guided{draft.form = .spool}else if draft.form==nil{draft.form=product.product.packageForm}
             note="Bitte tatsächlichen Aufdruck und bestehende Rollen vergleichen."
         }else{note="Produkt noch nicht frisch online bestätigt. Als Entwurf speichern oder nach Wiederverbindung erneut prüfen."}
     }

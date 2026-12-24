@@ -180,7 +180,10 @@ public struct CarrierState: Codable {
     public let usageSync:String?
     public let nativeWriter:NativeWriterState?
     public let rows:[SlotRow]?
-    enum CodingKeys: String,CodingKey { case carriers,packs,errors,revision,fixture,rows; case carrierErrors="carrier_errors",carrierSnapshotToken="carrier_snapshot_token",carrierAuthority="carrier_authority",nativeSync="native_sync",usageSync="usage_sync",nativeWriter="native_writer" }
+    public let carrierPolicy:CarrierPoolPolicy?
+    public let labelPoolCapability:LabelPoolCapability?
+    public let labelPool:[LabelPoolRow]?
+    enum CodingKeys: String,CodingKey { case carriers,packs,errors,revision,fixture,rows; case carrierPolicy="carrier_policy",labelPoolCapability="label_pool_capability",labelPool="label_pool",carrierErrors="carrier_errors",carrierSnapshotToken="carrier_snapshot_token",carrierAuthority="carrier_authority",nativeSync="native_sync",usageSync="usage_sync",nativeWriter="native_writer" }
 }
 
 public struct LabelFacts: Equatable {
@@ -338,6 +341,7 @@ public struct SlotRow: Codable,Identifiable {
     public let hlID:String
     public let archived:Bool
     public let rfidProtected:Bool
+    public let nativeBambuTagged:Bool?
     public let possiblyDeviceLocation:Bool
     public let nativePrinterID:Int?
     public let localManualSlot:String?
@@ -350,7 +354,7 @@ public struct SlotRow: Codable,Identifiable {
     public let nativeDBProjectionStatus:String?
     enum CodingKeys:String,CodingKey {
         case id,archived
-        case hlID="hl_id",rfidProtected="rfid_protected",possiblyDeviceLocation="possibly_device_location",nativePrinterID="native_printer_id",localManualSlot="local_manual_slot",packageForm="package_form",carrierID="carrier_id",carrierActive="carrier_active",carrierAssignBlocked="carrier_assign_blocked",nativeFilamentID="native_filament_id",remainingWeight="remaining_weight",nativeDBProjectionStatus="native_db_projection_status"
+        case hlID="hl_id",rfidProtected="rfid_protected",nativeBambuTagged="native_bambu_tagged",possiblyDeviceLocation="possibly_device_location",nativePrinterID="native_printer_id",localManualSlot="local_manual_slot",packageForm="package_form",carrierID="carrier_id",carrierActive="carrier_active",carrierAssignBlocked="carrier_assign_blocked",nativeFilamentID="native_filament_id",remainingWeight="remaining_weight",nativeDBProjectionStatus="native_db_projection_status"
     }
     public var eligible:Bool { !archived && !rfidProtected && !possiblyDeviceLocation && nativePrinterID == nil }
     public var reference:String { if let c=carrierID,carrierActive==true {return c};return hlID }
@@ -469,17 +473,19 @@ public struct ServerPairing: Equatable,Identifiable {
 
 public enum NDEFTagAccess:Equatable { case readWrite, readOnly, unsupported }
 public enum NDEFReadEvidence:Equatable { case standardEmpty, verifiedZeroLength, matchingURI, otherContent, unreadable }
-public enum NDEFAction: Equatable { case emptyWritable, emptyReadOnly, readContent, alreadyCorrect, writeBlank, refuse }
+public enum NDEFAction: Equatable { case emptyWritable, emptyReadOnly, readContent, alreadyCorrect, writeBlank, rewriteMatching, refuse }
 public enum NDEFPolicy {
     // The device-specific adapter alone may supply verifiedZeroLength after a typed Core NFC error.
-    public static func decide(access:NDEFTagAccess,evidence:NDEFReadEvidence,writeRequested:Bool)->NDEFAction {
+    public static func decide(access:NDEFTagAccess,evidence:NDEFReadEvidence,writeRequested:Bool,rewriteMatching:Bool=false)->NDEFAction {
         guard access != .unsupported else{return .refuse}
         switch evidence {
         case .unreadable:return .refuse
         case .standardEmpty,.verifiedZeroLength:
-            if writeRequested{return access == .readWrite ? .writeBlank:.refuse}
+            if writeRequested{return access == .readWrite && !rewriteMatching ? .writeBlank:.refuse}
             return access == .readWrite ? .emptyWritable:.emptyReadOnly
-        case .matchingURI:return writeRequested ? .alreadyCorrect:.readContent
+        case .matchingURI:
+            if writeRequested && rewriteMatching && access == .readWrite{return .rewriteMatching}
+            return writeRequested ? .alreadyCorrect:.readContent
         case .otherContent:return writeRequested ? .refuse:.readContent
         }
     }
@@ -676,5 +682,14 @@ extension LANClient {
         if http.statusCode==200 && receipt.status=="APPLIED"{return receipt}
         if http.statusCode==409 && receipt.status=="CONFLICT"{return receipt}
         throw APIError.badResponse
+    }
+}
+
+public extension LANClient {
+    func editPool(_ operation:PoolOperation) async throws->PoolReceipt {
+        let request=try operation.request(endpoint:endpoint)
+        let (data,response)=try await session.data(for:request)
+        guard let http=response as? HTTPURLResponse,http.statusCode==200,let final=http.url,endpoint.owns(final),data.count<=256*1024 else{throw APIError.badResponse}
+        return try JSONDecoder().decode(PoolReceipt.self,from:data)
     }
 }
