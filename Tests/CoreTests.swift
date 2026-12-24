@@ -534,3 +534,38 @@ extension CoreTests {
         XCTAssertTrue(restored.replayable(origin:host,serverID:server).isEmpty)
     }
 }
+
+
+extension CoreTests {
+    func testGuidedPlacementIdentityAndPhysicalTargets() throws {
+        let stock=try JSONDecoder().decode([Spool].self,from:Data(#"[{"id":3,"filament":{"id":4,"name":"PETG","material":"PETG"},"archived":false},{"id":8,"archived":true}]"#.utf8))
+        let carriers=try pilotState(active:true)
+        XCTAssertEqual(PlacementPolicy.resolvedSpool(.carrier("HC-ABCDEF0123456789"),stock:stock,carriers:carriers),3)
+        XCTAssertEqual(PlacementPolicy.resolvedSpool(.spool(3),stock:stock,carriers:carriers),3)
+        XCTAssertNil(PlacementPolicy.resolvedSpool(.spool(8),stock:stock,carriers:carriers))
+        XCTAssertNil(PlacementPolicy.resolvedSpool(.product("ABC"),stock:stock,carriers:carriers))
+        XCTAssertNil(PlacementPolicy.resolvedSpool(.pack("RP-0123456789ABCDEF0123456789ABCDEF"),stock:stock,carriers:carriers))
+        let row:[String:Any]=["id":3,"hl_id":"HL-000003","archived":false,"rfid_protected":false,"possibly_device_location":false,"native_printer_id":NSNull(),"local_manual_slot":NSNull(),"package_form":"complete","carrier_id":"HC-ABCDEF0123456789","carrier_active":true,"native_filament_id":4,"remaining_weight":1000]
+        var slots:[[String:Any]]=[
+            ["printer_id":1,"slot":"T0","status":"LOCAL_CONFIRMED","spool_id":6,"protected":false],
+            ["printer_id":1,"slot":"T1","status":"UNASSIGNED_UNKNOWN","spool_id":NSNull(),"protected":false],
+            ["printer_id":1,"slot":"T2","status":"UNASSIGNED_UNKNOWN","spool_id":NSNull(),"protected":true],
+            ["printer_id":2,"slot":"A1","status":"UNKNOWN","spool_id":NSNull(),"protected":false]
+        ]
+        var state:[String:Any]=["revision":7,"snapshot_token":String(repeating:"a",count:64),"authority":"MANUAL_UI_ONLY","fixture":false,"native_sync":"OFF","usage_sync":"OFF","errors":[],"rows":[row],"slots":slots]
+        let free=try JSONDecoder().decode(SlotState.self,from:JSONSerialization.data(withJSONObject:state))
+        XCTAssertEqual(PlacementPolicy.eligibleTargets(state:free,spoolID:3).map(\.slot),["T1"])
+        XCTAssertNil(PlacementPolicy.currentLocalSlot(state:free,spoolID:3))
+        // If this physical role is already reported elsewhere, never offer another assignment.
+        slots[3]["spool_id"]=3;state["slots"]=slots
+        let observed=try JSONDecoder().decode(SlotState.self,from:JSONSerialization.data(withJSONObject:state))
+        XCTAssertTrue(PlacementPolicy.eligibleTargets(state:observed,spoolID:3).isEmpty)
+        slots[3]["spool_id"]=NSNull();slots[0]["spool_id"]=3;state["slots"]=slots
+        var local=row;local["local_manual_slot"]="T0";state["rows"]=[local]
+        let assigned=try JSONDecoder().decode(SlotState.self,from:JSONSerialization.data(withJSONObject:state))
+        XCTAssertEqual(PlacementPolicy.currentLocalSlot(state:assigned,spoolID:3)?.slot,"T0")
+        XCTAssertTrue(PlacementPolicy.eligibleTargets(state:assigned,spoolID:3).isEmpty)
+        XCTAssertTrue(PlacementPolicy.ordinaryShelf("Regal A"));XCTAssertTrue(PlacementPolicy.ordinaryShelf("Lager"))
+        XCTAssertFalse(PlacementPolicy.ordinaryShelf("AMS A1"));XCTAssertFalse(PlacementPolicy.ordinaryShelf("Externe Zufuhr"));XCTAssertFalse(PlacementPolicy.ordinaryShelf("A1"))
+    }
+}

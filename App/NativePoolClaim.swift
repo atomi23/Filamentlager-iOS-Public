@@ -13,6 +13,7 @@ struct NativePoolClaim:View {
     @ObservedObject var model:Lager
     @ObservedObject var nfc:NFCController
     let input:PoolClaimInput
+    var onContinueCarrier:((CarrierSetupInput)->Void)?=nil
     @Environment(\.dismiss) private var dismiss
     @State private var chosenID:Int?
     @State private var confirming=false
@@ -35,6 +36,7 @@ struct NativePoolClaim:View {
             Form {
                 Section("Gelesener vorgedruckter HC-QR") {Text(input.hc).font(.headline);Text("Noch keine Zuordnung durch den Scan allein.").font(.caption)}
                 if let carrier=bound{boundSection(carrier)}
+                else if selected != nil {stockSection;newRollSection}
                 else{newRollSection;stockSection}
                 if !model.mutationStatus.isEmpty{Text(model.mutationStatus).font(.caption)}
             }.navigationTitle("Rolle zuordnen")
@@ -49,7 +51,8 @@ struct NativePoolClaim:View {
         .confirmationDialog("Genau diese Rolle mit diesem QR verbinden?",isPresented:$confirming,titleVisibility:.visible){
             Button("Physische Zuordnung bestätigen"){
                 guard let id=selected?.id,input.origin==model.origin else{return}
-                busy=true;Task{await model.claimPool(hc:input.hc,spoolID:id,scan:input.scannedURL,confirmed:true);busy=false}
+                busy=true;Task{await model.claimPool(hc:input.hc,spoolID:id,scan:input.scannedURL,confirmed:true);busy=false
+                    if let onContinueCarrier=onContinueCarrier,model.onlinePoolEdits.isEmpty,model.verifiedServerID != nil,bound?.currentFillID==id{onContinueCarrier(CarrierSetupInput(origin:input.origin,spoolID:id))}}
             }
             Button("Abbrechen",role:.cancel){}
         }message:{Text("Ich habe genau diese eigene physische Rolle und diesen HC-Aufkleber vor mir. Keine geschützte Originalrolle oder Refill-Packung. Die Zuordnung bleibt bis zur Aktivierung inaktiv.")}
@@ -60,15 +63,16 @@ struct NativePoolClaim:View {
         return "preprint-draft-v1:\(sid):\(input.hc)"
     }
     private var newRollSection:some View {
-        Section("Neue Rolle per Herstelleretikett erfassen") {
-            if UIImagePickerController.isSourceTypeAvailable(.camera){Button("Etikett jetzt fotografieren"){camera=true}.buttonStyle(.borderless).disabled(readingPhoto || busy)}
-            PhotosPicker("Etikettfoto auswählen",selection:$photo,matching:.images).disabled(readingPhoto || busy)
+        Section("Rolle nicht gefunden? Neue Rolle aufnehmen") {
+            if UIImagePickerController.isSourceTypeAvailable(.camera){Button("Neue Rolle: Herstelleretikett fotografieren"){camera=true}.buttonStyle(.borderedProminent).disabled(readingPhoto || busy)}
+            PhotosPicker("Vorhandenes Etikettfoto auswählen",selection:$photo,matching:.images).disabled(readingPhoto || busy)
+            Button("Neue Rolle manuell aufnehmen"){openEnrollment(model.makeEnrollmentDraft())}.buttonStyle(.borderless).disabled(readingPhoto || busy)
             if let key=draftLinkKey,let saved=model.savedEnrollmentDraft,UserDefaults.standard.string(forKey:key)==saved.draftID.uuidString {
                 Button("Verknüpften Entwurf fortsetzen"){openEnrollment(saved)}.buttonStyle(.borderless)
             }
             if readingPhoto{ProgressView("Etikett wird lokal gelesen …")}
             if !photoStatus.isEmpty{Text(photoStatus).font(.caption)}
-            Text("Der vorgedruckte HC-QR bleibt vorgemerkt. Nur eine exakt bestätigte neu erfasste HL-Rolle wird vorausgewählt; Zuordnung erst nach deiner physischen Bestätigung. Unbekannte Produkte bleiben ein Entwurf.").font(.caption)
+            Text("Der vorgedruckte HC-QR bleibt vorgemerkt. Nur eine exakt bestätigte neu erfasste HL-Rolle wird vorausgewählt; Zuordnung erst nach deiner physischen Bestätigung. Ein neues Produkt kann nach vollständiger Bestätigung online angelegt werden. Offline oder ohne Freigabe bleibt ein Entwurf.").font(.caption)
         }
     }
     private func processPhoto(_ data:Data){
@@ -79,7 +83,7 @@ struct NativePoolClaim:View {
                 let text=try await LabelOCR.read(data)
                 guard input.origin==model.origin else{return}
                 let facts=LabelFacts.parse(text);var draft=model.makeEnrollmentDraft(facts:facts);draft.form = .spool
-                photoStatus="Etikett erkannt. Passendes vorhandenes Produkt und offene Daten bestätigen."
+                photoStatus="Etikett erkannt. Passendes Produkt wählen oder neues Produkt mit bestätigten Daten erfassen."
                 openEnrollment(draft)
             }catch{photoStatus="Etikett konnte nicht gelesen werden. Nochmals fotografieren oder bekannte Rolle auswählen."}
         }
@@ -99,15 +103,20 @@ struct NativePoolClaim:View {
     }
     private var stockSection:some View {
         Section("Welche Rolle ist es?"){
-            TextField("HL-ID, Material, Farbe",text:$search)
-            ForEach(available){spool in
-                Button{chosenID=spool.id}label:{
-                    HStack {VStack(alignment:.leading){Text(spool.hl);Text(spool.title).font(.caption)};Spacer();if chosenID==spool.id{Image(systemName:"checkmark")}}
-                }.buttonStyle(.borderless)
+            if let spool=selected {
+                Text("Ausgewählt: "+spool.hl+" · "+spool.title).font(.headline)
+                MaterialColorSwatches(colors:spool.filament?.colors ?? [])
+                Button("Diese Rolle mit HC verbinden"){confirming=true}.buttonStyle(.borderedProminent).disabled(busy || input.origin != model.origin)
+                Button("Andere Rolle auswählen"){chosenID=nil;search=""}.buttonStyle(.borderless).disabled(busy)
+            }else{
+                TextField("HL-ID, Material, Farbe",text:$search)
+                ForEach(available){spool in
+                    Button{chosenID=spool.id}label:{
+                        HStack {VStack(alignment:.leading){Text(spool.hl);Text(spool.title).font(.caption)};Spacer();Image(systemName:"chevron.right")}
+                    }.buttonStyle(.borderless)
+                }
+                if available.isEmpty{Text("Keine passende freigegebene Rolle. Foto aufnehmen oder neue Rolle manuell erfassen.").font(.caption)}
             }
-            if let spool=selected{Text("Ausgewählt: "+spool.hl+" · "+spool.title).font(.headline)}
-            Button("Diese Rolle mit HC verbinden"){confirming=true}.buttonStyle(.borderless).disabled(selected==nil || busy || input.origin != model.origin)
-            if available.isEmpty{Text("Keine freigegebene Rolle. Serverstand, Originalschutz oder Belegung prüfen.").font(.caption)}
         }
     }
     private func boundSection(_ carrier:Carrier)->some View {
@@ -115,7 +124,8 @@ struct NativePoolClaim:View {
             if let spool=model.stock.first(where:{$0.id==carrier.currentFillID}){Text(spool.hl+" · "+spool.title).font(.headline)}
             Text(carrier.active ? "Aktiv":"Noch inaktiv")
             Button("Nächster Schritt: aufkleben / NFC / aktivieren"){
-                setup=CarrierSetupInput(origin:input.origin,spoolID:carrier.currentFillID)
+                let next=CarrierSetupInput(origin:input.origin,spoolID:carrier.currentFillID)
+                if let onContinueCarrier=onContinueCarrier{onContinueCarrier(next)}else{setup=next}
             }.buttonStyle(.borderless).disabled(input.origin != model.origin || (!carrier.active && !model.canStartCarrier(spoolID:carrier.currentFillID)))
             if let spool=model.stock.first(where:{$0.id==carrier.currentFillID}){
                 Button("Regal / Lagerort bearbeiten"){locationEditor=model.editInput(spool)}.buttonStyle(.borderless)

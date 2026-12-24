@@ -688,8 +688,8 @@ struct MainView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var mobileEditor:MobileEditorInput?
     @State private var labelChooser=false
+    @State private var assignmentInput:AssignmentInput?
     @State private var cameraPoolProof:PoolClaimInput?
-    @State private var directPoolClaim:PoolClaimInput?
     @State private var batchLabels=false
     @State private var carrierSetup:CarrierSetupInput?
     @State private var packSetup:PackSetupInput?
@@ -712,7 +712,7 @@ struct MainView: View {
     @State private var manualPairing=""
     @State private var slotEditor:SlotEditorInput?
     @State private var confirmRetry=false
-    @State private var selectedTab=0
+    @State private var selectedTab=4
     @State private var newServer=""
     @State private var query=""
     @State private var manual=""
@@ -744,6 +744,7 @@ struct MainView: View {
 
     private var tabs: some View {
         TabView(selection: $selectedTab) {
+            homeTab.tabItem { Label("Start",systemImage:"house") }.tag(4)
             inventoryTab.tabItem { Label("Bestand", systemImage: "shippingbox") }.tag(0)
             scanTab.tabItem { Label("Scannen", systemImage: "barcode.viewfinder") }.tag(1)
             printerTab.tabItem { Label("Drucker", systemImage: "printer") }.tag(2)
@@ -787,18 +788,18 @@ struct MainView: View {
             .sheet(isPresented:$batchLabels){NativeBatchLabels(model:model)}
         )
     }
-    private var directPoolSheetView:AnyView {
-        AnyView(AnyView(enrollmentSheetView).sheet(item:$directPoolClaim){input in NativePoolClaim(model:model,nfc:nfc,input:input)})
+    private var assignmentSheetView:AnyView {
+        AnyView(AnyView(enrollmentSheetView).sheet(item:$assignmentInput){input in NativeAssignmentWizard(model:model,nfc:nfc,input:input)})
     }
     private var basicObservedView: AnyView {
         AnyView(
-        AnyView(directPoolSheetView)
+        AnyView(assignmentSheetView)
             .task {
                 if model.endpoint == nil { selectedTab = 3 }
                 await model.refresh()
             }
             .onReceive(nfc.$result.compactMap { $0 }) { value in
-                if carrierSetup == nil && refillSetup == nil && mobileEditor == nil && !labelChooser && directPoolClaim==nil { selectedTab = 1; handleScanned(value) }
+                if carrierSetup == nil && refillSetup == nil && mobileEditor == nil && !labelChooser && assignmentInput==nil { selectedTab = 1; handleScanned(value) }
             }
             .onChange(of: photo, perform: photoChanged)
         )
@@ -850,6 +851,33 @@ struct MainView: View {
         }
     }
 
+    private var homeTab:some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment:.leading,spacing:14){
+                    Text("Was möchtest du tun?").font(.title2.bold())
+                    homeAction("Neue Rolle aufnehmen",detail:"Freien QR oder Herstelleretikett erfassen",icon:"plus.circle.fill"){
+                        assignmentInput=AssignmentInput(origin:model.origin,intent:.newRoll)
+                    }
+                    homeAction("Rolle zuweisen / umsetzen",detail:"QR oder NFC lesen, dann Ort wählen",icon:"arrow.left.arrow.right.circle.fill"){
+                        assignmentInput=AssignmentInput(origin:model.origin,intent:.placement)
+                    }
+                    homeAction("Etiketten drucken",detail:"A4-Bogen mit permanenten HC/RP-QRs",icon:"printer.fill"){batchLabels=true}
+                    homeAction("Rolle scannen / anzeigen",detail:"Rolleninfo, Restbestand, NFC und QR",icon:"barcode.viewfinder"){selectedTab=1}
+                    Text(model.status).font(.caption).foregroundStyle(.secondary)
+                }.padding()
+            }.navigationTitle("Filamentlager")
+        }
+    }
+    private func homeAction(_ title:String,detail:String,icon:String,action:@escaping()->Void)->some View {
+        Button(action:action){
+            HStack(spacing:14){
+                Image(systemName:icon).font(.title2).frame(width:36).foregroundStyle(Color.accentColor)
+                VStack(alignment:.leading,spacing:3){Text(title).font(.headline);Text(detail).font(.caption).foregroundStyle(.secondary)}
+                Spacer();Image(systemName:"chevron.right").font(.caption).foregroundStyle(.secondary)
+            }.padding(16).frame(maxWidth:.infinity,alignment:.leading).background(Color.secondary.opacity(0.09),in:RoundedRectangle(cornerRadius:14))
+        }.buttonStyle(.plain).disabled(model.endpoint==nil)
+    }
     private var inventoryTab: some View {
         NavigationStack {
             List {
@@ -1004,6 +1032,7 @@ struct MainView: View {
     }
     private var scannerSection: some View {
         Section("Lesen") {
+            Button("Rolle zuweisen / umsetzen"){assignmentInput=AssignmentInput(origin:model.origin,intent:.placement)}.buttonStyle(.borderless).disabled(model.endpoint==nil)
             Button("NFC & Etikett erstellen"){labelChooser=true}.buttonStyle(.borderless).disabled(model.endpoint==nil)
             Button("A4 Etikettenbogen (24×40 mm)"){batchLabels=true}.buttonStyle(.borderless).disabled(model.endpoint==nil)
             Button("NFC-Tag lesen") { nfc.read() }.disabled(!NFCController.available)
@@ -1027,7 +1056,7 @@ struct MainView: View {
             PhotosPicker("Foto auswählen", selection: $photo, matching: .images)
             if !ocrStatus.isEmpty { Text(ocrStatus).font(.caption) }
             if !labelText.isEmpty { ocrFields }
-            Text("Bekannte Produkte nativ aufnehmen. Neue oder unklare Produkte bleiben Entwürfe.").font(.caption).foregroundStyle(.secondary)
+            Text("Bekannte und neue Produkte mit bestätigten Daten nativ aufnehmen. Offline oder ohne Serverfreigabe bleibt ein Entwurf.").font(.caption).foregroundStyle(.secondary)
         }
     }
 
@@ -1346,7 +1375,7 @@ struct MainView: View {
                 MaterialColorSwatches(colors:spool.filament?.colors ?? [])
             } else {MaterialColorSwatches(colors:[])}
             if c.active {
-                Button("Druckerplatz auswählen"){model.accept(c.id);selectedTab=2}.buttonStyle(.borderless)
+                Button("Rolle zuweisen / umsetzen"){assignmentInput=AssignmentInput(origin:model.origin,intent:.placement,preferredSpoolID:c.currentFillID)}.buttonStyle(.borderless)
                 Button("Träger nachfüllen"){refillSetup=RefillSetupInput(origin:model.origin,carrierID:c.id)}.buttonStyle(.borderless)
             }
             else if model.canStartCarrier(spoolID:c.currentFillID){Button("NFC-Träger fertig einrichten"){carrierSetup=CarrierSetupInput(origin:model.origin,spoolID:c.currentFillID)}.buttonStyle(.borderless)}
@@ -1366,13 +1395,13 @@ struct MainView: View {
         else if model.carriers?.labelPool?.contains(where:{$0.id==id && $0.state=="reserved"})==true {
             Text("Freier vorgedruckter HC-QR: "+id).font(.headline)
             if let proof=cameraPoolProof,proof.hc==id,proof.origin==model.origin{
-                Button("Bekannter Rolle zuordnen"){directPoolClaim=proof}.buttonStyle(.borderless)
+                Button("Bekannter Rolle zuordnen"){assignmentInput=AssignmentInput(origin:model.origin,intent:.placement,poolProof:proof)}.buttonStyle(.borderless)
             }else{Button("HC-QR mit Kamera prüfen"){labelChooser=true}.buttonStyle(.borderless)}
         }else{Text("Träger nicht auf diesem Server bekannt")}
     }
     @ViewBuilder private func result(_ r:ScanValue)->some View {
         switch r {
-        case .spool(let i): if let s=model.stock.first(where:{$0.id==i}){spoolRow(s);Button("Druckerplatz auswählen"){selectedTab=2}} else {Text("Spule nicht im geladenen Bestand")}
+        case .spool(let i): if let s=model.stock.first(where:{$0.id==i}){spoolRow(s);Button("Rolle zuweisen / umsetzen"){assignmentInput=AssignmentInput(origin:model.origin,intent:.placement,preferredSpoolID:i)}.buttonStyle(.borderless)} else {Text("Spule nicht im geladenen Bestand")}
         case .carrier(let i): carrierScanResult(i)
         case .pack(let i): if let p=model.carriers?.packs.first(where:{$0.id==i}){refillRow(p)}else{Text("Packung nicht auf diesem Server bekannt")}
         case .product(let code): productScanResult(code)

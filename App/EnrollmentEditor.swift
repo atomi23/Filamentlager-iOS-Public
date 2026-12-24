@@ -35,8 +35,9 @@ struct NativeEnrollmentEditor:View {
     @State private var createVendor=false
     @State private var preflightChecking=false
     private let guided:Bool
-    init(model:Lager,input:EnrollmentInput){
-        self.model=model;guided=input.guided;_draft=State(initialValue:input.draft)
+    private let onVerified:((Int)->Void)?
+    init(model:Lager,input:EnrollmentInput,onVerified:((Int)->Void)?=nil){
+        self.model=model;self.onVerified=onVerified;guided=input.guided;_draft=State(initialValue:input.draft)
     }
     private var canEnroll:Bool {
         guard !saving,!model.dataMutationBusy,!model.mutationBusy,draft.origin==model.origin,confirmed,
@@ -116,7 +117,7 @@ struct NativeEnrollmentEditor:View {
                 if preflightChecking{ProgressView("Katalog wird geprüft …")}
                 if let preflight=newPreflight{newProductReview(preflight)}
             }
-            Text("Kein blindes Anlegen. Unbekannte oder nicht freigegebene Produkte bleiben lokale Entwürfe.").font(.caption)
+            Text("Neue Produkte nach vollständiger Bestätigung online anlegen, sofern der Server dies freigibt. Ohne Freigabe oder fehlende Angaben bleibt ein lokaler Entwurf.").font(.caption)
         }
     }
     private func newProductReview(_ preflight:NewProductPreflight)->some View {
@@ -132,7 +133,7 @@ struct NativeEnrollmentEditor:View {
                 saving=true;Task{
                     await model.saveNewProduct(preflight:preflight,draft:draft,productConfirmed:newProductConfirmed,physicalConfirmed:newPhysicalConfirmed,createVendor:createVendor)
                     saving=false
-                    if model.verifiedEnrollmentResult?.draftID==draft.draftID{dismiss()}
+                    if let result=model.verifiedEnrollmentResult,result.draftID==draft.draftID,result.origin==model.origin,result.serverID==model.verifiedServerID {if let onVerified=onVerified{onVerified(result.spoolID)}else{dismiss()}}
                 }
             }.buttonStyle(.borderless).disabled(!canCreateProduct(preflight))
         }
@@ -209,7 +210,8 @@ struct NativeEnrollmentEditor:View {
             Toggle("Genau eine neue, versiegelte physische Rolle/Packung vor mir. Produkt, Kaufart, vorhandene Rollen und aufgedrucktes Nettogewicht abgeglichen.",isOn:$confirmed)
             Button("Neue Rolle online aufnehmen"){
                 saving=true
-                Task{await model.saveEnrollment(product:product,draft:draft,confirmed:confirmed);saving=false;dismiss()}
+                Task{await model.saveEnrollment(product:product,draft:draft,confirmed:confirmed);saving=false
+                    if let onVerified=onVerified{if let result=model.verifiedEnrollmentResult,result.draftID==draft.draftID,result.origin==model.origin,result.serverID==model.verifiedServerID{onVerified(result.spoolID)}}else{dismiss()}}
             }.disabled(!canEnroll)
             Text("Keine gebrauchte Rolle oder geschätzte Menge. Bei unklarer Antwort bleibt genau derselbe Vorgang gespeichert. Refill-Packungen anschließend mit eigenem RP-QR etikettieren; NFC gehört nur an HC-Träger.").font(.caption)
         }

@@ -76,3 +76,9 @@ Die Entwicklungsprüfung auf Windows beinhaltet Projektgenerator und statische R
 - Falls Farbe oder Herstellerdaten fehlen: manuelle Farbfelder, eigener Farbton und HEX-Wert; fehlende Hersteller-/Material-/Produkt-/Gewichts-/Durchmesser-/Dichteangaben einzeln ergänzen. Unbekannte Produkte bleiben lokale Entwürfe. Bestehende Produkte werden nicht umgefärbt; exakte passende bekannte Varianten werden vorgeschlagen.
 - Mit freigegebener V4-Serverfähigkeit: vollständig manuell bestätigte neue Produktdaten und eine echte neue versiegelte Rolle werden atomar angelegt. Bei Katalogkonflikt erneut prüfen; unklare Antworten behalten exakt dieselbe Vorgangs-ID. Ohne V4 bleibt der Entwurf lokal.
 - A4-Rundetikett mit dezent petrolfarbigem Ring, gebogenem FILAMENTLAGER-Schriftzug und kleinem Spulensymbol. QR bleibt schwarz/weiß, vier Module Ruhezone, unveränderte 40-mm-Positionen und vollständige HC/RP-ID.
+
+### 0.1.8 (Build 9)
+
+- Startseite mit vier großen Alltagsaktionen: Neue Rolle aufnehmen, Rolle zuweisen/umsetzen, Etiketten drucken, Rolle scannen/anzeigen. Bestand, Drucker und Server bleiben eigene Tabs.
+- Geführte Rollenort-Zuordnung: exakten HL/HC QR oder NFC lesen, freier HC nur per exaktem Kamerascan einer bestehenden/neuen Rolle ausdrücklich zuordnen und physisch bestätigen; aktive Rollen gehen direkt zur Ortswahl. In einem Workflow statt doppelter Zuweisungsdialoge; für Umsetzung erst bisherigen exakt bestätigten Platz freigeben, danach neuen Kopf auswählen und physisch bestätigen. Nur freigegebene WonderMaker-Köpfe; Bambu AMS und externe Zufuhr beobachtet/geschützt. Lagerort nur über bestehendes freigegebenes CAS-Feld.
+- Falls Rolle nicht im Bestand: prominente Foto-/manuelle Erfassung aus dem freien HC-QR; V4-Produktanlage nach vollständiger Bestätigung, sonst lokaler Entwurf. Die exakt neu zurückgelesene HL-Rolle wird vorausgewählt und steht vor der Bestandsliste. Keine Änderung der permanenten Etiketten oder Pool-IDs.

@@ -77,6 +77,7 @@ struct NativeCarrierSetup:View {
     @ObservedObject var model:Lager
     @ObservedObject var nfc:NFCController
     let input:CarrierSetupInput
+    var onPlacement:((Int)->Void)?=nil
     @Environment(\.dismiss) private var dismiss
     @State private var physicalNew=false
     @State private var ownBlank=false
@@ -112,7 +113,7 @@ struct NativeCarrierSetup:View {
                             Text("QR und NFC bleiben dauerhaft am wiederverwendbaren Träger. Beschädigten alten Sticker entfernen; Nachdruck behält dieselbe ID.").font(.caption)
                         }
                     }
-                    if !carrier.active {inactiveSteps(carrier)}else{locationStep(carrier)}
+                    if !carrier.active {inactiveSteps(carrier)}else if let onPlacement=onPlacement {Section("Wo befindet sich die Rolle?"){Button("Ort wählen"){onPlacement(carrier.currentFillID)}}}else{locationStep(carrier)}
                 }else {
                     Section("1 von 3 · Träger-ID reservieren") {
                         Toggle("Meine eigene physische Rolle, kein Original-RFID oder Refill.",isOn:$physicalNew)
@@ -182,7 +183,8 @@ struct NativeCarrierSetup:View {
             Text(nfc.status).font(.caption)
             Button("Träger aktivieren"){
                 guard attached,let scanned=scannedURL,scanned==pilotURL,model.carriers?.poolActivationPermitted==true else{return}
-                busy=true;Task{await model.activateCarrier(carrier,verified:scanned,confirmed:attached);busy=false}
+                busy=true;Task{await model.activateCarrier(carrier,verified:scanned,confirmed:attached);busy=false
+                    if let onPlacement=onPlacement,model.verifiedServerID != nil,model.onlineCarrierEdits.isEmpty,model.carriers?.carriers.contains(where:{$0.id==carrier.id && $0.currentFillID==carrier.currentFillID && $0.active})==true{onPlacement(carrier.currentFillID)}}
             }.buttonStyle(.borderless).disabled(!attached || scannedURL==nil || scannedURL != pilotURL || busy || model.carriers?.poolActivationPermitted != true)
             Text("Nur nach exakt passendem Kamerascan des aufgeklebten HC-QR oder NFC-Lesen und physischer Bestätigung. Noch verpackt? Später abschließen.").font(.caption)
             if model.carriers?.poolActivationPermitted != true{Text("Aktivierungslimit des Servers erreicht. Träger bleibt inaktiv.").font(.caption).foregroundStyle(.orange)}
