@@ -106,7 +106,7 @@ struct NativeRefillWorkflow:View {
     @State private var busy=false
     private var current:Carrier?{model.carriers?.carriers.first(where:{$0.id==input.carrierID})}
     private var readyPack:RefillPack? {
-        guard let ep=model.endpoint,case .pack(let id)? = ep.classify(packScan) else{return nil}
+        guard let ep=model.endpoint,case .pack(let id) = ep.classify(packScan) else{return nil}
         return model.carriers?.packs.first(where:{$0.id==id && $0.state=="ready"})
     }
     var body:some View {
