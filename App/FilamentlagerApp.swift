@@ -294,9 +294,7 @@ struct MainView: View {
             PhotosPicker("Foto auswählen", selection: $photo, matching: .images)
             if !ocrStatus.isEmpty { Text(ocrStatus).font(.caption) }
             if !labelText.isEmpty { ocrFields }
-            if let ep = model.endpoint {
-                Link("Artikel im Lager erfassen", destination: ep.url("/wiegung/scannen/"))
-            }
+            Text("Neue Artikel und Nachfüllpackungen: erweiterte Verwaltung unter Server.").font(.caption).foregroundStyle(.secondary)
         }
     }
 
@@ -345,7 +343,7 @@ struct MainView: View {
             } else {
                 Text("Keine bestätigten Daten")
             }
-            if let ep = model.endpoint { Link("Druckerplätze im Web zuordnen", destination: ep.url("/slots/")) }
+
         }
     }
 
@@ -362,7 +360,10 @@ struct MainView: View {
             Text(slot.display)
             Text(slot.status ?? "Unbekannt").font(.caption)
             if let id = slot.spoolID {
-                Text(model.stock.first { $0.id == id }?.title ?? "#\(id)")
+                if let spool=model.stock.first(where:{$0.id==id}) {
+                    Text(spool.title)
+                    MaterialColorSwatches(colors:spool.filament?.colors ?? [])
+                } else {Text("#\(id)");MaterialColorSwatches(colors:[])}
                 if let projection=slot.nativeDBProjectionStatus ?? model.slots?.rows?.first(where:{$0.id==id})?.nativeDBProjectionStatus {
                     if projection=="VERIFIED"{Text("Spoolman-Datenbank: Zuordnung verifiziert").font(.caption)}
                     else if projection=="ASSIGN_PENDING"{Text("Spoolman-Datenbank: Zuordnung ausstehend").font(.caption)}
@@ -381,7 +382,7 @@ struct MainView: View {
     private var carrierSection: some View {
         Section("Wiederverwendbare Träger") {
             ForEach(model.carriers?.carriers ?? []) { carrier in carrierRow(carrier) }
-            if let ep = model.endpoint { Link("Trägerverwaltung öffnen", destination: ep.url("/slots/carriers/")) }
+
         }
     }
 
@@ -395,7 +396,10 @@ struct MainView: View {
         VStack(alignment: .leading) {
             Text(pack.id)
             Text(pack.state).font(.caption)
-            if let url = model.endpoint?.packURL(pack.id) { Link("Refill im Web öffnen", destination: url) }
+            if let spool=model.stock.first(where:{$0.id==pack.fillID}) {
+                MaterialColorSwatches(colors:spool.filament?.colors ?? [])
+            }
+            Text("Nachfüllung wird über die erweiterte Verwaltung zugeordnet.").font(.caption).foregroundStyle(.secondary)
         }
     }
 
@@ -404,11 +408,25 @@ struct MainView: View {
             Form {
                 savedServersSection
                 addServerSection
+                advancedWebSection
                 Section("Sicherheit") {
                     Text("Die App liest den ausgewählten Server und speichert bestätigte WonderMaker-Kopfzuordnungen zentral. Neue Artikel, Refills und Träger werden im Web verwaltet. Nur vertrauenswürdige HTTPS-Zertifikate; Original-Tags bleiben geschützt.")
                 }
             }
             .navigationTitle("Server")
+        }
+    }
+
+    private var advancedWebSection:some View {
+        Section {
+            DisclosureGroup("Erweiterte Verwaltung im Browser") {
+                Text("Optional, nur für Funktionen, die noch nicht nativ verfügbar sind. Die App synchronisiert den Bestand direkt.").font(.caption).foregroundStyle(.secondary)
+                if let ep=model.endpoint {
+                    Link("Neuen Artikel erfassen",destination:ep.url("/wiegung/scannen/"))
+                    Link("Träger und Refills verwalten",destination:ep.url("/slots/carriers/"))
+                    Link("Druckerplätze im Browser",destination:ep.url("/slots/"))
+                } else {Text("Zuerst einen Server einrichten.").font(.caption)}
+            }
         }
     }
 
@@ -550,20 +568,30 @@ struct MainView: View {
         model.accept(value)
     }
     private func resetScan(){ pairingError="";pendingPairing=nil;manual="";pendingURL=nil;confirmWrite=false;photo=nil;labelText="";facts=LabelFacts();ocrStatus="";query="" }
-    @ViewBuilder private func spoolRow(_ s:Spool)->some View {
-        VStack(alignment:.leading,spacing:4){Text(s.title.isEmpty ? s.hl:s.title).font(.headline);Text(s.hl+" · "+(s.filament?.material ?? "Material unbekannt"));Text((s.remainingWeight.map{String(format:"%.0f g", $0)} ?? "Menge unbekannt")+" · "+(s.location ?? "Ort unbekannt")).font(.caption);if let ep=model.endpoint{Link("Spule im Web öffnen",destination:ep.url("/spool/show/\(s.id)")).font(.caption)}}
+    private func spoolRow(_ s:Spool)->some View {
+        VStack(alignment:.leading,spacing:4){
+            Text(s.title.isEmpty ? s.hl:s.title).font(.headline)
+            Text(s.hl+" · "+(s.filament?.material ?? "Material unbekannt"))
+            MaterialColorSwatches(colors:s.filament?.colors ?? [])
+            Text((s.remainingWeight.map{String(format:"%.0f g",$0)} ?? "Menge unbekannt")+" · "+(s.location ?? "Ort unbekannt")).font(.caption)
+
+        }
     }
     @ViewBuilder private func carrierRow(_ c:Carrier)->some View {
         VStack(alignment:.leading,spacing:6){Text(c.id).font(.headline);Text("Füllung #\(c.currentFillID) · Generation \(c.epoch)").font(.caption)
-            if let u=model.endpoint?.carrierSlotURL(c.id){Link("Träger zuordnen",destination:u)}
+            if let spool=model.stock.first(where:{$0.id==c.currentFillID}) {
+                Text(spool.title)
+                MaterialColorSwatches(colors:spool.filament?.colors ?? [])
+            } else {MaterialColorSwatches(colors:[])}
+            if c.active {Button("Druckerplatz auswählen"){model.accept(c.id);selectedTab=2}}
             if let u=model.ownNFC(c){Button("Eigenen leeren NFC beschreiben"){pendingURL=u;confirmWrite=true}.disabled(!NFCController.available)}
         }
     }
     @ViewBuilder private func result(_ r:ScanValue)->some View {
         switch r {
-        case .spool(let i): if let s=model.stock.first(where:{$0.id==i}){spoolRow(s)} else {Text("Spule nicht im geladenen Bestand")}
+        case .spool(let i): if let s=model.stock.first(where:{$0.id==i}){spoolRow(s);Button("Druckerplatz auswählen"){selectedTab=2}} else {Text("Spule nicht im geladenen Bestand")}
         case .carrier(let i): if let c=model.carriers?.carriers.first(where:{$0.id==i}){carrierRow(c)} else{Text("Träger nicht auf diesem Server bekannt")}
-        case .pack(let i): if let p=model.carriers?.packs.first(where:{$0.id==i}), let u=model.endpoint?.packURL(p.id){Text(p.state);Link("Refill öffnen",destination:u)}else{Text("Packung nicht auf diesem Server bekannt")}
+        case .pack(let i): if let p=model.carriers?.packs.first(where:{$0.id==i}){refillRow(p)}else{Text("Packung nicht auf diesem Server bekannt")}
         case .product(let code): let matches=model.stock.filter{$0.filament?.articleNumber==code};if matches.isEmpty{Text("Kein exakter Bestandstreffer. Foto des Produktetiketts auswählen.")}else{ForEach(matches){spoolRow($0)}}
         case .unrecognized:Text("Nicht erkannt oder fremder Server – kein Zugriff")
         }
@@ -619,5 +647,36 @@ struct NativeSlotEditor:View {
             else if case .spool(let id)?=model.scan,choices.contains(where:{$0.id==id}){choice=id}
             else if case .carrier(let ref)?=model.scan,let row=choices.first(where:{$0.reference==ref}){choice=row.id}
         }.interactiveDismissDisabled(model.mutationBusy)
+    }
+}
+
+struct MaterialColorSwatches:View {
+    let colors:[FilamentColor]
+    var body:some View {
+        if colors.isEmpty {
+            Label("Farbe unbekannt",systemImage:"questionmark.circle").font(.caption).foregroundStyle(.secondary)
+        } else {
+            VStack(alignment:.leading,spacing:4) {
+                ForEach(0..<((colors.count+7)/8),id:\.self) { row in
+                    HStack(spacing:4) {
+                        ForEach((row*8)..<min((row+1)*8,colors.count),id:\.self) { i in swatch(colors[i]) }
+                    }
+                }
+                Text(colors.count==1 ? "#"+colors[0].hex : "Mehrfarbig · "+colors.map{"#"+$0.hex}.joined(separator:" / "))
+                    .font(.caption2).foregroundStyle(.secondary)
+                    .fixedSize(horizontal:false,vertical:true)
+            }
+            .accessibilityElement(children:.combine)
+            .accessibilityLabel("Filamentfarbe "+colors.map{"#"+$0.hex}.joined(separator:", "))
+        }
+    }
+    private func swatch(_ value:FilamentColor)->some View {
+        let color=Color(.sRGB,red:Double(value.red)/255,green:Double(value.green)/255,blue:Double(value.blue)/255,opacity:Double(value.alpha)/255)
+        return RoundedRectangle(cornerRadius:5)
+            .fill(Color.secondary.opacity(0.22))
+            .overlay(RoundedRectangle(cornerRadius:5).fill(color))
+            .overlay(RoundedRectangle(cornerRadius:5).strokeBorder(Color.primary.opacity(0.42),lineWidth:1))
+            .frame(width:22,height:20)
+            .accessibilityHidden(true)
     }
 }

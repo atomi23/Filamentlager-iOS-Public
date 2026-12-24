@@ -24,3 +24,18 @@ check("anyKeys.numberOfMatches" in source and "ServerEndpoint(origin)" in source
 check("Server speichern und verbinden" in ui and "ServerPairing.parse(value)" in ui and "model.importPairing(profile)" in ui, "explicit QR setup confirmation")
 check("pendingByOrigin[host]=value" in ui and "serverNames[profile.origin]" in ui, "per-host profile with persistent operations")
 print("PAIRING_STATIC_PASS")
+
+# Real Xcode app-icon asset, opaque RGB PNG; no Pillow dependency for CI validation.
+import struct,hashlib
+catalog=ROOT/"App/Assets.xcassets/AppIcon.appiconset"
+icon_meta=json.loads((catalog/"Contents.json").read_text())
+check(icon_meta["images"]==[{"filename":"AppIcon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"app icon asset metadata")
+png=(catalog/"AppIcon.png").read_bytes()
+check(png[:8]==b"\x89PNG\r\n\x1a\n" and png[12:16]==b"IHDR","app icon PNG")
+width,height,depth,color_type,_,_,_=struct.unpack(">IIBBBBB",png[16:29])
+check((width,height,depth,color_type)==(1024,1024,8,2),"app icon RGB opaque 1024x1024")
+pbx=(ROOT/"Filamentlager.xcodeproj/project.pbxproj").read_text()
+asset_id=hashlib.sha256(b"App/Assets.xcassetsbuild").hexdigest()[:24].upper()
+check("lastKnownFileType=folder.assetcatalog" in pbx and ("isa=PBXResourcesBuildPhase;buildActionMask=2147483647;files=("+asset_id) in pbx and pbx.count("ASSETCATALOG_COMPILER_APPICON_NAME=AppIcon")==2,"Xcode resource and AppIcon config")
+check(pbx.count("MARKETING_VERSION=0.1.2;CURRENT_PROJECT_VERSION=3")==2,"version 0.1.2 build 3")
+print("ICON_AND_COLOR_STATIC_PASS")

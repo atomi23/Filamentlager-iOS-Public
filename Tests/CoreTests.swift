@@ -116,3 +116,27 @@ extension CoreTests {
         XCTAssertEqual(invalid.writerDisplay,.unknown)
     }
 }
+
+extension CoreTests {
+    func testRealFilamentColorHex() throws {
+        let cyan=try XCTUnwrap(FilamentColor.parse("#00aBff"))
+        XCTAssertEqual(cyan.red,0);XCTAssertEqual(cyan.green,171);XCTAssertEqual(cyan.blue,255);XCTAssertEqual(cyan.alpha,255)
+        XCTAssertEqual(cyan.hex,"00ABFF")
+        let rgba=try XCTUnwrap(FilamentColor.parse("FFEEDD80"))
+        XCTAssertEqual(rgba.red,255);XCTAssertEqual(rgba.green,238);XCTAssertEqual(rgba.blue,221);XCTAssertEqual(rgba.alpha,128)
+        for invalid in ["","red","123","ABCDEF0","ABCDEF000","#12345","FFFFFFG"," FFFFFF","FFFFFF ","FF00GG","##FFFFFF","FF0000,00FF00"] {
+            XCTAssertNil(FilamentColor.parse(invalid))
+        }
+        XCTAssertEqual(FilamentColor.read(single:nil,multi:nil),[])
+        XCTAssertEqual(FilamentColor.read(single:"FF0000",multi:"00FF00,0000FF80").map(\.hex),["00FF00","0000FF80"])
+        XCTAssertTrue(FilamentColor.read(single:"FF0000",multi:"00FF00,invalid").isEmpty)
+        XCTAssertTrue(FilamentColor.read(single:"FF0000",multi:"").isEmpty)
+        XCTAssertTrue(FilamentColor.read(single:"FF0000",multi:"00FF00,").isEmpty)
+        let actual=try JSONDecoder().decode(Filament.self,from:Data(#"{"name":"Generic sample","color_hex":"112233","multi_color_hexes":"AABBCC,FFEEDD"}"#.utf8))
+        XCTAssertEqual(actual.colors.map(\.hex),["AABBCC","FFEEDD"])
+        let malformed=try JSONDecoder().decode(Filament.self,from:Data(#"{"name":"Generic sample","color_hex":"112233","multi_color_hexes":["AABBCC"]}"#.utf8))
+        XCTAssertTrue(malformed.colors.isEmpty)
+        let single=try JSONDecoder().decode(Filament.self,from:Data(#"{"color_hex":"FFFFFF","multi_color_hexes":null}"#.utf8))
+        XCTAssertEqual(single.colors.map(\.hex),["FFFFFF"])
+    }
+}

@@ -11,18 +11,21 @@ for f in sources:
     add(f+"build",'isa=PBXBuildFile;fileRef='+i(f)+';')
 for f in ["App/Info.plist","App/Filamentlager.entitlements"]:
     add(f,'isa=PBXFileReference;lastKnownFileType=text.plist.xml;path="'+f+'";sourceTree="<group>";')
+assets="App/Assets.xcassets"
+add(assets,'isa=PBXFileReference;lastKnownFileType=folder.assetcatalog;path="'+assets+'";sourceTree="<group>";')
+add(assets+"build",'isa=PBXBuildFile;fileRef='+i(assets)+';')
 add("product",'isa=PBXFileReference;explicitFileType=wrapper.application;includeInIndex=0;path=Filamentlager.app;sourceTree=BUILT_PRODUCTS_DIR;')
 add("products",'isa=PBXGroup;children='+refs(["product"])+';name=Products;sourceTree="<group>";')
-add("main",'isa=PBXGroup;children='+refs(sources+["App/Info.plist","App/Filamentlager.entitlements","products"])+';sourceTree="<group>";')
+add("main",'isa=PBXGroup;children='+refs(sources+[assets,"App/Info.plist","App/Filamentlager.entitlements","products"])+';sourceTree="<group>";')
 add("sources",'isa=PBXSourcesBuildPhase;buildActionMask=2147483647;files='+refs([f+"build" for f in sources])+';runOnlyForDeploymentPostprocessing=0;')
 for phase,kind in [("frameworks","PBXFrameworksBuildPhase"),("resources","PBXResourcesBuildPhase")]:
-    add(phase,'isa='+kind+';buildActionMask=2147483647;files=();runOnlyForDeploymentPostprocessing=0;')
+    add(phase,'isa='+kind+';buildActionMask=2147483647;files='+refs([assets+"build"] if phase=="resources" else [])+';runOnlyForDeploymentPostprocessing=0;')
 add("target",'isa=PBXNativeTarget;buildConfigurationList='+i("targetcfg")+';buildPhases='+refs(["sources","frameworks","resources"])+';buildRules=();dependencies=();name=Filamentlager;productName=Filamentlager;productReference='+i("product")+';productType="com.apple.product-type.application";')
 add("project",'isa=PBXProject;attributes={LastUpgradeCheck=1600;TargetAttributes={'+i("target")+'={CreatedOnToolsVersion=16.0;SystemCapabilities={com.apple.NearFieldCommunicationTagReading={enabled=1;};};};};};buildConfigurationList='+i("projectcfg")+';compatibilityVersion="Xcode 14.0";developmentRegion=de;hasScannedForEncodings=0;knownRegions=(de,en,Base);mainGroup='+i("main")+';productRefGroup='+i("products")+';projectDirPath="";projectRoot="";targets='+refs(["target"])+';')
 for config in ("Debug","Release"):
     opt='SWIFT_OPTIMIZATION_LEVEL="-Onone";' if config=="Debug" else 'SWIFT_OPTIMIZATION_LEVEL="-O";'
     add("project"+config,'isa=XCBuildConfiguration;buildSettings={CLANG_ENABLE_MODULES=YES;SDKROOT=iphoneos;IPHONEOS_DEPLOYMENT_TARGET=16.0;SWIFT_VERSION=5.0;'+opt+'};name='+config+';')
-    add("target"+config,'isa=XCBuildConfiguration;buildSettings={PRODUCT_NAME=Filamentlager;PRODUCT_BUNDLE_IDENTIFIER=org.filamentlager.mobile;GENERATE_INFOPLIST_FILE=NO;INFOPLIST_FILE=App/Info.plist;CODE_SIGN_ENTITLEMENTS=App/Filamentlager.entitlements;IPHONEOS_DEPLOYMENT_TARGET=16.0;SWIFT_VERSION=5.0;TARGETED_DEVICE_FAMILY=1;SUPPORTED_PLATFORMS="iphoneos iphonesimulator";MARKETING_VERSION=0.1.1;CURRENT_PROJECT_VERSION=2;'+opt+'};name='+config+';')
+    add("target"+config,'isa=XCBuildConfiguration;buildSettings={PRODUCT_NAME=Filamentlager;PRODUCT_BUNDLE_IDENTIFIER=org.filamentlager.mobile;GENERATE_INFOPLIST_FILE=NO;INFOPLIST_FILE=App/Info.plist;CODE_SIGN_ENTITLEMENTS=App/Filamentlager.entitlements;IPHONEOS_DEPLOYMENT_TARGET=16.0;SWIFT_VERSION=5.0;TARGETED_DEVICE_FAMILY=1;SUPPORTED_PLATFORMS="iphoneos iphonesimulator";ASSETCATALOG_COMPILER_APPICON_NAME=AppIcon;MARKETING_VERSION=0.1.2;CURRENT_PROJECT_VERSION=3;'+opt+'};name='+config+';')
 for prefix in ("project","target"):
     add(prefix+"cfg",'isa=XCConfigurationList;buildConfigurations='+refs([prefix+"Debug",prefix+"Release"])+';defaultConfigurationIsVisible=0;defaultConfigurationName=Release;')
 pbx="// !$*UTF8*$!\n{archiveVersion=1;classes={};objectVersion=56;objects={\n"+"\n".join(k+"={"+v+"};" for k,v in sorted(objects.items()))+"\n};rootObject="+i("project")+";}\n"

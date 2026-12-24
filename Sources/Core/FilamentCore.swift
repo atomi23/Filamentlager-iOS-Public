@@ -75,7 +75,23 @@ public struct Filament: Decodable {
     public let vendor: Vendor?
     public let material: String?
     public let articleNumber: String?
-    enum CodingKeys: String, CodingKey { case id, name, vendor, material; case articleNumber = "article_number" }
+    public let colorHex:String?
+    public let multiColorHexes:String?
+    public var colors:[FilamentColor] {FilamentColor.read(single:colorHex,multi:multiColorHexes)}
+    enum CodingKeys: String, CodingKey { case id,name,vendor,material; case articleNumber="article_number",colorHex="color_hex",multiColorHexes="multi_color_hexes" }
+    public init(from decoder:Decoder)throws {
+        let c=try decoder.container(keyedBy:CodingKeys.self)
+        id=try c.decodeIfPresent(Int.self,forKey:.id)
+        name=try c.decodeIfPresent(String.self,forKey:.name)
+        vendor=try c.decodeIfPresent(Vendor.self,forKey:.vendor)
+        material=try c.decodeIfPresent(String.self,forKey:.material)
+        articleNumber=try c.decodeIfPresent(String.self,forKey:.articleNumber)
+        colorHex=try? c.decode(String.self,forKey:.colorHex)
+        // Keep invalid non-null multicolor data distinct from absence, so no guessed fallback is shown.
+        if c.contains(.multiColorHexes),(try? c.decodeNil(forKey:.multiColorHexes)) == false {
+            multiColorHexes=(try? c.decode(String.self,forKey:.multiColorHexes)) ?? ""
+        } else {multiColorHexes=nil}
+    }
 }
 public struct Spool: Decodable, Identifiable {
     public let id: Int
@@ -484,5 +500,33 @@ public enum NativeWriterDisplay:Equatable {
               let assign=w.pendingAssign,let release=w.pendingRelease,assign.allSatisfy({$0>0}),release.allSatisfy({$0>0}),
               Set(assign).count==assign.count,Set(release).count==release.count,Set(assign).isDisjoint(with:Set(release)) else{return .unknown}
         return assign.isEmpty && release.isEmpty && observed==revision ? .active:.pending(assign:assign.count,release:release.count)
+    }
+}
+
+public struct FilamentColor: Equatable,Hashable {
+    public let red:UInt8
+    public let green:UInt8
+    public let blue:UInt8
+    public let alpha:UInt8
+    public let hex:String
+    public static func parse(_ raw:String)->FilamentColor? {
+        let digits=raw.hasPrefix("#") ? String(raw.dropFirst()):raw
+        guard digits.utf8.count==6 || digits.utf8.count==8,
+              digits.range(of:#"^[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$"#,options:.regularExpression) != nil,
+              let n=UInt32(digits,radix:16) else{return nil}
+        let rgba=digits.utf8.count==8 ? n:(n<<8)|255
+        return FilamentColor(red:UInt8((rgba>>24)&255),green:UInt8((rgba>>16)&255),
+                             blue:UInt8((rgba>>8)&255),alpha:UInt8(rgba&255),hex:digits.uppercased())
+    }
+    public static func read(single:String?,multi:String?)->[FilamentColor] {
+        // Spoolman specifies comma-separated RGB/RGBA colors. A malformed supplied list is unknown, not a single-color guess.
+        if let multi=multi {
+            let parts=multi.split(separator:",",omittingEmptySubsequences:false)
+            guard !parts.isEmpty,parts.count<=16 else{return []}
+            let colors=parts.compactMap{parse(String($0))}
+            return colors.count==parts.count ? colors:[]
+        }
+        guard let single=single,let color=parse(single) else{return []}
+        return [color]
     }
 }
