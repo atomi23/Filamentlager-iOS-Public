@@ -23,9 +23,9 @@ final class ConnectivityObserver:ObservableObject {
 }
 
 private enum MobileDetailSheet:Identifiable {
-    case product(Int),carrier,pack,activeTag(URL)
+    case product(Int),carrier,pack,activeTag(URL),activeQR(URL)
     var id:String {
-        switch self {case .product(let id):return "product-\(id)";case .carrier:return "carrier";case .pack:return "pack";case .activeTag(let url):return "tag-"+url.absoluteString}
+        switch self {case .product(let id):return "product-\(id)";case .carrier:return "carrier";case .pack:return "pack";case .activeTag(let url):return "tag-"+url.absoluteString;case .activeQR(let url):return "qr-"+url.absoluteString}
     }
 }
 
@@ -73,6 +73,7 @@ struct NativeMobileEditor:View {
                 if let row=input.row {
                     Section("Daten bearbeiten") {
                         TextField("Lagerort (Regal / Fach)",text:$location).disabled(!row.allows(.location))
+                        if row.allows(.location){locationSuggestions}
                         TextField("Chargennummer",text:$lot).disabled(!row.allows(.lotNumber))
                         Text("Notiz")
                         TextEditor(text:$comment).frame(minHeight:100).disabled(!row.allows(.comment))
@@ -106,6 +107,12 @@ struct NativeMobileEditor:View {
             .toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){dismiss()}.disabled(saving)}}
         }.sheet(item:$detailSheet,onDismiss:{nfc.cancel()}){sheet in detailContent(sheet)}.interactiveDismissDisabled(saving)
     }
+    private var locationSuggestions:some View {
+        let values=Array(Set(["Regal","Lager"]+model.stock.compactMap(\.location))).filter{MobileEditOperation.validValue($0,field:.location) && !$0.localizedCaseInsensitiveContains("Externe Zufuhr") && !$0.localizedCaseInsensitiveContains("External") && !["A1","A2","A3","A4"].contains($0.uppercased())}.sorted()
+        return Menu("Lagerort auswählen"){
+            ForEach(values,id:\.self){value in Button(value){location=value}}
+        }.disabled(saving)
+    }
     private var canShowPack:Bool {
         model.canIssuePack(input.spool.id) || model.carriers?.packs.contains(where:{$0.fillID==input.spool.id && $0.state=="ready"})==true
     }
@@ -120,7 +127,8 @@ struct NativeMobileEditor:View {
                     Button("NFC-Träger einrichten"){detailSheet = .carrier}.buttonStyle(.borderless).disabled(saving)
                 }
                 if let url=existingTagURL {
-                    Button("Eigenen leeren NFC-Aufkleber beschreiben"){detailSheet = .activeTag(url)}.buttonStyle(.borderless).disabled(saving || !NFCController.available)
+                    Button("NFC-Sticker erneuern"){detailSheet = .activeTag(url)}.buttonStyle(.borderless).disabled(saving || !NFCController.available)
+                    Button("QR-Sticker nachdrucken"){detailSheet = .activeQR(url)}.buttonStyle(.borderless).disabled(saving)
                 }
                 if canShowPack {
                     Button("Refill-QR einrichten / anzeigen"){detailSheet = .pack}.buttonStyle(.borderless).disabled(saving)
@@ -138,11 +146,31 @@ struct NativeMobileEditor:View {
         case .carrier:NativeCarrierSetup(model:model,nfc:nfc,input:CarrierSetupInput(origin:input.origin,spoolID:input.spool.id))
         case .pack:NativePackSetup(model:model,input:PackSetupInput(origin:input.origin,spoolID:input.spool.id))
         case .activeTag(let url):DetailNFCWriter(model:model,nfc:nfc,origin:input.origin,url:url)
+        case .activeQR(let url):DetailQRReprint(model:model,origin:input.origin,url:url)
         }
     }
 
 }
 
+
+private struct DetailQRReprint:View {
+    @ObservedObject var model:Lager
+    @Environment(\.dismiss) private var dismiss
+    let origin:String
+    let url:URL
+    var body:some View {
+        NavigationStack {
+            Form {
+                Section("Gleiche permanente HC-ID"){
+                    if origin==model.origin && model.canWriteNFC(url){NativeQRLabel(url:url)}
+                    else{Text("Serverstand nicht mehr frisch. Bitte synchronisieren.").font(.caption)}
+                    Text("Beschädigten alten QR-Sticker entfernen und den neuen an derselben Rolle anbringen. Es wird keine neue ID reserviert. Für A4-Nachdruck: Scannen → Etikettenbogen → vorhandene Etiketten.").font(.caption)
+                }
+            }.navigationTitle("QR-Sticker nachdrucken")
+                .toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){dismiss()}}}
+        }
+    }
+}
 
 private struct DetailNFCWriter:View {
     @ObservedObject var model:Lager
@@ -157,11 +185,16 @@ private struct DetailNFCWriter:View {
                 Section("Permanenter HC-QR & NFC"){
                     if origin==model.origin && model.canWriteNFC(url){NativeQRLabel(url:url)}
                     Text(url.absoluteString).font(.caption).textSelection(.enabled)
-                    Toggle("Eigener leerer Aufkleber, kein Bambu-Originaltag.",isOn:$confirmed)
+                    Toggle("Alter beschädigter Sticker entfernt oder derselbe eigene Sticker. Kein Bambu-Originaltag.",isOn:$confirmed)
                     Button("Permanente NFC-URL schreiben"){
                         if confirmed && origin==model.origin && model.canWriteNFC(url){confirmed=false;nfc.write(url)}
                         else{model.nfcRequiresRefresh()}
                     }.buttonStyle(.borderless).disabled(!confirmed || origin != model.origin || !model.canWriteNFC(url) || !NFCController.available)
+                    Button("Eigenen exakt passenden Tag erneut beschreiben"){
+                        if confirmed && origin==model.origin && model.canWriteNFC(url){confirmed=false;nfc.write(url,rewriteOwnMatching:true)}
+                        else{model.nfcRequiresRefresh()}
+                    }.buttonStyle(.borderless).disabled(!confirmed || origin != model.origin || !model.canWriteNFC(url) || !NFCController.available)
+                    Text("Die HC-ID bleibt gleich. Ersetzten Sticker entfernen, damit nicht zwei Tags dieselbe Rolle markieren. Nur den eigenen leeren oder exakt passenden Sticker prüfen.").font(.caption)
                     Text(nfc.status).font(.caption)
                     if nfc.verifiedWriteURL==url{Text("Exakt zurückgelesen.").foregroundStyle(.green).font(.caption)}
                 }
@@ -180,6 +213,8 @@ struct LabelInventoryChooser:View {
     @State private var camera=false
     @State private var selectedID:Int?
     @State private var detail:MobileEditorInput?
+    @State private var pendingPoolScan:PoolClaimInput?
+    @State private var poolClaim:PoolClaimInput?
     @State private var status="Bekannte Rolle auswählen oder ihren QR scannen. Keine automatische Etikettausgabe."
     private var selected:Spool?{model.stock.first(where:{$0.id==selectedID})}
     private var candidates:[Spool] {
@@ -198,7 +233,11 @@ struct LabelInventoryChooser:View {
         let id:Int?
         switch ep.classify(raw){
         case .spool(let sid):id=sid
-        case .carrier(let ref):id=model.carriers?.carriers.first(where:{$0.id==ref})?.currentFillID
+        case .carrier(let ref):
+            if let row=model.carriers?.labelPool?.first(where:{$0.id==ref && $0.state=="reserved"}),let url=row.exactURL(ep),raw==url.absoluteString,model.carriers?.poolAvailable==true {
+                pendingPoolScan=PoolClaimInput(origin:model.origin,hc:ref,scannedURL:url,preferredSpoolID:selectedID);status="Freier HC-QR erkannt. Jetzt bekannte Rolle zuordnen.";return
+            }
+            id=model.carriers?.carriers.first(where:{$0.id==ref})?.currentFillID
         case .pack(let ref):id=model.carriers?.packs.first(where:{$0.id==ref && $0.state=="ready"})?.fillID
         default:id=nil
         }
@@ -209,7 +248,7 @@ struct LabelInventoryChooser:View {
         NavigationStack {
             List {
                 Section("Bekannte Rolle"){
-                    Button("Rollen-QR scannen"){camera=true}.buttonStyle(.borderless)
+                    Button("Vorgedruckten HC-QR / Rollen-QR scannen"){camera=true}.buttonStyle(.borderless)
                     Text(status).font(.caption)
                     if let spool=selected,let action=actionTitle(spool){
                         Text(spool.hl+" · "+spool.title).font(.headline)
@@ -220,8 +259,10 @@ struct LabelInventoryChooser:View {
             }.searchable(text:$search).navigationTitle("NFC & Etikett")
                 .toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){dismiss()}}}
         }
-        .sheet(isPresented:$camera){CodeScanner{raw in selectScan(raw);camera=false}}
+        .sheet(isPresented:$camera,onDismiss:{if let next=pendingPoolScan{pendingPoolScan=nil;poolClaim=next}}){CodeScanner{raw in selectScan(raw);camera=false}}
+        .sheet(item:$poolClaim){input in NativePoolClaim(model:model,nfc:nfc,input:input)}
         .sheet(item:$detail){value in NativeMobileEditor(model:model,nfc:nfc,input:value)}
+        .onAppear{if case .spool(let sid)?=model.scan,model.stock.contains(where:{$0.id==sid}){selectedID=sid}}
     }
     private func chooserRow(_ spool:Spool)->some View {
         let action=actionTitle(spool)

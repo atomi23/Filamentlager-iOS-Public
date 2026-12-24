@@ -393,3 +393,82 @@ extension CoreTests {
         XCTAssertFalse(measured.valid)
     }
 }
+
+extension CoreTests {
+    func testBatchLabelSelectionAndPhysicalGeometry() throws {
+        let ep=try XCTUnwrap(ServerEndpoint("https://filament.example.lan"))
+        let issued=BatchLabelPolicy.issued(state:try pilotState(active:false),endpoint:ep)
+        XCTAssertEqual(issued.map(\.kind),["HC"])
+        XCTAssertEqual(issued.first?.url,ep.carrierURL("HC-ABCDEF0123456789"))
+        let ready=BatchLabelPolicy.issued(state:try refillState(),endpoint:ep)
+        XCTAssertEqual(Set(ready.map(\.kind)),Set(["HC","RP"]))
+        XCTAssertEqual(BatchLabelPolicy.issued(state:try refillState(after:true),endpoint:ep).map(\.kind),["HC"])
+        XCTAssertTrue(BatchLabelPolicy.issued(state:try refillState(),endpoint:ServerEndpoint("https://other.example.lan")!).isEmpty)
+        let printed=[ready[0].id]
+        let automatic=BatchLabelPolicy.automatic(available:ready,printed:printed,saved:[ready[0].id,ready[1].id])
+        XCTAssertEqual(automatic,[ready[1].id]);XCTAssertNil(BatchLabelPolicy.selected([ready[0].id,ready[0].id],available:ready))
+        XCTAssertNil(BatchLabelPolicy.selected(["not-issued"],available:ready))
+        XCTAssertEqual(BatchLabelPolicy.selected(automatic,available:ready)?.first?.id,ready[1].id)
+        XCTAssertEqual(BatchLabelPolicy.position(0)?.x,16);XCTAssertEqual(BatchLabelPolicy.position(0)?.y,13.5)
+        XCTAssertEqual(BatchLabelPolicy.position(3)?.x,154);XCTAssertEqual(BatchLabelPolicy.position(23)?.y,243.5)
+        XCTAssertNil(BatchLabelPolicy.position(24));XCTAssertEqual(BatchLabelPolicy.diameterMM,40)
+        XCTAssertEqual(NDEFPolicy.decide(access:.readWrite,evidence:.matchingURI,writeRequested:true),.alreadyCorrect)
+        XCTAssertEqual(NDEFPolicy.decide(access:.readWrite,evidence:.otherContent,writeRequested:true),.refuse)
+    }
+}
+
+
+extension CoreTests {
+    func testPreprintedExactPoolAndOwnRewrite() throws {
+        let ep=try XCTUnwrap(ServerEndpoint("https://filament.example.lan"))
+        let batchID="HB-ABCDEF0123456789"
+        let encoded=try JSONEncoder().encode(pilotState())
+        var base=try XCTUnwrap(JSONSerialization.jsonObject(with:encoded) as? [String:Any])
+        base["carrier_policy"]=["issue_limit":25,"active_limit":2]
+        func capability(_ reserved:Int,_ claimed:Int,_ active:Int)->[String:Any] {
+            ["schema":"hc-preprint-pool-v1","batch_size":24,"reserved_count":reserved,"can_reserve":reserved==0,"claimed_limit":25,"active_limit":2,"claimed_count":claimed,"active_count":active]
+        }
+        base["label_pool_capability"]=capability(0,0,0);base["label_pool"]=[]
+        let initial=try JSONDecoder().decode(CarrierState.self,from:JSONSerialization.data(withJSONObject:base))
+        let reserve=try XCTUnwrap(PoolOperation.makeReserve(state:initial))
+        let body=try XCTUnwrap(JSONSerialization.jsonObject(with:XCTUnwrap(reserve.request(endpoint:ep).httpBody)) as? [String:Any])
+        XCTAssertEqual(Set(body.keys),Set(["operation_id","revision","snapshot_token","count","confirm_print_batch"]))
+        XCTAssertEqual(body["count"] as? Int,24)
+        var labels:[[String:String]]=[];var rows:[[String:Any]]=[]
+        for ordinal in 1...24 {
+            let id=String(format:"HC-%016llX",Int64(ordinal));let url=try XCTUnwrap(ep.carrierURL(id)).absoluteString
+            let label=["kind":"carrier","id":id,"url":url,"nfc_url":url]
+            labels.append(label);rows.append(["carrier_id":id,"batch_id":batchID,"ordinal":ordinal,"state":"reserved","label":label,"claimed_fill_id":NSNull()])
+        }
+        base["revision"]=2;base["label_pool_capability"]=capability(24,0,0);base["label_pool"]=rows
+        let state=try JSONDecoder().decode(CarrierState.self,from:JSONSerialization.data(withJSONObject:base))
+        XCTAssertTrue(state.poolAvailable);XCTAssertNil(PoolOperation.makeReserve(state:state))
+        XCTAssertEqual(BatchLabelPolicy.reserved(state:state,endpoint:ep).count,24)
+        let receiptCommon:[String:Any]=["status":"CARRIER_SAVED","fixture":false,"native_sync":"OFF","usage_sync":"OFF","production_native_changed":false,"weight_changed":false,"rfid_changed":false]
+        var r=receiptCommon;r["action"]="reserve_batch";r["revision"]=2;r["batch_id"]=batchID;r["labels"]=labels
+        let rr=try JSONDecoder().decode(PoolReceipt.self,from:JSONSerialization.data(withJSONObject:r))
+        XCTAssertTrue(rr.readback(state,operation:reserve,endpoint:ep))
+        let hc=try XCTUnwrap(state.labelPool?.first);let row=try XCTUnwrap(state.rows?.first);let url=try XCTUnwrap(hc.exactURL(ep))
+        XCTAssertNil(PoolOperation.makeClaim(state:state,carrier:hc,row:row,endpoint:ep,scan:url,confirmed:false))
+        let claim=try XCTUnwrap(PoolOperation.makeClaim(state:state,carrier:hc,row:row,endpoint:ep,scan:url,confirmed:true))
+        let claimBody=try XCTUnwrap(JSONSerialization.jsonObject(with:XCTUnwrap(claim.request(endpoint:ep).httpBody)) as? [String:Any])
+        XCTAssertEqual(Set(claimBody.keys),Set(["operation_id","revision","snapshot_token","carrier_ref","fill_ref","physical_label"]))
+        XCTAssertNil(PoolOperation.makeClaim(state:state,carrier:hc,row:row,endpoint:ep,scan:URL(string:"https://other.example.lan")!,confirmed:true))
+        rows[0]["state"]="claimed";rows[0]["claimed_fill_id"]=row.id
+        base["revision"]=3;base["label_pool"]=rows;base["label_pool_capability"]=capability(23,1,0)
+        base["carriers"]=[["carrier_id":hc.id,"current_fill_id":row.id,"epoch":1,"active":false,"label":labels[0]]]
+        var stockRows=try XCTUnwrap(base["rows"] as? [[String:Any]]);stockRows[0]["carrier_id"]=hc.id;stockRows[0]["carrier_active"]=false;base["rows"]=stockRows
+        let claimed=try JSONDecoder().decode(CarrierState.self,from:JSONSerialization.data(withJSONObject:base))
+        var cr=receiptCommon;cr["action"]="claim_carrier";cr["revision"]=3;cr["carrier_id"]=hc.id;cr["current_fill_id"]=row.id;cr["epoch"]=1;cr["active"]=false;cr["label"]=labels[0]
+        let receipt=try JSONDecoder().decode(PoolReceipt.self,from:JSONSerialization.data(withJSONObject:cr))
+        XCTAssertTrue(receipt.readback(claimed,operation:claim,endpoint:ep))
+        XCTAssertEqual(claimed.carriers.first?.active,false);XCTAssertEqual(BatchLabelPolicy.reserved(state:claimed,endpoint:ep).count,23)
+        let pending=PendingPool(origin:ep.origin.absoluteString,serverID:"11111111-2222-4333-8444-555555555555",operation:claim,status:.uncertain,message:nil)
+        var disk=OfflineData();disk.poolEdits=[pending];let restored=try JSONDecoder().decode(OfflineData.self,from:JSONEncoder().encode(disk))
+        XCTAssertEqual(restored.poolEdits?.first?.operation,claim);XCTAssertTrue(restored.replayable(origin:pending.origin,serverID:pending.serverID).isEmpty)
+        XCTAssertEqual(NDEFPolicy.decide(access:.readWrite,evidence:.matchingURI,writeRequested:true,rewriteMatching:true),.rewriteMatching)
+        XCTAssertEqual(NDEFPolicy.decide(access:.readOnly,evidence:.matchingURI,writeRequested:true,rewriteMatching:true),.alreadyCorrect)
+        XCTAssertEqual(NDEFPolicy.decide(access:.readWrite,evidence:.otherContent,writeRequested:true,rewriteMatching:true),.refuse)
+        XCTAssertEqual(NDEFPolicy.decide(access:.readWrite,evidence:.verifiedZeroLength,writeRequested:true,rewriteMatching:true),.refuse)
+    }
+}
