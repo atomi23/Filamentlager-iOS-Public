@@ -326,7 +326,7 @@ import Combine
         }
         return unique.values.sorted{$0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending}
     }
-    func enrollmentMatches(code:String)->[EnrollmentChoice] async {
+    func enrollmentMatches(code:String) async -> [EnrollmentChoice] {
         let local=enrollmentChoices(code:code)
         if code.isEmpty || !local.isEmpty{return local}
         guard verifiedServerID != nil,let ep=endpoint else{return []}
