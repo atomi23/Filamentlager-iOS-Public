@@ -306,3 +306,90 @@ extension CoreTests {
         XCTAssertEqual(NDEFPolicy.decide(access:.readWrite,evidence:.otherContent,writeRequested:true),.refuse)
     }
 }
+
+extension CoreTests {
+    private func refillState(withPack:Bool=true,released:Bool=true,oldWeight:Double=0,assigned:Bool=false,after:Bool=false)throws->CarrierState {
+        let hc="HC-ABCDEF0123456789",rp="RP-0123456789ABCDEF0123456789ABCDEF"
+        let label=["kind":"carrier","id":hc,"url":"https://filament.example.lan/slots/carriers/show/"+hc,"nfc_url":"https://filament.example.lan/slots/carriers/show/"+hc]
+        let packLabel:[String:Any]=["kind":"pack","id":rp,"url":"https://filament.example.lan/slots/carriers/refill/"+rp,"nfc_url":NSNull()]
+        let proof:[String:Any]=["operation_id":"11111111-2222-4333-8444-555555555555","fill_id":3,"epoch":1,"confirmed_at":"2026-01-01T10:00:00Z"]
+        var old:[String:Any]=["id":3,"hl_id":"HL-000003","archived":false,"rfid_protected":false,"possibly_device_location":false,"native_printer_id":NSNull(),"local_manual_slot":assigned ? ("T0" as Any):(NSNull() as Any),"package_form":"complete","native_filament_id":9,"remaining_weight":oldWeight]
+        var fresh:[String:Any]=["id":4,"hl_id":"HL-000004","archived":false,"rfid_protected":false,"possibly_device_location":false,"native_printer_id":NSNull(),"local_manual_slot":NSNull(),"package_form":"refill","native_filament_id":10,"remaining_weight":1000]
+        if after {fresh["carrier_id"]=hc;fresh["carrier_active"]=true}else{old["carrier_id"]=hc;old["carrier_active"]=true}
+        let carrier:[String:Any]=["carrier_id":hc,"epoch":after ? 2:1,"active":true,"current_fill_id":after ? 4:3,"label":label,"history":after ? [["fill_id":3,"epoch":1],["fill_id":4,"epoch":2]]:[["fill_id":3,"epoch":1]],"release":released && !after ? (proof as Any):NSNull()]
+        let pack:[String:Any]=["pack_id":rp,"fill_id":4,"state":after ? "consumed":"ready","label":packLabel,"consumed_carrier":after ? (hc as Any):NSNull(),"consumed_epoch":after ? (2 as Any):NSNull()]
+        let state:[String:Any]=["revision":after ? 2:1,"carrier_snapshot_token":String(repeating:"a",count:64),"fixture":false,"carrier_authority":"MANUAL_PILOT_ONLY","native_sync":"OFF","usage_sync":"OFF","errors":[],"carrier_errors":[],"carriers":[carrier],"packs":withPack ? [pack]:[],"rows":[old,fresh]]
+        return try JSONDecoder().decode(CarrierState.self,from:JSONSerialization.data(withJSONObject:state))
+    }
+    func testNativeRefillChainAndExactReadback()throws {
+        let ep=ServerEndpoint("https://filament.example.lan")!
+        let emptyPack=try refillState(withPack:false,released:false)
+        let fill=try XCTUnwrap(emptyPack.rows?.first(where:{$0.id==4}))
+        XCTAssertNil(RefillOperation.makeIssue(state:emptyPack,row:fill,confirmed:false))
+        let issue=try XCTUnwrap(RefillOperation.makeIssue(state:emptyPack,row:fill,confirmed:true))
+        let issueBody=try XCTUnwrap(try JSONSerialization.jsonObject(with:XCTUnwrap(issue.request(endpoint:ep).httpBody)) as? [String:Any])
+        XCTAssertEqual(Set(issueBody.keys),Set(["operation_id","revision","snapshot_token","fill_ref","physical_pack"]))
+        let state=try refillState()
+        let c=state.carriers[0],p=state.packs[0]
+        let carrierScan=c.label!.url!,packScan=p.label!.url!
+        XCTAssertNil(RefillOperation.makeRelease(state:state,carrier:c,endpoint:ep,scan:packScan,confirmed:true))
+        XCTAssertNil(RefillOperation.makeRelease(state:state,carrier:c,endpoint:ep,scan:carrierScan,confirmed:false))
+        let release=try XCTUnwrap(RefillOperation.makeRelease(state:state,carrier:c,endpoint:ep,scan:carrierScan,confirmed:true))
+        let releaseBody=try XCTUnwrap(try JSONSerialization.jsonObject(with:XCTUnwrap(release.request(endpoint:ep).httpBody)) as? [String:Any])
+        XCTAssertEqual(Set(releaseBody.keys),Set(["operation_id","revision","snapshot_token","carrier_ref","expected_epoch","expected_fill","physical_empty_released"]))
+        XCTAssertFalse(RefillPolicy.canRelease(state:try refillState(oldWeight:0.01),carrier:c,endpoint:ep,scan:carrierScan))
+        XCTAssertFalse(RefillPolicy.canRelease(state:try refillState(assigned:true),carrier:c,endpoint:ep,scan:carrierScan))
+        XCTAssertFalse(RefillPolicy.canRefill(state:try refillState(released:false),carrier:c,pack:p,endpoint:ep,carrierScan:carrierScan,packScan:packScan))
+        XCTAssertNil(RefillOperation.makeRefill(state:state,carrier:c,pack:p,endpoint:ep,carrierScan:carrierScan,packScan:carrierScan,confirmed:true))
+        let operation=try XCTUnwrap(RefillOperation.makeRefill(state:state,carrier:c,pack:p,endpoint:ep,carrierScan:carrierScan,packScan:packScan,confirmed:true))
+        let body=try XCTUnwrap(try JSONSerialization.jsonObject(with:XCTUnwrap(operation.request(endpoint:ep).httpBody)) as? [String:Any])
+        XCTAssertEqual(Set(body.keys),Set(["operation_id","revision","snapshot_token","carrier_ref","pack_ref","expected_epoch","expected_old_fill","expected_new_fill","physical_swap"]))
+        let receiptJSON=#"{"status":"CARRIER_SAVED","action":"refill","carrier_id":"HC-ABCDEF0123456789","pack_id":"RP-0123456789ABCDEF0123456789ABCDEF","epoch":2,"old_fill_id":3,"new_fill_id":4,"current_fill_id":4,"active":true,"label":{"kind":"carrier","id":"HC-ABCDEF0123456789","url":"https://filament.example.lan/slots/carriers/show/HC-ABCDEF0123456789","nfc_url":"https://filament.example.lan/slots/carriers/show/HC-ABCDEF0123456789"},"revision":2,"fixture":false,"native_sync":"OFF","usage_sync":"OFF","production_native_changed":false,"weight_changed":false,"rfid_changed":false}"#
+        let receipt=try JSONDecoder().decode(RefillReceipt.self,from:Data(receiptJSON.utf8))
+        XCTAssertTrue(receipt.matches(operation,endpoint:ep))
+        XCTAssertTrue(receipt.readback(try refillState(after:true),operation:operation,endpoint:ep))
+        XCTAssertFalse(receipt.readback(try refillState(oldWeight:1,after:true),operation:operation,endpoint:ep))
+        var local=OfflineData()
+        local.refillEdits=[PendingRefill(origin:ep.origin.absoluteString,serverID:"11111111-2222-4333-8444-555555555555",operation:operation,status:.uncertain,message:nil)]
+        let persisted=try JSONDecoder().decode(OfflineData.self,from:JSONEncoder().encode(local))
+        XCTAssertEqual(persisted.refillEdits?.first?.operation,operation)
+        XCTAssertTrue(persisted.replayable(origin:ep.origin.absoluteString,serverID:"11111111-2222-4333-8444-555555555555").isEmpty)
+    }
+}
+
+extension CoreTests {
+    func testNativeEnrollmentCASAndDraft() throws {
+        let server="11111111-2222-4333-8444-555555555555"
+        let productJSON:[String:Any]=["schema":"mobile-inventory-edit-v1","server_id":server,"product_id":9,"product_row_identity":String(repeating:"a",count:64),"product":["vendor":"Fixture","name":"Orange","material":"PLA","diameter":1.75,"net_grams":1000,"article_number":"ABC-123","package_form":NSNull()],"existing_spool_ids":[3,7],"eligible":true]
+        let p=try JSONDecoder().decode(EnrollmentProduct.self,from:JSONSerialization.data(withJSONObject:productJSON))
+        let ep=try XCTUnwrap(ServerEndpoint("https://filament.example.lan"))
+        let op=try XCTUnwrap(EnrollmentOperation.make(product:p,confirmed:true,labelNet:1000,form:.refillPack,article:"abc-123",serial:"Serial-1",location:"Regal A"))
+        XCTAssertEqual(op.expectedExistingSpoolIDs,[3,7])
+        XCTAssertNil(EnrollmentOperation.make(product:p,confirmed:false,labelNet:1000,form:.spool,article:nil,serial:nil,location:nil))
+        XCTAssertNil(EnrollmentOperation.make(product:p,confirmed:true,labelNet:999,form:.spool,article:nil,serial:nil,location:nil))
+        XCTAssertNil(EnrollmentOperation.make(product:p,confirmed:true,labelNet:1000,form:.spool,article:"OTHER",serial:nil,location:nil))
+        XCTAssertNil(EnrollmentOperation.make(product:p,confirmed:true,labelNet:1000,form:.spool,article:nil,serial:"abc-123",location:nil))
+        XCTAssertFalse(EnrollmentOperation.validCode("HL-000003"))
+        let body=try XCTUnwrap(try JSONSerialization.jsonObject(with:XCTUnwrap(op.request(endpoint:ep).httpBody)) as? [String:Any])
+        XCTAssertEqual(Set(body.keys),Set(["operation_id","server_id","product_id","product_row_identity","expected_existing_spool_ids","confirmed_new_physical","confirmed_label_net_grams","form","article_number","manufacturer_serial","location"]))
+        XCTAssertEqual(body["form"] as? String,"refill_pack")
+        XCTAssertEqual(try op.request(endpoint:ep).value(forHTTPHeaderField:"Origin"),ep.origin.absoluteString)
+        let receiptJSON:[String:Any]=["status":"APPLIED","operation_id":op.operationID,"server_id":server,"product_id":9,"spool_id":13,"row_identity":String(repeating:"b",count:64),"spool_reference":"HL-000013","form":"refill_pack","initial_weight":1000,"remaining_weight":1000,"replayed":false]
+        let receipt=try JSONDecoder().decode(EnrollmentReceipt.self,from:JSONSerialization.data(withJSONObject:receiptJSON))
+        XCTAssertTrue(receipt.matches(op))
+        let draft=EnrollmentDraft(origin:ep.origin.absoluteString,serverID:server,code:"abc-123",name:"Orange")
+        var local=OfflineData();local.enrollmentDrafts=[draft.origin:draft];local.enrollmentEdits=[PendingEnrollment(origin:draft.origin,draftID:draft.draftID,operation:op,status:.uncertain,message:nil)]
+        let roundTrip=try JSONDecoder().decode(OfflineData.self,from:JSONEncoder().encode(local))
+        XCTAssertEqual(roundTrip.enrollmentDrafts?[draft.origin],draft)
+        XCTAssertEqual(roundTrip.enrollmentEdits?.first?.operation,op)
+        XCTAssertTrue(roundTrip.replayable(origin:draft.origin,serverID:server).isEmpty)
+    }
+    func testSeparateEstimatedUsageFreshness() throws {
+        let now=try XCTUnwrap(ISO8601DateFormatter().date(from:"2026-01-01T10:00:30Z"))
+        let json=#"{"schema":"estimated-usage-status-v1","mode":"estimated_completed_single_head","status":"BOOKED_ESTIMATE","usage_measured":false,"debit":true,"checked_at":"2026-01-01T10:00:00Z","physical_tool":0,"spool_id":3,"grams":1.25}"#
+        let e=try JSONDecoder().decode(UsageEstimate.self,from:Data(json.utf8))
+        XCTAssertTrue(e.fresh(now:now));XCTAssertFalse(e.fresh(now:now.addingTimeInterval(31)))
+        let measured=try JSONDecoder().decode(UsageEstimate.self,from:Data(json.replacingOccurrences(of:"usage_measured\":false",with:"usage_measured\":true").utf8))
+        XCTAssertFalse(measured.valid)
+    }
+}

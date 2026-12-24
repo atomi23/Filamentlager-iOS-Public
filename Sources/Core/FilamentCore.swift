@@ -97,11 +97,12 @@ public struct Spool: Codable, Identifiable {
     public let id: Int
     public let filament: Filament?
     public let remainingWeight: Double?
+    public let initialWeight:Double?
     public let location: String?
     public let archived: Bool?
     public var hl: String { "HL-" + String(repeating: "0", count: max(0, 6 - String(id).count)) + String(id) }
     public var title: String { [filament?.vendor?.name,filament?.name].compactMap{$0}.joined(separator:" · ") }
-    enum CodingKeys: String, CodingKey { case id, filament, location, archived; case remainingWeight = "remaining_weight" }
+    enum CodingKeys: String, CodingKey { case id, filament, location, archived; case remainingWeight = "remaining_weight",initialWeight="initial_weight" }
 }
 public struct Slot: Codable, Identifiable {
     public let printerID: Int
@@ -151,16 +152,20 @@ public struct Carrier: Codable, Identifiable {
     public let epoch: Int
     public let active: Bool
     public let currentFillID: Int
+    public let history:[CarrierHistoryEntry]?
+    public let release:CarrierReleaseProof?
     public let label: CarrierLabel?
-    enum CodingKeys: String,CodingKey { case carrierID="carrier_id", currentFillID="current_fill_id"; case epoch,active,label }
+    enum CodingKeys: String,CodingKey { case carrierID="carrier_id", currentFillID="current_fill_id"; case epoch,active,label,history,release }
 }
 public struct RefillPack: Codable, Identifiable {
     public var id: String { packID }
     public let packID: String
     public let fillID: Int
+    public let consumedCarrier:String?
+    public let consumedEpoch:Int?
     public let state: String
     public let label: CarrierLabel?
-    enum CodingKeys: String,CodingKey { case packID="pack_id",fillID="fill_id"; case state,label }
+    enum CodingKeys: String,CodingKey { case packID="pack_id",fillID="fill_id",consumedCarrier="consumed_carrier",consumedEpoch="consumed_epoch"; case state,label }
 }
 public struct CarrierState: Codable {
     public let carriers: [Carrier]
@@ -590,5 +595,86 @@ extension LANClient {
         let (data,response)=try await session.data(for:request)
         guard let http=response as? HTTPURLResponse,http.statusCode==200,let final=http.url,endpoint.owns(final),data.count<=256*1024 else{throw APIError.badResponse}
         return try JSONDecoder().decode(CarrierReceipt.self,from:data)
+    }
+}
+
+extension LANClient {
+    public func editRefill(_ operation:RefillOperation) async throws->RefillReceipt {
+        let request=try operation.request(endpoint:endpoint)
+        let (data,response)=try await session.data(for:request)
+        guard let http=response as? HTTPURLResponse,http.statusCode==200,let final=http.url,endpoint.owns(final),data.count<=256*1024 else{throw APIError.badResponse}
+        return try JSONDecoder().decode(RefillReceipt.self,from:data)
+    }
+}
+
+public struct UsageEstimate:Decodable {
+    public let schema:String
+    public let mode:String
+    public let status:String
+    public let usageMeasured:Bool
+    public let debit:Bool
+    public let checkedAt:String
+    public let physicalTool:Int?
+    public let spoolID:Int?
+    public let grams:Double?
+    enum CodingKeys:String,CodingKey{case schema,mode,status,debit,grams;case usageMeasured="usage_measured",checkedAt="checked_at",physicalTool="physical_tool",spoolID="spool_id"}
+    public var valid:Bool {
+        schema=="estimated-usage-status-v1" && mode=="estimated_completed_single_head" && !usageMeasured &&
+        ["WAIT_FOR_NEW_IDLE_START","TRACKING_ESTIMATE","BOOKED_ESTIMATE","HOLD","OFFLINE"].contains(status) &&
+        (physicalTool.map{(0...3).contains($0)} ?? true) && (spoolID.map{$0>0} ?? true) &&
+        (grams.map{$0.isFinite && $0>=0} ?? true) && (status != "BOOKED_ESTIMATE" || (debit && grams != nil))
+    }
+    public func fresh(now:Date=Date())->Bool {
+        let withFraction=ISO8601DateFormatter();withFraction.formatOptions=[.withInternetDateTime,.withFractionalSeconds]
+        let normal=ISO8601DateFormatter()
+        guard valid,let date=withFraction.date(from:checkedAt) ?? normal.date(from:checkedAt) else{return false}
+        let age=now.timeIntervalSince(date);return age >= -3 && age<=60
+    }
+    public var text:String {
+        switch status {
+        case "WAIT_FOR_NEW_IDLE_START":return "Wartet auf neuen, vollständig beobachteten Ein-Kopf-Druck"
+        case "TRACKING_ESTIMATE":return "Verbrauchsschätzung läuft (ein Kopf)"
+        case "BOOKED_ESTIMATE":return "Geschätzt gebucht: "+(grams.map{String(format:"%.2f g",$0)} ?? "Menge unbekannt")
+        case "HOLD":return "Verbrauchsschätzung HOLD – keine weitere automatische Buchung"
+        default:return "Verbrauchsschätzung offline"
+        }
+    }
+}
+extension LANClient {
+    public func usageEstimate() async throws->UsageEstimate {
+        let value=try await get("/slots/api/usage-estimate",as:UsageEstimate.self)
+        guard value.valid else{throw APIError.invalidData};return value
+    }
+}
+
+extension LANClient {
+    public func enrollmentProduct(_ id:Int) async throws->EnrollmentProduct {
+        guard id>0 else{throw APIError.invalidData}
+        let product=try await get("/mobile/api/v1/enroll/product/\(id)",as:EnrollmentProduct.self)
+        guard product.valid,product.productID==id else{throw APIError.invalidData};return product
+    }
+    public func packagingProductID(_ code:String) async throws->Int? {
+        guard EnrollmentOperation.validCode(code) else{throw APIError.invalidData}
+        var c=URLComponents(url:endpoint.url("/api/v1/spool/packaging"),resolvingAgainstBaseURL:false)!
+        c.queryItems=[URLQueryItem(name:"article_number",value:code)]
+        guard let u=c.url else{throw APIError.invalidData}
+        var request=URLRequest(url:u);request.httpMethod="GET";request.setValue("application/json",forHTTPHeaderField:"Accept")
+        let (data,response)=try await session.data(for:request)
+        guard let http=response as? HTTPURLResponse,http.statusCode==200,let final=http.url,endpoint.owns(final),data.count<=256*1024 else{throw APIError.badResponse}
+        let result=try JSONDecoder().decode(PackagingLookup?.self,from:data)
+        guard let id=result?.filamentID,id>0 else{return nil};return id
+    }
+    public func enroll(_ operation:EnrollmentOperation) async throws->EnrollmentReceipt {
+        let request=try operation.request(endpoint:endpoint)
+        let (data,response)=try await session.data(for:request)
+        guard let http=response as? HTTPURLResponse,[200,409,422].contains(http.statusCode),let final=http.url,endpoint.owns(final),data.count<=256*1024 else{throw APIError.badResponse}
+        let receipt=try JSONDecoder().decode(EnrollmentReceipt.self,from:data)
+        if http.statusCode==422,receipt.status=="INVALID",receipt.operationID==nil || receipt.operationID==operation.operationID {
+            return EnrollmentReceipt(status:"INVALID",operationID:operation.operationID,serverID:nil,productID:nil,spoolID:nil,rowIdentity:nil,spoolReference:nil,form:nil,initialWeight:nil,remainingWeight:nil,replayed:nil,reason:receipt.reason)
+        }
+        guard receipt.operationID==operation.operationID else{throw APIError.invalidData}
+        if http.statusCode==200 && receipt.status=="APPLIED"{return receipt}
+        if http.statusCode==409 && receipt.status=="CONFLICT"{return receipt}
+        throw APIError.badResponse
     }
 }
