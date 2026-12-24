@@ -561,6 +561,7 @@ struct MainView: View {
     @StateObject private var connectivity=ConnectivityObserver()
     @Environment(\.scenePhase) private var scenePhase
     @State private var mobileEditor:MobileEditorInput?
+    @State private var labelChooser=false
     @State private var carrierSetup:CarrierSetupInput?
     @State private var packSetup:PackSetupInput?
     @State private var refillSetup:RefillSetupInput?
@@ -633,7 +634,7 @@ struct MainView: View {
         AnyView(
         AnyView(sheetView)
             .sheet(item: $slotEditor) { input in NativeSlotEditor(model: model, input: input) }
-            .sheet(item:$mobileEditor){input in NativeMobileEditor(model:model,input:input)}
+            .sheet(item:$mobileEditor){input in NativeMobileEditor(model:model,nfc:nfc,input:input)}
             .sheet(item:$carrierSetup){input in NativeCarrierSetup(model:model,nfc:nfc,input:input)}
         )
     }
@@ -648,6 +649,7 @@ struct MainView: View {
     private var enrollmentSheetView:AnyView {
         AnyView(
         AnyView(refillSheetView).sheet(item:$enrollmentInput){input in NativeEnrollmentEditor(model:model,input:input)}
+            .sheet(isPresented:$labelChooser){LabelInventoryChooser(model:model,nfc:nfc)}
         )
     }
     private var basicObservedView: AnyView {
@@ -658,7 +660,7 @@ struct MainView: View {
                 await model.refresh()
             }
             .onReceive(nfc.$result.compactMap { $0 }) { value in
-                if carrierSetup == nil && refillSetup == nil { selectedTab = 1; handleScanned(value) }
+                if carrierSetup == nil && refillSetup == nil && mobileEditor == nil && !labelChooser { selectedTab = 1; handleScanned(value) }
             }
             .onChange(of: photo, perform: photoChanged)
         )
@@ -844,6 +846,7 @@ struct MainView: View {
     }
     private var scannerSection: some View {
         Section("Lesen") {
+            Button("NFC & Etikett erstellen"){labelChooser=true}.buttonStyle(.borderless).disabled(model.endpoint==nil)
             Button("NFC-Tag lesen") { nfc.read() }.disabled(!NFCController.available)
             Button("Barcode / QR scannen") { camera = true }
             TextField("HL-ID, Artikelcode oder Einrichtungs-QR-Text", text: $manual)
@@ -1151,10 +1154,10 @@ struct MainView: View {
             Text(s.hl+" · "+(s.filament?.material ?? "Material unbekannt"))
             MaterialColorSwatches(colors:s.filament?.colors ?? [])
             Text((s.remainingWeight.map{String(format:"%.0f g",$0)} ?? "Menge unbekannt")+" · "+(s.location ?? "Ort unbekannt")).font(.caption)
-            Button("Daten & Lagerort"){mobileEditor=model.editInput(s)}.font(.caption)
-            if model.canStartCarrier(spoolID:s.id){Button("NFC-Träger einrichten"){carrierSetup=CarrierSetupInput(origin:model.origin,spoolID:s.id)}.font(.caption)}
+            Button("Daten & Lagerort"){mobileEditor=model.editInput(s)}.buttonStyle(.borderless).font(.caption)
+            if model.canStartCarrier(spoolID:s.id){Button("NFC-Träger einrichten"){carrierSetup=CarrierSetupInput(origin:model.origin,spoolID:s.id)}.buttonStyle(.borderless).font(.caption)}
             if model.canIssuePack(s.id) || model.carriers?.packs.contains(where:{$0.fillID==s.id && $0.state=="ready"})==true {
-                Button("Refill-QR einrichten / anzeigen"){packSetup=PackSetupInput(origin:model.origin,spoolID:s.id)}.font(.caption)
+                Button("Refill-QR einrichten / anzeigen"){packSetup=PackSetupInput(origin:model.origin,spoolID:s.id)}.buttonStyle(.borderless).font(.caption)
             }
 
         }
@@ -1166,11 +1169,11 @@ struct MainView: View {
                 MaterialColorSwatches(colors:spool.filament?.colors ?? [])
             } else {MaterialColorSwatches(colors:[])}
             if c.active {
-                Button("Druckerplatz auswählen"){model.accept(c.id);selectedTab=2}
-                Button("Träger nachfüllen"){refillSetup=RefillSetupInput(origin:model.origin,carrierID:c.id)}
+                Button("Druckerplatz auswählen"){model.accept(c.id);selectedTab=2}.buttonStyle(.borderless)
+                Button("Träger nachfüllen"){refillSetup=RefillSetupInput(origin:model.origin,carrierID:c.id)}.buttonStyle(.borderless)
             }
-            else if model.canStartCarrier(spoolID:c.currentFillID){Button("NFC-Träger fertig einrichten"){carrierSetup=CarrierSetupInput(origin:model.origin,spoolID:c.currentFillID)}}
-            if let u=model.ownNFC(c){Button("Eigenen leeren NFC beschreiben"){pendingURL=u;confirmWrite=true}.disabled(!NFCController.available)}
+            else if model.canStartCarrier(spoolID:c.currentFillID){Button("NFC-Träger fertig einrichten"){carrierSetup=CarrierSetupInput(origin:model.origin,spoolID:c.currentFillID)}.buttonStyle(.borderless)}
+            if let u=model.ownNFC(c){Button("Eigenen leeren NFC beschreiben"){pendingURL=u;confirmWrite=true}.buttonStyle(.borderless).disabled(!NFCController.available)}
         }
     }
     private func productScanResult(_ code:String)->some View {

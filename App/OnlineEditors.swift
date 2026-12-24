@@ -103,6 +103,12 @@ struct NativeCarrierSetup:View {
                         if carrier.active {Text("Träger aktiv und zentral registriert.").foregroundStyle(.green)}
                         else {Text("Ausgegeben, noch nicht aktiviert.")}
                     }
+                    if let url=carrier.active ? model.ownNFC(carrier):pilotURL {
+                        Section("Permanenter HC-QR (gleiche ID wie NFC)"){
+                            NativeQRLabel(url:url)
+                            Text("QR und NFC bleiben dauerhaft am wiederverwendbaren Träger.").font(.caption)
+                        }
+                    }
                     if !carrier.active {inactiveSteps(carrier)}
                 }else {
                     Section("1 · Träger ausdrücklich ausgeben") {
