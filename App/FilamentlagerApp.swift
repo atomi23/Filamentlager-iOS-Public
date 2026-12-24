@@ -542,6 +542,11 @@ struct MainView: View {
             Button("Jetzt abgleichen"){Task{await model.refresh()}}.disabled(model.busy || model.dataMutationBusy || model.mutationBusy)
         }
     }
+    private func pendingFieldText(_ field: String, _ change: MobileFieldChange) -> Text {
+        let oldValue: String = change.expected ?? "-"
+        let newValue: String = change.value ?? "-"
+        return Text("\(field): \(oldValue) → \(newValue)")
+    }
     private func pendingEditRow(_ job:MobileQueuedEdit)->some View {
         VStack(alignment:.leading,spacing:4){
             Text("Spule #\(job.operation.spoolID)").font(.headline)
@@ -550,7 +555,7 @@ struct MainView: View {
             if let message=job.message{Text(message).font(.caption)}
             ForEach(job.operation.changes.keys.sorted(),id:\.self){field in
                 if let change=job.operation.changes[field]{
-                    Text(field+": "+(change.expected ?? "—")+" → "+(change.value ?? "—")).font(.caption)
+                    pendingFieldText(field, change).font(.caption)
                 }
             }
             if job.status != .uncertain{
@@ -736,7 +741,7 @@ struct MainView: View {
                 addServerSection
                 advancedWebSection
                 Section("Sicherheit") {
-                    Text("Die App liest den ausgewählten Server und speichert bestätigte WonderMaker-Kopfzuordnungen zentral. Neue Artikel, Refills und Träger werden im Web verwaltet. Nur vertrauenswürdige HTTPS-Zertifikate; Original-Tags bleiben geschützt.")
+                    Text("Die App liest den ausgewählten Server und speichert bestätigte WonderMaker-Kopfzuordnungen zentral. Gemeinsame Produktdaten und der einzelne HC-Pilot werden online in der App eingerichtet. Neue Artikel und Nachfüllpackungen bleiben optional im Browser verfügbar. Nur vertrauenswürdige HTTPS-Zertifikate; Original-Tags bleiben geschützt.")
                 }
             }
             .navigationTitle("Server")
@@ -749,7 +754,7 @@ struct MainView: View {
                 Text("Optional, nur für Funktionen, die noch nicht nativ verfügbar sind. Die App synchronisiert den Bestand direkt.").font(.caption).foregroundStyle(.secondary)
                 if let ep=model.endpoint {
                     Link("Neuen Artikel erfassen",destination:ep.url("/wiegung/scannen/"))
-                    Link("Träger und Refills verwalten",destination:ep.url("/slots/carriers/"))
+                    Link("Erweiterte Träger-/Refill-Verwaltung",destination:ep.url("/slots/carriers/"))
                     Link("Druckerplätze im Browser",destination:ep.url("/slots/"))
                 } else {Text("Zuerst einen Server einrichten.").font(.caption)}
             }
