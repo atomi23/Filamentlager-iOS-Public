@@ -10,6 +10,17 @@ public struct BatchLabel:Identifiable,Equatable {
 public enum BatchLabelPolicy {
     public static let capacity=24
     public static let diameterMM:Double=40
+    public static let qrSizeMM:Double=24
+    public static let qrTopMM:Double=5.8
+    public static let qrLeftMM:Double=8
+    public static let quietModules:Int=4
+    public static let ringInsetMM:Double=0.6
+    public static let headingRadiusMM:Double=17.7
+    public static let headingHalfArc:Double=0.46
+    public static func labelIDLines(_ id:String)->[String] {
+        let first=String(id.prefix(19)),second=String(id.dropFirst(19))
+        return second.isEmpty ? [first]:[first,second]
+    }
     public static func position(_ index:Int)->(x:Double,y:Double)? {
         guard (0..<capacity).contains(index) else{return nil}
         return (16+46*Double(index%4),13.5+46*Double(index/4))

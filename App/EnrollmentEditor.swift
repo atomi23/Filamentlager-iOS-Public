@@ -27,13 +27,20 @@ struct NativeEnrollmentEditor:View {
     @State private var saving=false
     @State private var confirmed=false
     @State private var note=""
+    @State private var factWizard=false
+    @State private var factStart:DraftFactStep?
+    @State private var newPreflight:NewProductPreflight?
+    @State private var newProductConfirmed=false
+    @State private var newPhysicalConfirmed=false
+    @State private var createVendor=false
+    @State private var preflightChecking=false
     private let guided:Bool
     init(model:Lager,input:EnrollmentInput){
         self.model=model;guided=input.guided;_draft=State(initialValue:input.draft)
     }
     private var canEnroll:Bool {
         guard !saving,!model.dataMutationBusy,!model.mutationBusy,draft.origin==model.origin,confirmed,
-              let product=product,model.verifiedServerID==product.serverID,let form=draft.form,
+              let product=product,model.verifiedServerID==product.serverID,colorCompatible(product),let form=draft.form,
               let net=Double(draft.labelNet.replacingOccurrences(of:",",with:".")),
               !model.onlineEnrollments.contains(where:{$0.operation.productID==product.productID}) else{return false}
         return EnrollmentOperation.make(product:product,confirmed:confirmed,labelNet:net,form:form,article:draft.code.isEmpty ? nil:draft.code,serial:draft.serial.isEmpty ? nil:draft.serial,location:draft.location.isEmpty ? nil:draft.location) != nil
@@ -41,13 +48,14 @@ struct NativeEnrollmentEditor:View {
     var body:some View {
         NavigationStack {
             Form {
-                if !guided || product==nil{labelSection;productChoices}
+                if !guided || product==nil{labelSection;productChoices;manualFactsSection}
                 if let product=product{
                     productSection(product)
+                    manualFactsSection
                     physicalSection(product)
                     if guided{Section{Button("Anderes Produkt wählen"){self.product=nil;draft.productID=nil;confirmed=false}}}
                 }
-                else{Text("Neue oder unklare Produkte werden nicht automatisch angelegt. Du kannst einen lokalen Entwurf speichern und später ein tatsächlich passendes vorhandenes Produkt auswählen.").font(.caption)}
+                else{newProductSection}
                 draftSection
             }
             .navigationTitle("Neue physische Rolle")
@@ -56,9 +64,82 @@ struct NativeEnrollmentEditor:View {
         .task {
             if let id=draft.productID{await choose(id)}
             else if !draft.code.isEmpty{await lookup()}
-            else{choices=model.enrollmentChoices(query:draft.name)}
+            else{let matched=model.enrollmentDraftChoices(draft);choices=matched.isEmpty ? model.enrollmentChoices(query:draft.name):matched}
         }
+        .sheet(isPresented:$factWizard,onDismiss:factsChanged){EnrollmentDraftWizard(draft:$draft,knownVendors:knownVendors,initialStep:factStart)}
         .interactiveDismissDisabled(saving)
+    }
+    private func existingColors(_ product:EnrollmentProduct)->[FilamentColor] {
+        model.stock.first(where:{$0.filament?.id==product.productID})?.filament?.colors ?? []
+    }
+    private func colorCompatible(_ product:EnrollmentProduct)->Bool {
+        guard let chosen=draft.color else{return true}
+        let known=existingColors(product)
+        guard !known.isEmpty else{return false}
+        return !chosen.exactHex || chosen.matchesExact(known)
+    }
+    private var knownVendors:[String] {
+        Array(Set(model.stock.compactMap{$0.filament?.vendor?.name})).sorted()
+    }
+    private var manualFactsSection:some View {
+        Section("Produktdaten selbst ergänzen"){
+            if let color=draft.color {
+                HStack{MaterialColorSwatches(colors:FilamentColor.parse(color.hex).map{[$0]} ?? []);Text(color.name).font(.caption)}
+                Text("Manuell gewählter Entwurfsfarbton. Bestehende Produkte werden nicht umgefärbt.").font(.caption)
+                if let product=product,!colorCompatible(product){Text("Die gewählte Farbe ist in diesem bestehenden Produkt nicht exakt belegt oder dort fehlt eine Farbe. Entwurf speichern oder passende Variante auswählen.").font(.caption).foregroundStyle(.orange)}
+            }
+            Button("Farbe selbst wählen"){factStart = .color;factWizard=true}.buttonStyle(.borderless)
+            if !draft.missingFacts.isEmpty{Button("Fehlende Angaben Schritt für Schritt"){factStart=nil;factWizard=true}.buttonStyle(.borderless)}
+        }
+    }
+    private func factsChanged(){
+        confirmed=false;resetNewProductReview()
+        let matches=model.enrollmentDraftChoices(draft)
+        if !matches.isEmpty{choices=matches;note="Passende vorhandene Hersteller-/Material-/Produktdaten; bitte genaue Variante bestätigen."}
+        else if product==nil{note="Noch kein eindeutiger Treffer. Entwurf bleibt lokal gespeichert, bis das Produkt bestätigt werden kann."}
+    }
+    private func resetNewProductReview(){newPreflight=nil;newProductConfirmed=false;newPhysicalConfirmed=false;createVendor=false}
+    private var newProductSection:some View {
+        Section("Neues Produkt und neue Rolle"){
+            if !draft.missingFacts.isEmpty {
+                Text("Noch offen: "+draft.missingFacts.map(\.title).joined(separator:", ")).font(.caption)
+                Button("Fehlende Angaben ergänzen"){factStart=nil;factWizard=true}.buttonStyle(.borderless)
+            }else{
+                if guided{Text("Komplettrolle · freier HC-QR")}else{
+                    Picker("Kaufart",selection:$draft.form){Text("Auswählen").tag(EnrollmentForm?.none);ForEach(EnrollmentForm.allCases,id:\.self){type in Text(type.display).tag(Optional(type))}}.onChange(of:draft.form){_ in resetNewProductReview()}
+                }
+                TextField("Seriennummer (optional)",text:$draft.serial).onChange(of:draft.serial){_ in resetNewProductReview()}
+                TextField("Lagerort (optional)",text:$draft.location).onChange(of:draft.location){_ in resetNewProductReview()}
+                Button("Neues Produkt online prüfen"){
+                    preflightChecking=true;resetNewProductReview();Task{newPreflight=await model.loadNewProductPreflight();preflightChecking=false}
+                }.buttonStyle(.borderless).disabled(preflightChecking || draft.form==nil || saving)
+                if preflightChecking{ProgressView("Katalog wird geprüft …")}
+                if let preflight=newPreflight{newProductReview(preflight)}
+            }
+            Text("Kein blindes Anlegen. Unbekannte oder nicht freigegebene Produkte bleiben lokale Entwürfe.").font(.caption)
+        }
+    }
+    private func newProductReview(_ preflight:NewProductPreflight)->some View {
+        VStack(alignment:.leading,spacing:9){
+            Text("\(draft.vendor ?? "") · \(draft.name)").font(.headline)
+            Text("\(draft.material) · \(draft.labelNet) g · \(draft.diameterText ?? "") mm")
+            Text("Dichte: \(draft.densityText ?? "") g/cm³")
+            if let color=draft.color{HStack{MaterialColorSwatches(colors:FilamentColor.parse(color.hex).map{[$0]} ?? []);Text(color.name).font(.caption)}}
+            Toggle("Produktdaten geprüft und bestätigt.",isOn:$newProductConfirmed)
+            Toggle("Genau eine neue, versiegelte physische Rolle vor mir.",isOn:$newPhysicalConfirmed)
+            Toggle("Hersteller anlegen, falls noch nicht vorhanden.",isOn:$createVendor)
+            Button("Neues Produkt und Rolle verbindlich aufnehmen"){
+                saving=true;Task{
+                    await model.saveNewProduct(preflight:preflight,draft:draft,productConfirmed:newProductConfirmed,physicalConfirmed:newPhysicalConfirmed,createVendor:createVendor)
+                    saving=false
+                    if model.verifiedEnrollmentResult?.draftID==draft.draftID{dismiss()}
+                }
+            }.buttonStyle(.borderless).disabled(!canCreateProduct(preflight))
+        }
+    }
+    private func canCreateProduct(_ preflight:NewProductPreflight)->Bool {
+        guard !saving,!model.busy,!model.dataMutationBusy,!model.mutationBusy,model.onlineNewProductEdits.isEmpty,model.verifiedServerID==preflight.serverID else{return false}
+        return NewProductOperation.make(preflight:preflight,draft:draft,productConfirmed:newProductConfirmed,physicalConfirmed:newPhysicalConfirmed,createVendor:createVendor) != nil
     }
     private var draftSection:some View {
                 Section("Lokaler Entwurf"){
@@ -72,12 +153,12 @@ struct NativeEnrollmentEditor:View {
     private var labelSection:some View {
         Section("1 · Aufdruck / Produkt suchen") {
             TextField("Artikelcode vom Etikett",text:$draft.code).textInputAutocapitalization(.never).autocorrectionDisabled()
-                .onChange(of:draft.code){_ in product=nil;draft.productID=nil;confirmed=false}
+                .onChange(of:draft.code){_ in product=nil;draft.productID=nil;confirmed=false;resetNewProductReview()}
             Button("Exakten Artikelcode suchen"){Task{await lookup()}}.disabled(searching || draft.code.isEmpty)
-            TextField("Produktname / Farbe",text:$draft.name)
-            TextField("Material",text:$draft.material)
+            TextField("Produktname",text:$draft.name).onChange(of:draft.name){_ in resetNewProductReview()}
+            TextField("Material",text:$draft.material).onChange(of:draft.material){_ in resetNewProductReview()}
             Button("Vorhandene Produkte auswählen"){
-                choices=model.enrollmentChoices(query:draft.name.isEmpty ? draft.material:draft.name)
+                let matched=model.enrollmentDraftChoices(draft);choices=matched.isEmpty ? model.enrollmentChoices(query:draft.name.isEmpty ? draft.material:draft.name):matched
                 note=choices.isEmpty ? "Keine passenden vorhandenen Produkte. Suchbegriff kürzen oder Entwurf speichern.":"Bitte genau passendes Produkt auswählen."
             }
             if searching{ProgressView("Produkt wird geprüft …")}
@@ -110,6 +191,7 @@ struct NativeEnrollmentEditor:View {
         return Section("Serverdaten prüfen"){
             Text(title).font(.headline)
             Text(properties)
+            MaterialColorSwatches(colors:existingColors(product))
             Text("Artikelcode: \(fields.articleNumber ?? "Kein hinterlegter Code")")
             Text("Bereits erfasste Rollen: \(existing)").font(.caption)
             if !product.eligible{Text(product.reason ?? "Dieses Produkt ist für neue Rollen nicht freigegeben.").foregroundStyle(.orange)}

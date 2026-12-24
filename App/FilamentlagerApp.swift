@@ -162,7 +162,7 @@ import Combine
     }
     var onlinePoolEdits:[PendingPool] {(offline.poolEdits ?? []).filter{$0.origin==origin}}
     private var poolReady:Bool {
-        refillReady && onlinePoolEdits.isEmpty && onlineEnrollments.isEmpty && carriers?.poolAvailable==true
+        refillReady && onlinePoolEdits.isEmpty && onlineEnrollments.isEmpty && onlineNewProductEdits.isEmpty && carriers?.poolAvailable==true
     }
     var canReservePool:Bool {poolReady && carriers?.labelPoolCapability?.canReserve==true}
     func eligiblePoolSpool(_ id:Int)->Bool {
@@ -352,7 +352,7 @@ import Combine
         return draft
     }
     func makeEnrollmentDraft(code:String="",facts:LabelFacts?=nil)->EnrollmentDraft {
-        EnrollmentDraft(origin:origin,serverID:baseline?.inventory.serverID,code:code.isEmpty ? (facts?.articleCode ?? ""):code,name:facts?.name ?? "",material:facts?.material ?? "",labelNet:facts?.netGrams.map{String($0)} ?? "")
+        EnrollmentDraft(origin:origin,serverID:baseline?.inventory.serverID,code:code.isEmpty ? (facts?.articleCode ?? ""):code,name:facts?.name ?? "",material:facts?.material ?? "",labelNet:facts?.netGrams.map{String($0)} ?? "",diameterText:facts?.diameter.map{String($0)})
     }
     func saveEnrollmentDraft(_ draft:EnrollmentDraft)->Bool {
         guard storageReady,draft.origin==origin,!origin.isEmpty,
@@ -377,6 +377,21 @@ import Combine
         }
         return unique.values.sorted{$0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending}
     }
+    func enrollmentDraftChoices(_ draft:EnrollmentDraft)->[EnrollmentChoice] {
+        let vendor=(draft.vendor ?? "").trimmingCharacters(in:.whitespacesAndNewlines)
+        let material=draft.material.trimmingCharacters(in:.whitespacesAndNewlines)
+        let name=draft.name.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !vendor.isEmpty,!material.isEmpty else{return []}
+        var choices:[Int:EnrollmentChoice]=[:]
+        for spool in stock {
+            guard let f=spool.filament,let id=f.id,id>0,f.vendor?.name?.caseInsensitiveCompare(vendor) == .orderedSame,f.material?.caseInsensitiveCompare(material) == .orderedSame else{continue}
+            if !draft.code.isEmpty && f.articleNumber?.caseInsensitiveCompare(draft.code) != .orderedSame{continue}
+            if let color=draft.color,color.exactHex && !color.matchesExact(f.colors){continue}
+            if !name.isEmpty && f.name?.caseInsensitiveCompare(name) != .orderedSame{continue}
+            choices[id]=EnrollmentChoice(productID:id,title:spool.title,article:f.articleNumber)
+        }
+        return choices.values.sorted{$0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending}
+    }
     func enrollmentMatches(code:String) async -> [EnrollmentChoice] {
         let local=enrollmentChoices(code:code)
         if code.isEmpty || !local.isEmpty{return local}
@@ -397,9 +412,67 @@ import Combine
             guard generation==g,value.serverID==sid else{return nil};return value
         }catch{mobileStatus="Produktaufnahme nicht online verfügbar: "+error.localizedDescription;return nil}
     }
+    var onlineNewProductEdits:[PendingNewProduct] {(offline.newProductEdits ?? []).filter{$0.origin==origin}}
+    private var newProductReady:Bool {
+        storageReady && verifiedServerID != nil && !busy && !mutationBusy && !dataMutationBusy &&
+        onlineEnrollmentJobsEmpty && onlineNewProductEdits.isEmpty && onlineCarrierEdits.isEmpty && onlineRefillEdits.isEmpty && onlinePoolEdits.isEmpty && onlineProductEdits.isEmpty && pending==nil
+    }
+    private var onlineEnrollmentJobsEmpty:Bool {onlineEnrollments.isEmpty}
+    func loadNewProductPreflight() async->NewProductPreflight? {
+        guard newProductReady,let sid=verifiedServerID,let ep=endpoint else{return nil}
+        let g=generation
+        do{let result=try await LANClient(ep).newProductPreflight();guard generation==g,result.serverID==sid else{return nil};return result}
+        catch{mobileStatus="Neue Produktanlage auf diesem Server noch nicht freigegeben. Entwurf bleibt lokal.";return nil}
+    }
+    func saveNewProduct(preflight:NewProductPreflight,draft:EnrollmentDraft,productConfirmed:Bool,physicalConfirmed:Bool,createVendor:Bool) async {
+        guard newProductReady,draft.origin==origin,verifiedServerID==preflight.serverID,
+              let op=NewProductOperation.make(preflight:preflight,draft:draft,productConfirmed:productConfirmed,physicalConfirmed:physicalConfirmed,createVendor:createVendor) else{mobileStatus="Neue Produktdaten oder physische Rolle nicht vollständig bestätigt.";return}
+        let job=PendingNewProduct(origin:origin,draftID:draft.draftID,operation:op,status:.uncertain,message:"Neue Produktaufnahme noch nicht bestätigt.")
+        var next=offline;next.newProductEdits=(next.newProductEdits ?? [])+[job]
+        var drafts=next.enrollmentDrafts ?? [:];drafts[origin]=draft;next.enrollmentDrafts=drafts
+        guard persist(next) else{return};await submitNewProduct(job)
+    }
+    func retryNewProduct(_ job:PendingNewProduct) async {
+        guard !busy,!mutationBusy,!dataMutationBusy,job.status == .uncertain else{return};await submitNewProduct(job)
+    }
+    private func submitNewProduct(_ job:PendingNewProduct) async {
+        guard foreground,job.origin==origin,verifiedServerID==job.operation.serverID,let ep=endpoint,!mutationBusy,!dataMutationBusy else{mobileStatus="Produktaufnahme bleibt offen: erst denselben Server bestätigen.";return}
+        dataMutationBusy=true;let g=generation
+        defer{dataMutationBusy=false}
+        do {
+            let receipt=try await LANClient(ep).enrollNewProduct(job.operation)
+            guard generation==g else{return}
+            if receipt.matches(job.operation),let id=receipt.spoolID {
+                await refresh(allowReplay:false)
+                guard generation==g,origin==job.origin,verifiedServerID==job.operation.serverID,lastSync != nil,newProductReadback(receipt,operation:job.operation,id:id) else{mobileStatus="Produktaufnahme bestätigt, Readback noch nicht exakt. Original-ID bleibt offen.";return}
+                var next=offline;next.newProductEdits=(next.newProductEdits ?? []).filter{$0.id != job.id}
+                if next.enrollmentDrafts?[job.origin]?.draftID==job.draftID{next.enrollmentDrafts?.removeValue(forKey:job.origin)}
+                if persist(next){verifiedEnrollmentResult=VerifiedEnrollmentResult(origin:job.origin,serverID:job.operation.serverID,draftID:job.draftID,spoolID:id);mobileStatus="Neues Produkt und neue Rolle exakt aufgenommen: "+(receipt.spoolReference ?? "#\(id)")}
+            }else if receipt.operationID==job.id,receipt.status=="CONFLICT" || receipt.status=="INVALID" {
+                var next=offline;var jobs=next.newProductEdits ?? []
+                guard let idx=jobs.firstIndex(where:{$0.id==job.id}) else{return}
+                jobs[idx].status = .conflict;jobs[idx].message=receipt.reason ?? "Server hat Produktaufnahme abgelehnt.";next.newProductEdits=jobs;_ = persist(next);mobileStatus=jobs[idx].message ?? "Produktkonflikt"
+            }else{mobileStatus="Produktantwort ungeklärt; keine neue ID."}
+        }catch{mobileStatus="Produktantwort ungeklärt; nur denselben Originalvorgang online erneut prüfen."}
+    }
+    private func newProductReadback(_ receipt:NewProductReceipt,operation op:NewProductOperation,id:Int)->Bool {
+        guard let spool=stock.first(where:{$0.id==id}),let filament=spool.filament,
+              filament.id==receipt.productID,filament.vendor?.id==receipt.vendorID,
+              filament.vendor?.name?.caseInsensitiveCompare(op.vendor) == .orderedSame,
+              filament.name?.caseInsensitiveCompare(op.name) == .orderedSame,filament.material?.caseInsensitiveCompare(op.material) == .orderedSame,
+              let diameter=filament.diameter,let density=filament.density,abs(diameter-op.diameter)<0.000001,abs(density-op.density)<0.000001,
+              let color=filament.colors.first,filament.colors.count==1,color.alpha==255,String(color.hex.prefix(6))==op.colorHex,
+              filament.articleNumber==op.articleNumber,spool.articleNumber==op.articleNumber,spool.extra?.decodedSerial==op.manufacturerSerial,spool.usedWeight==0,spool.initialWeight==receipt.initialWeight,spool.remainingWeight==receipt.remainingWeight else{return false}
+        let expectedForm=op.form == .spool ? "complete":"refill"
+        return slots?.rows?.contains(where:{$0.id==id && $0.packageForm==expectedForm})==true && baseline?.inventory.rows.contains(where:{$0.spoolID==id && $0.rowIdentity==receipt.rowIdentity})==true
+    }
+    func discardNewProductConflict(_ job:PendingNewProduct){
+        guard !dataMutationBusy,job.origin==origin,job.status == .conflict else{return}
+        var next=offline;next.newProductEdits=(next.newProductEdits ?? []).filter{$0.id != job.id};_ = persist(next)
+    }
     func saveEnrollment(product:EnrollmentProduct,draft:EnrollmentDraft,confirmed:Bool) async {
         guard storageReady,!busy,!mutationBusy,!dataMutationBusy,draft.origin==origin,verifiedServerID==product.serverID,
-              onlineCarrierEdits.isEmpty,onlineRefillEdits.isEmpty,onlineProductEdits.isEmpty,
+              onlineCarrierEdits.isEmpty,onlineRefillEdits.isEmpty,onlineProductEdits.isEmpty,onlineNewProductEdits.isEmpty,
               !(offline.enrollmentEdits ?? []).contains(where:{$0.origin==origin && $0.operation.productID==product.productID}),
               let net=Double(draft.labelNet.replacingOccurrences(of:",",with:".")),let form=draft.form,
               let op=EnrollmentOperation.make(product:product,confirmed:confirmed,labelNet:net,form:form,article:draft.code.isEmpty ? nil:draft.code,serial:draft.serial.isEmpty ? nil:draft.serial,location:draft.location.isEmpty ? nil:draft.location) else{mobileStatus="Neue Rolle nicht eindeutig bestätigt. Produkt, Packungsart, Nettogewicht und bestehende Rollen prüfen.";return}
@@ -522,7 +595,7 @@ import Combine
         return true
     }
     func remove(_ v: String) {
-        guard !mutationBusy,!dataMutationBusy,pendingByOrigin[v]==nil,offline.queued(origin:v).isEmpty,!(offline.productEdits ?? []).contains(where:{$0.origin==v}),!(offline.carrierEdits ?? []).contains(where:{$0.origin==v}),!(offline.refillEdits ?? []).contains(where:{$0.origin==v}),!(offline.enrollmentEdits ?? []).contains(where:{$0.origin==v}),!(offline.poolEdits ?? []).contains(where:{$0.origin==v}) else{mutationStatus="Offenen Vorgang zuerst auflösen.";return}
+        guard !mutationBusy,!dataMutationBusy,pendingByOrigin[v]==nil,offline.queued(origin:v).isEmpty,!(offline.productEdits ?? []).contains(where:{$0.origin==v}),!(offline.carrierEdits ?? []).contains(where:{$0.origin==v}),!(offline.refillEdits ?? []).contains(where:{$0.origin==v}),!(offline.enrollmentEdits ?? []).contains(where:{$0.origin==v}),!(offline.poolEdits ?? []).contains(where:{$0.origin==v}),!(offline.newProductEdits ?? []).contains(where:{$0.origin==v}) else{mutationStatus="Offenen Vorgang zuerst auflösen.";return}
         var next=offline;next.snapshots.removeValue(forKey:v);next.baselines.removeValue(forKey:v);next.enrollmentDrafts?.removeValue(forKey:v)
         guard persist(next) else{mutationStatus="Lokalen Servercache nicht sicher entfernbar.";return}
         servers.removeAll{$0 == v}; UserDefaults.standard.set(servers, forKey:"servers"); serverNames.removeValue(forKey:v); UserDefaults.standard.set(serverNames,forKey:"serverNames")
@@ -625,6 +698,7 @@ struct MainView: View {
     @State private var enrollmentInput:EnrollmentInput?
     @State private var enrollmentRetry:PendingEnrollment?
     @State private var poolRetry:PendingPool?
+    @State private var newProductRetry:PendingNewProduct?
     @State private var productRetry:PendingProductEdit?
     @State private var carrierRetry:PendingCarrierEdit?
     @State private var confirmOnlineRetry=false
@@ -655,14 +729,15 @@ struct MainView: View {
         AnyView(
         AnyView(dialogView).confirmationDialog("Originalen Online-Vorgang erneut prüfen?",isPresented:$confirmOnlineRetry,titleVisibility:.visible){
             Button("Gleichen Vorgang senden"){
-                let prod=productRetry;let car=carrierRetry;let ref=refillRetry;let enroll=enrollmentRetry;let pool=poolRetry;poolRetry=nil;productRetry=nil;carrierRetry=nil;refillRetry=nil;enrollmentRetry=nil
+                let prod=productRetry;let car=carrierRetry;let ref=refillRetry;let enroll=enrollmentRetry;let pool=poolRetry;let newProduct=newProductRetry;newProductRetry=nil;poolRetry=nil;productRetry=nil;carrierRetry=nil;refillRetry=nil;enrollmentRetry=nil
                 if let prod=prod{Task{await model.retryProduct(prod)}}
                 if let car=car{Task{await model.retryCarrier(car)}}
                 if let ref=ref{Task{await model.retryRefill(ref)}}
                 if let enroll=enroll{Task{await model.retryEnrollment(enroll)}}
                 if let pool=pool{Task{await model.retryPool(pool)}}
+                if let newProduct=newProduct{Task{await model.retryNewProduct(newProduct)}}
             }
-            Button("Abbrechen",role:.cancel){productRetry=nil;carrierRetry=nil;refillRetry=nil;enrollmentRetry=nil;poolRetry=nil}
+            Button("Abbrechen",role:.cancel){productRetry=nil;carrierRetry=nil;refillRetry=nil;enrollmentRetry=nil;poolRetry=nil;newProductRetry=nil}
         }message:{Text("Nur bestätigen, wenn die ursprüngliche Produktänderung bzw. der physische Zustand weiterhin zutrifft. Exakt dieselbe Vorgangs-ID; kein neuer Vorgang.")}
         )
     }
@@ -833,17 +908,26 @@ struct MainView: View {
     }
 
     private var onlinePendingCount:Int {
-        let dataCount:Int=model.onlineEnrollments.count+model.onlineProductEdits.count
+        let dataCount:Int=model.onlineEnrollments.count+model.onlineProductEdits.count+model.onlineNewProductEdits.count
         let carrierCount:Int=model.onlineRefillEdits.count+model.onlineCarrierEdits.count+model.onlinePoolEdits.count
         return dataCount+carrierCount
     }
     private var pendingOnlineSection:some View {
         Section("Offene Online-Vorgänge · keine automatische Wiederholung"){
+            ForEach(model.onlineNewProductEdits){job in pendingNewProductRow(job)}
             ForEach(model.onlinePoolEdits){job in pendingPoolRow(job)}
             ForEach(model.onlineEnrollments){job in pendingEnrollmentRow(job)}
             ForEach(model.onlineProductEdits){job in pendingProductRow(job)}
             ForEach(model.onlineRefillEdits){job in pendingRefillRow(job)}
             ForEach(model.onlineCarrierEdits){job in pendingCarrierRow(job)}
+        }
+    }
+    private func pendingNewProductRow(_ job:PendingNewProduct)->some View {
+        VStack(alignment:.leading,spacing:4){
+            Text("Neue Produktaufnahme: "+job.operation.name).font(.headline)
+            Text(job.message ?? "Originalvorgang offen").font(.caption)
+            if job.status == .uncertain{Button("Originalvorgang prüfen"){newProductRetry=job;confirmOnlineRetry=true}.buttonStyle(.borderless).disabled(model.verifiedServerID != job.operation.serverID || model.dataMutationBusy)}
+            else{Button("Konflikt verwerfen und neu prüfen",role:.destructive){model.discardNewProductConflict(job)}.buttonStyle(.borderless)}
         }
     }
     private func pendingPoolRow(_ job:PendingPool)->some View {
@@ -1057,9 +1141,18 @@ struct MainView: View {
         }
     }
 
+    private var appVersionDescription:String {
+        let version=Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "unbekannt"
+        let build=Bundle.main.object(forInfoDictionaryKey:"CFBundleVersion") as? String ?? "unbekannt"
+        return "Version \(version) (Build \(build))"
+    }
+    private var appVersionSection:some View {
+        Section("Filamentlager") {Text(appVersionDescription).font(.footnote).textSelection(.enabled)}
+    }
     private var serverTab: some View {
         NavigationStack {
             Form {
+                appVersionSection
                 savedServersSection
                 addServerSection
                 advancedWebSection

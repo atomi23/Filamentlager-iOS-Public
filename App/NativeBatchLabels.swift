@@ -188,19 +188,59 @@ private enum BatchPDF {
             for (index,label) in labels.enumerated(){
                 guard let point=BatchLabelPolicy.position(index) else{continue}
                 let x=CGFloat(point.x)*mm,y=CGFloat(point.y)*mm
-                let circle=CGRect(x:x,y:y,width:40*mm,height:40*mm)
-                UIColor.white.setFill();graphics.fillEllipse(in:circle)
-                // 4 module quiet zone inside 24 mm square, centered within 40 mm disk.
-                let code=UIImage(cgImage:codes[index]);let modules=CGFloat(codes[index].width)/12
-                let size=24*mm;let quiet=size*4/(modules+8);let qr=CGRect(x:x+8*mm+quiet,y:y+4*mm+quiet,width:size-2*quiet,height:size-2*quiet)
-                code.draw(in:qr)
-                let first=String(label.id.prefix(19)),second=String(label.id.dropFirst(19))
-                let style=NSMutableParagraphStyle();style.alignment = .center
-                let attrs:[NSAttributedString.Key:Any]=[.font:UIFont.monospacedSystemFont(ofSize:6.4,weight:.medium),.foregroundColor:UIColor.black,.paragraphStyle:style]
-                (first as NSString).draw(in:CGRect(x:x+4*mm,y:y+29*mm,width:32*mm,height:3.6*mm),withAttributes:attrs)
-                if !second.isEmpty{(second as NSString).draw(in:CGRect(x:x+5*mm,y:y+33*mm,width:30*mm,height:3.6*mm),withAttributes:attrs)}
+                drawRoundLabel(label,code:codes[index],x:x,y:y,graphics:graphics)
             }
         }
         return url
     }
+    private static func drawRoundLabel(_ label:BatchLabel,code:CGImage,x:CGFloat,y:CGFloat,graphics:CGContext){
+        let circle=CGRect(x:x,y:y,width:40*mm,height:40*mm)
+        UIColor.white.setFill();graphics.fillEllipse(in:circle)
+        let circleInset=CGFloat(BatchLabelPolicy.ringInsetMM)*mm
+        let petrol=UIColor(red:0.035,green:0.43,blue:0.42,alpha:1)
+        petrol.setStroke();graphics.setLineWidth(0.65);graphics.strokeEllipse(in:circle.insetBy(dx:circleInset,dy:circleInset))
+        drawHeading(center:CGPoint(x:x+20*mm,y:y+20*mm),graphics:graphics,color:petrol)
+        drawSpoolSymbol(center:CGPoint(x:x+4.0*mm,y:y+20*mm),graphics:graphics,color:petrol)
+        // Four clear modules on all four sides; curved title remains above the entire quiet square.
+        let image=UIImage(cgImage:code),modules=CGFloat(code.width)/12
+        let size=CGFloat(BatchLabelPolicy.qrSizeMM)*mm,quietCount=CGFloat(BatchLabelPolicy.quietModules)
+        let quiet=size*quietCount/(modules+2*quietCount)
+        let left=x+CGFloat(BatchLabelPolicy.qrLeftMM)*mm,top=y+CGFloat(BatchLabelPolicy.qrTopMM)*mm
+        UIColor.white.setFill();graphics.fill(CGRect(x:left,y:top,width:size,height:size))
+        let qr=CGRect(x:left+quiet,y:top+quiet,width:size-2*quiet,height:size-2*quiet)
+        image.draw(in:qr)
+        let lines=BatchLabelPolicy.labelIDLines(label.id)
+        let style=NSMutableParagraphStyle();style.alignment = .center
+        let attrs:[NSAttributedString.Key:Any]=[.font:UIFont.monospacedSystemFont(ofSize:6.1,weight:.medium),.foregroundColor:UIColor.black,.paragraphStyle:style]
+        for (i,line) in lines.enumerated(){
+            let rowY=y+CGFloat(lines.count==1 ? 31.0:30.0+3.0*Double(i))*mm
+            let width=CGFloat(i==0 ? 31:28)*mm
+            (line as NSString).draw(in:CGRect(x:x+(40*mm-width)/2,y:rowY,width:width,height:3.0*mm),withAttributes:attrs)
+        }
+    }
+    private static func drawHeading(center:CGPoint,graphics:CGContext,color:UIColor){
+        let characters=Array("FILAMENTLAGER")
+        let radius=CGFloat(BatchLabelPolicy.headingRadiusMM)*mm
+        let half=CGFloat(BatchLabelPolicy.headingHalfArc)
+        let font=UIFont.monospacedSystemFont(ofSize:6.2,weight:.semibold)
+        let attrs:[NSAttributedString.Key:Any]=[.font:font,.foregroundColor:color]
+        for (i,char) in characters.enumerated(){
+            let angle = -half+2*half*CGFloat(i)/CGFloat(max(1,characters.count-1))
+            let pos=CGPoint(x:center.x+sin(angle)*radius,y:center.y-cos(angle)*radius)
+            let glyph=String(char) as NSString;let extent=glyph.size(withAttributes:attrs)
+            graphics.saveGState();graphics.translateBy(x:pos.x,y:pos.y);graphics.rotate(by:angle)
+            glyph.draw(at:CGPoint(x:-extent.width/2,y:-extent.height/2),withAttributes:attrs)
+            graphics.restoreGState()
+        }
+    }
+
+    private static func drawSpoolSymbol(center:CGPoint,graphics:CGContext,color:UIColor){
+        graphics.saveGState();color.setStroke();graphics.setLineWidth(0.55)
+        for radius in [1.65,0.95,0.35] {
+            let r=CGFloat(radius)*mm
+            graphics.strokeEllipse(in:CGRect(x:center.x-r,y:center.y-r,width:2*r,height:2*r))
+        }
+        graphics.move(to:CGPoint(x:center.x+1.4*mm,y:center.y+0.9*mm));graphics.addLine(to:CGPoint(x:center.x+2.2*mm,y:center.y+1.4*mm));graphics.strokePath();graphics.restoreGState()
+    }
+
 }

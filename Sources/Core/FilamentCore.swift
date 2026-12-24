@@ -68,7 +68,7 @@ public struct ServerEndpoint: Equatable {
     }
 }
 
-public struct Vendor: Codable { public let name: String? }
+public struct Vendor: Codable { public let name: String?;public let id:Int? }
 public struct Filament: Codable {
     public let id: Int?
     public let name: String?
@@ -77,14 +77,18 @@ public struct Filament: Codable {
     public let articleNumber: String?
     public let colorHex:String?
     public let multiColorHexes:String?
+    public let diameter:Double?
+    public let density:Double?
     public var colors:[FilamentColor] {FilamentColor.read(single:colorHex,multi:multiColorHexes)}
-    enum CodingKeys: String, CodingKey { case id,name,vendor,material; case articleNumber="article_number",colorHex="color_hex",multiColorHexes="multi_color_hexes" }
+    enum CodingKeys: String, CodingKey { case id,name,vendor,material,diameter,density; case articleNumber="article_number",colorHex="color_hex",multiColorHexes="multi_color_hexes" }
     public init(from decoder:Decoder)throws {
         let c=try decoder.container(keyedBy:CodingKeys.self)
         id=try c.decodeIfPresent(Int.self,forKey:.id)
         name=try c.decodeIfPresent(String.self,forKey:.name)
         vendor=try c.decodeIfPresent(Vendor.self,forKey:.vendor)
         material=try c.decodeIfPresent(String.self,forKey:.material)
+        diameter=try c.decodeIfPresent(Double.self,forKey:.diameter)
+        density=try c.decodeIfPresent(Double.self,forKey:.density)
         articleNumber=try c.decodeIfPresent(String.self,forKey:.articleNumber)
         colorHex=try? c.decode(String.self,forKey:.colorHex)
         // Keep invalid non-null multicolor data distinct from absence, so no guessed fallback is shown.
@@ -93,16 +97,28 @@ public struct Filament: Codable {
         } else {multiColorHexes=nil}
     }
 }
+public struct SpoolIdentityExtra:Codable {
+    public let manufacturerSerial:String?
+    public let packageForm:String?
+    enum CodingKeys:String,CodingKey{case manufacturerSerial="manufacturer_serial",packageForm="package_form"}
+    public var decodedSerial:String? {
+        guard let raw=manufacturerSerial else{return nil}
+        return (try? JSONDecoder().decode(String.self,from:Data(raw.utf8))) ?? raw
+    }
+}
 public struct Spool: Codable, Identifiable {
     public let id: Int
     public let filament: Filament?
     public let remainingWeight: Double?
     public let initialWeight:Double?
+    public let usedWeight:Double?
+    public let articleNumber:String?
+    public let extra:SpoolIdentityExtra?
     public let location: String?
     public let archived: Bool?
     public var hl: String { "HL-" + String(repeating: "0", count: max(0, 6 - String(id).count)) + String(id) }
     public var title: String { [filament?.vendor?.name,filament?.name].compactMap{$0}.joined(separator:" · ") }
-    enum CodingKeys: String, CodingKey { case id, filament, location, archived; case remainingWeight = "remaining_weight",initialWeight="initial_weight" }
+    enum CodingKeys: String, CodingKey { case id, filament, location, archived; case remainingWeight = "remaining_weight",initialWeight="initial_weight",usedWeight="used_weight",articleNumber="article_number",extra }
 }
 public struct Slot: Codable, Identifiable {
     public let printerID: Int
@@ -691,5 +707,25 @@ public extension LANClient {
         let (data,response)=try await session.data(for:request)
         guard let http=response as? HTTPURLResponse,http.statusCode==200,let final=http.url,endpoint.owns(final),data.count<=256*1024 else{throw APIError.badResponse}
         return try JSONDecoder().decode(PoolReceipt.self,from:data)
+    }
+}
+
+public extension LANClient {
+    func newProductPreflight() async throws->NewProductPreflight {
+        let result=try await get("/mobile/api/v1/enroll/new-product",as:NewProductPreflight.self)
+        guard result.valid else{throw APIError.invalidData};return result
+    }
+    func enrollNewProduct(_ op:NewProductOperation) async throws->NewProductReceipt {
+        let request=try op.request(endpoint:endpoint)
+        let (data,response)=try await session.data(for:request)
+        guard let http=response as? HTTPURLResponse,[200,409,422].contains(http.statusCode),let final=http.url,endpoint.owns(final),data.count<=256*1024 else{throw APIError.badResponse}
+        let receipt=try JSONDecoder().decode(NewProductReceipt.self,from:data)
+        if http.statusCode==422,receipt.status=="INVALID",receipt.operationID==nil || receipt.operationID==op.operationID {
+            return NewProductReceipt(status:"INVALID",operationID:op.operationID,serverID:nil,productID:nil,vendorID:nil,spoolID:nil,rowIdentity:nil,spoolReference:nil,form:nil,initialWeight:nil,remainingWeight:nil,replayed:nil,reason:receipt.reason)
+        }
+        guard receipt.operationID==op.operationID else{throw APIError.invalidData}
+        if http.statusCode==200 && receipt.status=="APPLIED"{return receipt}
+        if http.statusCode==409 && receipt.status=="CONFLICT"{return receipt}
+        throw APIError.badResponse
     }
 }

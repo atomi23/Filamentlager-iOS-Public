@@ -69,3 +69,10 @@ Die Entwicklungsprüfung auf Windows beinhaltet Projektgenerator und statische R
 
 - Mit freigegebener Pool-API: 24 freie HC-IDs einmalig serverseitig reservieren und vordrucken, erst dann einen exakten aufgeklebten HC-QR mit einer bekannten physischen Rolle verbinden. Ausschließlich ausdrückliche Zuordnung/Bestätigung, danach noch inaktiv. Optional eigener NFC oder exakter Kamera-Scan des aufgeklebten HC-QR, tatsächliches serverseitiges Aktivierungslimit beachten. Geschützte Originaltags niemals überschreiben. Ersatzsticker behält dieselbe HC-ID; alten Sticker entfernen.
 - Nach Aktivierung eigener HC direkt einen verfügbaren WonderMaker-Kopf auswählen und die genaue physische Rolle auf zentralem Server bestätigen. Bambu AMS und externe Zufuhr sind keine freigegebenen Schreibziele. Lagerort-Vorschläge und eigener Freitext speichern nur per bereits vorhandenem CAS-Feldschutz.
+
+### 0.1.7 (Build 8)
+
+- Unter Server wird die tatsächlich installierte App-Version samt Build aus dem Bundle angezeigt.
+- Falls Farbe oder Herstellerdaten fehlen: manuelle Farbfelder, eigener Farbton und HEX-Wert; fehlende Hersteller-/Material-/Produkt-/Gewichts-/Durchmesser-/Dichteangaben einzeln ergänzen. Unbekannte Produkte bleiben lokale Entwürfe. Bestehende Produkte werden nicht umgefärbt; exakte passende bekannte Varianten werden vorgeschlagen.
+- Mit freigegebener V4-Serverfähigkeit: vollständig manuell bestätigte neue Produktdaten und eine echte neue versiegelte Rolle werden atomar angelegt. Bei Katalogkonflikt erneut prüfen; unklare Antworten behalten exakt dieselbe Vorgangs-ID. Ohne V4 bleibt der Entwurf lokal.
+- A4-Rundetikett mit dezent petrolfarbigem Ring, gebogenem FILAMENTLAGER-Schriftzug und kleinem Spulensymbol. QR bleibt schwarz/weiß, vier Module Ruhezone, unveränderte 40-mm-Positionen und vollständige HC/RP-ID.

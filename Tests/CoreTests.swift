@@ -472,3 +472,65 @@ extension CoreTests {
         XCTAssertEqual(NDEFPolicy.decide(access:.readWrite,evidence:.verifiedZeroLength,writeRequested:true,rewriteMatching:true),.refuse)
     }
 }
+
+
+extension CoreTests {
+    func testHumanDraftColorAndMissingFacts() throws {
+        let ep="https://filament.example.lan"
+        let oldJSON=#"{"draftID":"11111111-2222-4333-8444-555555555555","origin":"https://filament.example.lan","serverID":null,"code":"","name":"","material":"PLA","labelNet":"1000","serial":"","location":""}"#
+        let old=try JSONDecoder().decode(EnrollmentDraft.self,from:Data(oldJSON.utf8))
+        XCTAssertNil(old.color);XCTAssertTrue(old.missingFacts.contains(.vendor));XCTAssertTrue(old.missingFacts.contains(.color))
+        XCTAssertFalse(old.missingFacts.contains(.material));XCTAssertFalse(old.missingFacts.contains(.weight))
+        let red=try XCTUnwrap(EnrollmentDraftColor.swatches.first(where:{$0.name=="Rot"}))
+        XCTAssertFalse(red.exactHex);XCTAssertFalse(red.matchesExact(FilamentColor.read(single:red.hex,multi:nil)))
+        let exact=try XCTUnwrap(EnrollmentDraftColor.custom(name:"Red",hex:"#d32f2f",exact:true))
+        XCTAssertEqual(exact.hex,"D32F2F");XCTAssertTrue(exact.matchesExact(FilamentColor.read(single:"D32F2FFF",multi:nil)))
+        XCTAssertFalse(exact.matchesExact(FilamentColor.read(single:nil,multi:"D32F2F,FFFFFF")))
+        XCTAssertNil(EnrollmentDraftColor.custom(name:"Rot",hex:"garbage",exact:true))
+        XCTAssertNil(EnrollmentDraftColor.custom(name:"Rot",hex:"D32F2F80",exact:true))
+        var draft=EnrollmentDraft(origin:ep,serverID:nil,name:"PLA Red",material:"PLA",labelNet:"1000",vendor:"Fixture",color:red,diameterText:"1,75",densityText:"1.24")
+        XCTAssertTrue(draft.missingFacts.isEmpty)
+        draft.densityText="unbekannt";XCTAssertTrue(draft.missingFacts.contains(.density))
+        let roundTrip=try JSONDecoder().decode(EnrollmentDraft.self,from:JSONEncoder().encode(draft));XCTAssertEqual(roundTrip,draft)
+    }
+}
+
+
+extension CoreTests {
+    func testRound40LabelArtGeometry() {
+        let q=BatchLabelPolicy.qrSizeMM,l=BatchLabelPolicy.qrLeftMM,t=BatchLabelPolicy.qrTopMM
+        for x in [l,l+q] {for y in [t,t+q]{XCTAssertLessThan(hypot(x-20,y-20),20-BatchLabelPolicy.ringInsetMM)}}
+        let lowestHeading=20-cos(BatchLabelPolicy.headingHalfArc)*BatchLabelPolicy.headingRadiusMM+1.2
+        XCTAssertLessThan(lowestHeading,t)
+        XCTAssertEqual(BatchLabelPolicy.quietModules,4)
+        let hc="HC-ABCDEF0123456789",rp="RP-0123456789ABCDEF0123456789ABCDEF"
+        XCTAssertEqual(BatchLabelPolicy.labelIDLines(hc).joined(),hc);XCTAssertEqual(BatchLabelPolicy.labelIDLines(rp).joined(),rp)
+        XCTAssertEqual(BatchLabelPolicy.position(0)?.x,16);XCTAssertEqual(BatchLabelPolicy.position(0)?.y,13.5)
+        XCTAssertEqual(BatchLabelPolicy.position(23)?.x,154);XCTAssertEqual(BatchLabelPolicy.position(23)?.y,243.5)
+    }
+}
+
+
+extension CoreTests {
+    func testV4AtomicNewProductContractAndPendingRecovery() throws {
+        let server="11111111-2222-4333-8444-555555555555",host="https://filament.example.lan"
+        let raw:[String:Any]=["schema":"mobile-inventory-edit-v1","server_id":server,"catalog_identity":String(repeating:"a",count:64),"capability":"confirmed-new-product-v1"]
+        let pf=try JSONDecoder().decode(NewProductPreflight.self,from:JSONSerialization.data(withJSONObject:raw))
+        let red=try XCTUnwrap(EnrollmentDraftColor.custom(name:"Red",hex:"ff0000",exact:false))
+        var draft=EnrollmentDraft(origin:host,serverID:server,code:"X-123",name:"Red PLA",material:"PLA",labelNet:"1000",serial:"SER-1",location:"Regal",form:.spool,vendor:"Fixture",color:red,diameterText:"1.75",densityText:"1.24")
+        XCTAssertNil(NewProductOperation.make(preflight:pf,draft:draft,productConfirmed:false,physicalConfirmed:true,createVendor:true))
+        XCTAssertNil(NewProductOperation.make(preflight:pf,draft:draft,productConfirmed:true,physicalConfirmed:false,createVendor:true))
+        let op=try XCTUnwrap(NewProductOperation.make(preflight:pf,draft:draft,productConfirmed:true,physicalConfirmed:true,createVendor:true))
+        draft.densityText="31";XCTAssertNil(NewProductOperation.make(preflight:pf,draft:draft,productConfirmed:true,physicalConfirmed:true,createVendor:true))
+        draft.densityText="1.24";draft.color=nil;XCTAssertNil(NewProductOperation.make(preflight:pf,draft:draft,productConfirmed:true,physicalConfirmed:true,createVendor:true))
+        let ep=try XCTUnwrap(ServerEndpoint(host));let body=try XCTUnwrap(JSONSerialization.jsonObject(with:XCTUnwrap(op.request(endpoint:ep).httpBody)) as? [String:Any])
+        XCTAssertEqual(Set(body.keys),Set(["operation_id","server_id","catalog_identity","confirmed_new_physical","confirmed_product_facts","confirmed_create_vendor","vendor","name","material","color_hex","diameter","density","confirmed_label_net_grams","form","article_number","manufacturer_serial","location"]))
+        XCTAssertEqual(body["color_hex"] as? String,"FF0000")
+        let r:[String:Any]=["status":"APPLIED","operation_id":op.operationID,"server_id":server,"product_id":8,"vendor_id":2,"spool_id":17,"row_identity":String(repeating:"b",count:64),"spool_reference":"HL-000017","form":"spool","initial_weight":1000,"remaining_weight":1000,"replayed":false]
+        let receipt=try JSONDecoder().decode(NewProductReceipt.self,from:JSONSerialization.data(withJSONObject:r));XCTAssertTrue(receipt.matches(op))
+        let pending=PendingNewProduct(origin:host,draftID:draft.draftID,operation:op,status:.uncertain,message:nil)
+        var disk=OfflineData();disk.newProductEdits=[pending]
+        let restored=try JSONDecoder().decode(OfflineData.self,from:JSONEncoder().encode(disk));XCTAssertEqual(restored.newProductEdits?.first?.operation,op)
+        XCTAssertTrue(restored.replayable(origin:host,serverID:server).isEmpty)
+    }
+}
