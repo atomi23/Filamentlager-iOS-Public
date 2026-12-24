@@ -56,3 +56,29 @@ Neue Artikel: Foto-OCR und Barcode liefern weiterhin überprüfbare Vorschläge.
 - Separate, frische serverseitige Verbrauchsschätzung für vollständig beobachtete Ein-Kopf-Drucke; nicht gemessen und keine Mehrkopf-Zusage.
 
 Die Entwicklungsprüfung auf Windows beinhaltet Projektgenerator und statische Regeln. Swift/Xcode und echtes iPhone-NFC müssen separat geprüft werden. Keine Live-POST-Tests.
+### 0.1.5 (Build 6)
+
+- Separat antippbare Aktionen in Bestands- und Trägerlisten. In Spulendetails bleibt die Bearbeitungsmaske erhalten, während eine einzelne NFC-/QR-Aktion geöffnet ist.
+- Scannen → NFC & Etikett erstellen: bekannte Rolle auswählen oder ihren Rollen-QR scannen; nur freigegebene Aktionen sichtbar bzw. aktiv. Keine automatische Etikettausgabe.
+- Verifizierte HC-URI als QR zum Teilen und Drucken und identische permanente NFC-URI. Refill-Packungen bleiben RP-QR ohne NFC. Eigene leere NFC-Aufkleber nur nach ausdrücklicher Bestätigung und aktuellem Serverabgleich.
+
+### 0.1.6 (Build 7)
+
+- HC-Einrichtung in drei Schritten: ID reservieren, eigenen NFC prüfen/beschreiben, dauerhaft auf echte Rolle kleben und erneut lesen/aktivieren. Bei Außenfolie später abschließen; Reservierung bleibt serverseitig erhalten. Exakt vorhandene HC-URI ist eine erfolgreiche Prüfung ohne erneutes Schreiben. Andere Inhalte bleiben geschützt.
+- Native A4-Rundetiketten 40 mm (4×6, links 16 mm, oben 13,5 mm, Raster 46 mm). Automatisch neue gültige HC/RP-Etiketten sammeln; Teilbogen ausdrücklich bestätigen. Teilen/Speichern als PDF oder AirPrint bei 100 % Originalgröße, keine automatische Druckauslösung. Erfolgreichen physischen Ausdruck ausdrücklich lokal bestätigen; Druckstatus pro Server-ID auf diesem iPhone; optionaler Nachdruck.
+
+- Mit freigegebener Pool-API: 24 freie HC-IDs einmalig serverseitig reservieren und vordrucken, erst dann einen exakten aufgeklebten HC-QR mit einer bekannten physischen Rolle verbinden. Ausschließlich ausdrückliche Zuordnung/Bestätigung, danach noch inaktiv. Optional eigener NFC oder exakter Kamera-Scan des aufgeklebten HC-QR, tatsächliches serverseitiges Aktivierungslimit beachten. Geschützte Originaltags niemals überschreiben. Ersatzsticker behält dieselbe HC-ID; alten Sticker entfernen.
+- Nach Aktivierung eigener HC direkt einen verfügbaren WonderMaker-Kopf auswählen und die genaue physische Rolle auf zentralem Server bestätigen. Bambu AMS und externe Zufuhr sind keine freigegebenen Schreibziele. Lagerort-Vorschläge und eigener Freitext speichern nur per bereits vorhandenem CAS-Feldschutz.
+
+### 0.1.7 (Build 8)
+
+- Unter Server wird die tatsächlich installierte App-Version samt Build aus dem Bundle angezeigt.
+- Falls Farbe oder Herstellerdaten fehlen: manuelle Farbfelder, eigener Farbton und HEX-Wert; fehlende Hersteller-/Material-/Produkt-/Gewichts-/Durchmesser-/Dichteangaben einzeln ergänzen. Unbekannte Produkte bleiben lokale Entwürfe. Bestehende Produkte werden nicht umgefärbt; exakte passende bekannte Varianten werden vorgeschlagen.
+- Mit freigegebener V4-Serverfähigkeit: vollständig manuell bestätigte neue Produktdaten und eine echte neue versiegelte Rolle werden atomar angelegt. Bei Katalogkonflikt erneut prüfen; unklare Antworten behalten exakt dieselbe Vorgangs-ID. Ohne V4 bleibt der Entwurf lokal.
+- A4-Rundetikett mit dezent petrolfarbigem Ring, gebogenem FILAMENTLAGER-Schriftzug und kleinem Spulensymbol. QR bleibt schwarz/weiß, vier Module Ruhezone, unveränderte 40-mm-Positionen und vollständige HC/RP-ID.
+
+### 0.1.8 (Build 9)
+
+- Startseite mit vier großen Alltagsaktionen: Neue Rolle aufnehmen, Rolle zuweisen/umsetzen, Etiketten drucken, Rolle scannen/anzeigen. Bestand, Drucker und Server bleiben eigene Tabs.
+- Geführte Rollenort-Zuordnung: exakten HL/HC QR oder NFC lesen, freier HC nur per exaktem Kamerascan einer bestehenden/neuen Rolle ausdrücklich zuordnen und physisch bestätigen; aktive Rollen gehen direkt zur Ortswahl. In einem Workflow statt doppelter Zuweisungsdialoge; für Umsetzung erst bisherigen exakt bestätigten Platz freigeben, danach neuen Kopf auswählen und physisch bestätigen. Nur freigegebene WonderMaker-Köpfe; Bambu AMS und externe Zufuhr beobachtet/geschützt. Lagerort nur über bestehendes freigegebenes CAS-Feld.
+- Falls Rolle nicht im Bestand: prominente Foto-/manuelle Erfassung aus dem freien HC-QR; V4-Produktanlage nach vollständiger Bestätigung, sonst lokaler Entwurf. Die exakt neu zurückgelesene HL-Rolle wird vorausgewählt und steht vor der Bestandsliste. Keine Änderung der permanenten Etiketten oder Pool-IDs.
