@@ -593,8 +593,9 @@ struct MainView: View {
     var body: some View {
         onlineRetryDialog
     }
-    private var onlineRetryDialog:some View {
-        dialogView.confirmationDialog("Originalen Online-Vorgang erneut prüfen?",isPresented:$confirmOnlineRetry,titleVisibility:.visible){
+    private var onlineRetryDialog:AnyView {
+        AnyView(
+        AnyView(dialogView).confirmationDialog("Originalen Online-Vorgang erneut prüfen?",isPresented:$confirmOnlineRetry,titleVisibility:.visible){
             Button("Gleichen Vorgang senden"){
                 let prod=productRetry;let car=carrierRetry;let ref=refillRetry;let enroll=enrollmentRetry;productRetry=nil;carrierRetry=nil;refillRetry=nil;enrollmentRetry=nil
                 if let prod=prod{Task{await model.retryProduct(prod)}}
@@ -604,6 +605,7 @@ struct MainView: View {
             }
             Button("Abbrechen",role:.cancel){productRetry=nil;carrierRetry=nil;refillRetry=nil;enrollmentRetry=nil}
         }message:{Text("Nur bestätigen, wenn die ursprüngliche Produktänderung bzw. der physische Zustand weiterhin zutrifft. Exakt dieselbe Vorgangs-ID; kein neuer Vorgang.")}
+        )
     }
 
     private var tabs: some View {
@@ -615,8 +617,9 @@ struct MainView: View {
         }
     }
 
-    private var sheetView: some View {
-        tabs
+    private var sheetView: AnyView {
+        AnyView(
+        AnyView(tabs)
             .sheet(isPresented: $camera, onDismiss: cameraDismissed) {
                 CodeScanner { code in
                     handleScanned(code, deferPairing: true, configOnly: selectedTab == 3)
@@ -624,24 +627,32 @@ struct MainView: View {
                 }
             }
             .sheet(item: $pairingSheet) { profile in pairingView(profile) }
+        )
     }
-    private var editorSheetView:some View {
-        sheetView
+    private var editorSheetView:AnyView {
+        AnyView(
+        AnyView(sheetView)
             .sheet(item: $slotEditor) { input in NativeSlotEditor(model: model, input: input) }
             .sheet(item:$mobileEditor){input in NativeMobileEditor(model:model,input:input)}
             .sheet(item:$carrierSetup){input in NativeCarrierSetup(model:model,nfc:nfc,input:input)}
+        )
     }
 
-    private var refillSheetView:some View {
-        editorSheetView
+    private var refillSheetView:AnyView {
+        AnyView(
+        AnyView(editorSheetView)
             .sheet(item:$packSetup){input in NativePackSetup(model:model,input:input)}
             .sheet(item:$refillSetup){input in NativeRefillWorkflow(model:model,nfc:nfc,input:input)}
+        )
     }
-    private var enrollmentSheetView:some View {
-        refillSheetView.sheet(item:$enrollmentInput){input in NativeEnrollmentEditor(model:model,input:input)}
+    private var enrollmentSheetView:AnyView {
+        AnyView(
+        AnyView(refillSheetView).sheet(item:$enrollmentInput){input in NativeEnrollmentEditor(model:model,input:input)}
+        )
     }
-    private var basicObservedView: some View {
-        enrollmentSheetView
+    private var basicObservedView: AnyView {
+        AnyView(
+        AnyView(enrollmentSheetView)
             .task {
                 if model.endpoint == nil { selectedTab = 3 }
                 await model.refresh()
@@ -650,10 +661,12 @@ struct MainView: View {
                 if carrierSetup == nil && refillSetup == nil { selectedTab = 1; handleScanned(value) }
             }
             .onChange(of: photo, perform: photoChanged)
+        )
     }
 
-    private var observedView:some View {
-        basicObservedView
+    private var observedView:AnyView {
+        AnyView(
+        AnyView(basicObservedView)
             .onChange(of:scenePhase){phase in
                 model.setForeground(phase == .active)
                 if phase == .active {Task{await model.autoRefreshIfNeeded()}}
@@ -665,10 +678,12 @@ struct MainView: View {
                 if !connected{model.markStale();nfc.cancel()}
             }
             .onReceive(syncClock){_ in if scenePhase == .active{Task{await model.autoRefreshIfNeeded()}}}
+        )
     }
 
-    private var dialogView: some View {
-        observedView
+    private var dialogView: AnyView {
+        AnyView(
+        AnyView(observedView)
             .confirmationDialog("Vorgemerkte Änderung verwerfen?",isPresented:$confirmDiscard,titleVisibility:.visible){
                 Button("Änderung verwerfen",role:.destructive){if let job=discardJob{model.discardEdit(job)};discardJob=nil}
                 Button("Abbrechen",role:.cancel){discardJob=nil}
@@ -685,6 +700,7 @@ struct MainView: View {
             } message: {
                 Text("Nur eigene leere Aufkleber, keine Bambu-Originaltags. Diese Träger-ID bleibt bestehen, auch wenn das Filament gewechselt wird.")
             }
+        )
     }
 
     private var filteredStock: [Spool] {

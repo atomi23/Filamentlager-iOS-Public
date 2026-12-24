@@ -37,13 +37,7 @@ struct NativeEnrollmentEditor:View {
                 productChoices
                 if let product=product{productSection(product);physicalSection(product)}
                 else{Text("Neue oder unklare Produkte werden nicht automatisch angelegt. Du kannst einen lokalen Entwurf speichern und später ein tatsächlich passendes vorhandenes Produkt auswählen.").font(.caption)}
-                Section("Lokaler Entwurf"){
-                    Button("Entwurf lokal speichern"){
-                        if model.saveEnrollmentDraft(draft){dismiss()}else{note="Entwurf konnte nicht sicher gespeichert werden."}
-                    }
-                    if !note.isEmpty{Text(note).font(.caption)}
-                    if !model.mobileStatus.isEmpty{Text(model.mobileStatus).font(.caption)}
-                }
+                draftSection
             }
             .navigationTitle("Neue physische Rolle")
             .toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){dismiss()}.disabled(saving)}}
@@ -54,6 +48,15 @@ struct NativeEnrollmentEditor:View {
             else{choices=model.enrollmentChoices(query:draft.name)}
         }
         .interactiveDismissDisabled(saving)
+    }
+    private var draftSection:some View {
+                Section("Lokaler Entwurf"){
+                    Button("Entwurf lokal speichern"){
+                        if model.saveEnrollmentDraft(draft){dismiss()}else{note="Entwurf konnte nicht sicher gespeichert werden."}
+                    }
+                    if !note.isEmpty{Text(note).font(.caption)}
+                    if !model.mobileStatus.isEmpty{Text(model.mobileStatus).font(.caption)}
+                }
     }
     private var labelSection:some View {
         Section("1 · Aufdruck / Produkt suchen") {
