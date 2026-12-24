@@ -69,7 +69,7 @@ import Combine
                 await refresh()
                 if let state=slots,lastSync != nil,job.operation.readback(state,expectedSpool:job.spoolID) {
                     persistPending(nil,host:job.origin)
-                    mutationStatus="Zentral gespeichert und geprüft. Drucker-/Verbrauchssynchronisierung unverändert AUS."
+                    mutationStatus="Zentral gespeichert und geprüft. "+state.writerDisplay.text+" · Druckerlaufzeit ungeprüft · Verbrauch AUS."
                 } else {
                     mutationStatus="Server hat den Vorgang bestätigt, aber der aktuelle Bestand ist nicht eindeutig. Bitte denselben Vorgang nach Aktualisierung prüfen."
                 }
@@ -339,7 +339,8 @@ struct MainView: View {
             if !model.mutationStatus.isEmpty { Text(model.mutationStatus).font(.caption) }
             if let pending = model.pending { pendingOperationRows(pending) }
             if let state = model.slots {
-                Text("Native-Sync: " + (state.nativeSync ?? "?") + " · Verbrauch: " + (state.usageSync ?? "?")).font(.caption)
+                Text(state.writerDisplay.text).font(.caption)
+                Text("Druckerlaufzeit ungeprüft · Verbrauch: " + (state.usageSync ?? "?")).font(.caption)
                 ForEach(state.slots) { slot in printerSlotRow(slot) }
             } else {
                 Text("Keine bestätigten Daten")
@@ -362,6 +363,11 @@ struct MainView: View {
             Text(slot.status ?? "Unbekannt").font(.caption)
             if let id = slot.spoolID {
                 Text(model.stock.first { $0.id == id }?.title ?? "#\(id)")
+                if let projection=slot.nativeDBProjectionStatus ?? model.slots?.rows?.first(where:{$0.id==id})?.nativeDBProjectionStatus {
+                    if projection=="VERIFIED"{Text("Spoolman-Datenbank: Zuordnung verifiziert").font(.caption)}
+                    else if projection=="ASSIGN_PENDING"{Text("Spoolman-Datenbank: Zuordnung ausstehend").font(.caption)}
+                    else if projection=="RELEASE_PENDING"{Text("Spoolman-Datenbank: Freigabe ausstehend").font(.caption)}
+                }
             }
             if slot.protected == true { Text("Original geschützt").font(.caption) }
             if let input = model.openEditor(slot) {

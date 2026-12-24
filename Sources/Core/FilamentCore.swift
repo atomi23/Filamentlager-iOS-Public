@@ -94,6 +94,7 @@ public struct Slot: Decodable, Identifiable {
     public let spoolID: Int?
     public let protected: Bool?
     public let nativeProjectionStatus: String?
+    public let nativeDBProjectionStatus:String?
     public var id: String { "\(printerID)-\(slot)" }
     public var display: String {
         if printerID == 1, let tool = Int(slot.dropFirst()), slot.hasPrefix("T") { return "WonderMaker · Kopf \(tool + 1)" }
@@ -101,7 +102,7 @@ public struct Slot: Decodable, Identifiable {
     }
     enum CodingKeys: String,CodingKey {
         case slot,status,protected
-        case printerID = "printer_id",spoolID = "spool_id",nativeProjectionStatus = "native_projection_status"
+        case printerID = "printer_id",spoolID = "spool_id",nativeProjectionStatus = "native_projection_status",nativeDBProjectionStatus="native_db_projection_status"
     }
 }
 public struct SlotState: Decodable {
@@ -114,10 +115,12 @@ public struct SlotState: Decodable {
     public let authority:String?
     public let fixture:Bool?
     public let rows:[SlotRow]?
+    public let nativeWriter:NativeWriterState?
+    public var writerDisplay:NativeWriterDisplay {NativeWriterDisplay.from(nativeWriter,legacy:nativeSync,revision:revision)}
     public var canSave:Bool {
         authority=="MANUAL_UI_ONLY" && fixture == false && nativeSync=="OFF" && usageSync=="OFF" && errors == [] && rows != nil && snapshotToken?.range(of:#"^[a-f0-9]{64}$"#,options:.regularExpression) != nil
     }
-    enum CodingKeys: String,CodingKey { case revision,slots,errors,authority,fixture,rows; case snapshotToken = "snapshot_token"; case nativeSync = "native_sync",usageSync = "usage_sync" }
+    enum CodingKeys: String,CodingKey { case revision,slots,errors,authority,fixture,rows; case snapshotToken = "snapshot_token"; case nativeSync = "native_sync",usageSync = "usage_sync",nativeWriter="native_writer" }
 }
 public struct CarrierLabel: Decodable {
     public let url: String?
@@ -311,9 +314,10 @@ public struct SlotRow: Decodable,Identifiable {
     public let carrierID:String?
     public let carrierActive:Bool?
     public let carrierAssignBlocked:Bool?
+    public let nativeDBProjectionStatus:String?
     enum CodingKeys:String,CodingKey {
         case id,archived
-        case hlID="hl_id",rfidProtected="rfid_protected",possiblyDeviceLocation="possibly_device_location",nativePrinterID="native_printer_id",localManualSlot="local_manual_slot",packageForm="package_form",carrierID="carrier_id",carrierActive="carrier_active",carrierAssignBlocked="carrier_assign_blocked"
+        case hlID="hl_id",rfidProtected="rfid_protected",possiblyDeviceLocation="possibly_device_location",nativePrinterID="native_printer_id",localManualSlot="local_manual_slot",packageForm="package_form",carrierID="carrier_id",carrierActive="carrier_active",carrierAssignBlocked="carrier_assign_blocked",nativeDBProjectionStatus="native_db_projection_status"
     }
     public var eligible:Bool { !archived && !rfidProtected && !possiblyDeviceLocation && nativePrinterID == nil }
     public var reference:String { if let c=carrierID,carrierActive==true {return c};return hlID }
@@ -427,5 +431,58 @@ public struct ServerPairing: Equatable,Identifiable {
                   scalar.properties.generalCategory != .paragraphSeparator
               }) else{return nil}
         return ServerPairing(origin:ep.origin.absoluteString,name:name)
+    }
+}
+
+public enum NDEFTagAccess:Equatable { case readWrite, readOnly, unsupported }
+public enum NDEFReadEvidence:Equatable { case standardEmpty, verifiedZeroLength, matchingURI, otherContent, unreadable }
+public enum NDEFAction: Equatable { case emptyWritable, emptyReadOnly, readContent, alreadyCorrect, writeBlank, refuse }
+public enum NDEFPolicy {
+    // The device-specific adapter alone may supply verifiedZeroLength after a typed Core NFC error.
+    public static func decide(access:NDEFTagAccess,evidence:NDEFReadEvidence,writeRequested:Bool)->NDEFAction {
+        guard access != .unsupported else{return .refuse}
+        switch evidence {
+        case .unreadable:return .refuse
+        case .standardEmpty,.verifiedZeroLength:
+            if writeRequested{return access == .readWrite ? .writeBlank:.refuse}
+            return access == .readWrite ? .emptyWritable:.emptyReadOnly
+        case .matchingURI:return writeRequested ? .alreadyCorrect:.readContent
+        case .otherContent:return writeRequested ? .refuse:.readContent
+        }
+    }
+}
+
+public struct NativeWriterState:Decodable {
+    public let status:String?
+    public let nativeWrite:String?
+    public let reason:String?
+    public let pendingRelease:[Int]?
+    public let pendingAssign:[Int]?
+    public let observedRevision:Int?
+    public let legacyNativeSyncField:String?
+    enum CodingKeys:String,CodingKey {
+        case status,reason; case nativeWrite="native_write",pendingRelease="pending_release",pendingAssign="pending_assign",observedRevision="observed_revision",legacyNativeSyncField="legacy_native_sync_field"
+    }
+}
+public enum NativeWriterDisplay:Equatable {
+    case active,pending(assign:Int,release:Int),hold,off,unknown
+    public var text:String {
+        switch self {
+        case .active:return "Spoolman-Datenbank-Synchronisierung AKTIV"
+        case .pending(let assign,let release):if assign==0 && release==0{return "Spoolman-Datenbank: Revisionsabgleich ausstehend"};return "Spoolman-Datenbank: \(assign) Zuordnung(en), \(release) Freigabe(n) ausstehend"
+        case .hold:return "Spoolman-Datenbank: HOLD – keine verifizierte Synchronisierung"
+        case .off:return "Native Spoolman-Synchronisierung AUS"
+        case .unknown:return "Spoolman-Datenbank: Status unbekannt"
+        }
+    }
+    public static func from(_ writer:NativeWriterState?,legacy:String?,revision:Int)->NativeWriterDisplay {
+        guard let w=writer else{return legacy=="OFF" ? .off:.unknown}
+        if w.status=="HOLD" || w.nativeWrite=="HOLD"{return .hold}
+        if w.status=="OFF" && w.nativeWrite=="OFF"{return .off}
+        guard w.status=="ACTIVE_DB_BOUNDARY",w.nativeWrite=="ACTIVE_SQLITE_CAS",w.reason=="VERIFIED_EXCLUSIVE_SQLITE_TRIGGER_BOUNDARY",
+              w.legacyNativeSyncField=="OFF_LEGACY_TRANSPORT_ONLY",let observed=w.observedRevision,observed>=0,observed<=revision,
+              let assign=w.pendingAssign,let release=w.pendingRelease,assign.allSatisfy({$0>0}),release.allSatisfy({$0>0}),
+              Set(assign).count==assign.count,Set(release).count==release.count,Set(assign).isDisjoint(with:Set(release)) else{return .unknown}
+        return assign.isEmpty && release.isEmpty && observed==revision ? .active:.pending(assign:assign.count,release:release.count)
     }
 }

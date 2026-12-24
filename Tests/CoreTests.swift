@@ -83,3 +83,36 @@ extension CoreTests {
         ] { XCTAssertNil(ServerPairing.parse(payload), "Reject invalid QR: \(payload)") }
     }
 }
+
+extension CoreTests {
+    func testBlankNDEFPolicy() {
+        for evidence in [NDEFReadEvidence.standardEmpty,.verifiedZeroLength] {
+            XCTAssertEqual(NDEFPolicy.decide(access:.readWrite,evidence:evidence,writeRequested:true),.writeBlank)
+            XCTAssertEqual(NDEFPolicy.decide(access:.readWrite,evidence:evidence,writeRequested:false),.emptyWritable)
+            XCTAssertEqual(NDEFPolicy.decide(access:.readOnly,evidence:evidence,writeRequested:false),.emptyReadOnly)
+            XCTAssertEqual(NDEFPolicy.decide(access:.readOnly,evidence:evidence,writeRequested:true),.refuse)
+            XCTAssertEqual(NDEFPolicy.decide(access:.unsupported,evidence:evidence,writeRequested:true),.refuse)
+        }
+        XCTAssertEqual(NDEFPolicy.decide(access:.readWrite,evidence:.unreadable,writeRequested:true),.refuse)
+        XCTAssertEqual(NDEFPolicy.decide(access:.readWrite,evidence:.unreadable,writeRequested:false),.refuse)
+        XCTAssertEqual(NDEFPolicy.decide(access:.readWrite,evidence:.otherContent,writeRequested:true),.refuse)
+        XCTAssertEqual(NDEFPolicy.decide(access:.readWrite,evidence:.otherContent,writeRequested:false),.readContent)
+        XCTAssertEqual(NDEFPolicy.decide(access:.readOnly,evidence:.matchingURI,writeRequested:true),.alreadyCorrect)
+    }
+    func testNativeWriterDisplayCompatibility() throws {
+        func state(_ writer:String)->SlotState {
+            let base=#"{"revision":7,"slots":[],"rows":[],"native_sync":"OFF","usage_sync":"OFF","fixture":false,"authority":"MANUAL_UI_ONLY","snapshot_token":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","errors":[]"#
+            return try! JSONDecoder().decode(SlotState.self,from:Data((base+writer+"}").utf8))
+        }
+        let legacy=state("")
+        XCTAssertEqual(legacy.writerDisplay,.off);XCTAssertTrue(legacy.canSave)
+        let active=state(#","native_writer":{"status":"ACTIVE_DB_BOUNDARY","native_write":"ACTIVE_SQLITE_CAS","reason":"VERIFIED_EXCLUSIVE_SQLITE_TRIGGER_BOUNDARY","pending_release":[],"pending_assign":[],"observed_revision":7,"legacy_native_sync_field":"OFF_LEGACY_TRANSPORT_ONLY"}"#)
+        XCTAssertEqual(active.writerDisplay,.active);XCTAssertTrue(active.canSave)
+        let pending=state(#","native_writer":{"status":"ACTIVE_DB_BOUNDARY","native_write":"ACTIVE_SQLITE_CAS","reason":"VERIFIED_EXCLUSIVE_SQLITE_TRIGGER_BOUNDARY","pending_release":[],"pending_assign":[3],"observed_revision":7,"legacy_native_sync_field":"OFF_LEGACY_TRANSPORT_ONLY"}"#)
+        XCTAssertEqual(pending.writerDisplay,.pending(assign:1,release:0))
+        let hold=state(#","native_writer":{"status":"HOLD","native_write":"HOLD","reason":"UNKNOWN","pending_release":[],"pending_assign":[]}"#)
+        XCTAssertEqual(hold.writerDisplay,.hold)
+        let invalid=state(#","native_writer":{"status":"ACTIVE_DB_BOUNDARY","native_write":"ACTIVE_SQLITE_CAS","reason":"GUESS","pending_release":[],"pending_assign":[],"observed_revision":7,"legacy_native_sync_field":"OFF_LEGACY_TRANSPORT_ONLY"}"#)
+        XCTAssertEqual(invalid.writerDisplay,.unknown)
+    }
+}
