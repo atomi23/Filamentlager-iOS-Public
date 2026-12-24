@@ -93,3 +93,8 @@ Die Entwicklungsprüfung auf Windows beinhaltet Projektgenerator und statische R
 Geführter Abschluss nach Rollenaufnahme: vorhandene HC-ID beibehalten, physisches Anbringen, optional NFC schreiben oder QR prüfen, Aktivierung erst nach exaktem Readback, Zielort einzeln bestätigen. Zentraler Erfolg erst nach Server-Readback; Bambu weiterhin beobachtet/geschützt.
 
 Rollen-Info: direkt aus Startseite NFC/QR lesen; HC/HL/RP-Status, Farbe, Hersteller, Material, Restgewicht (mit Quelle) und Standort nur anzeigen, kein Schreib-/Zuordnungsvorgang.
+
+### 0.1.11 (Build 12)
+Original-Bambu-Rollen: vorhandene geschützte HL-Füllung per QR und optional eigenem ablösbaren NFC kennzeichnen. Separater geführter Ablauf mit echtem QR-/NFC-Readback und manuellem AMS-Test; Original-RFID niemals beschreiben, keine HC-ID oder Serveränderung. QR ist füllungsspezifisch und bei Filamentwechsel zu entfernen.
+
+Bestand prüfen: getrennte serverseitige Sicht auf bestätigte und zu prüfende vorhandene Rollen; physische Identität explizit bestätigen, unveränderte HL-/Bestands-/Eigentumsdaten, keine automatische Neuanlage. System-/Hell-/Dunkel-Design und native Vektor-Silhouetten, Menü mit Über/Server.

@@ -640,3 +640,47 @@ extension CoreTests {
         XCTAssertTrue(RollInfoPolicy.weightDescription(stock[0]).contains("Geschätzter Rest"));XCTAssertTrue(RollInfoPolicy.weightDescription(stock[1]).contains("unbekannt"))
     }
 }
+
+
+extension CoreTests {
+    func testProtectedOriginalBambuAliasIsOnlyExistingHL() throws {
+        let ep=try XCTUnwrap(ServerEndpoint("https://filament.example.lan"))
+        let stock=try JSONDecoder().decode([Spool].self,from:Data(#"[{"id":42,"archived":false,"filament":{"name":"Fixture PLA","vendor":{"name":"Bambu Lab"}}}]"#.utf8))
+        var row:[String:Any]=["id":42,"hl_id":"HL-000042","archived":false,"rfid_protected":true,"native_bambu_tagged":true,"possibly_device_location":true,"native_printer_id":2,"local_manual_slot":NSNull()]
+        var payload:[String:Any]=["revision":2,"fixture":false,"errors":[],"rows":[row],"slots":[["printer_id":2,"slot":"A2","status":"OBSERVED","spool_id":42,"protected":true]]]
+        func state()throws->SlotState {try JSONDecoder().decode(SlotState.self,from:JSONSerialization.data(withJSONObject:payload))}
+        let label=try XCTUnwrap(BambuAliasPolicy.label(endpoint:ep,stock:stock,state:state(),spoolID:42,fresh:true))
+        XCTAssertEqual(label.id,"HL-000042");XCTAssertEqual(label.kind,"HL");XCTAssertEqual(label.url.absoluteString,"https://filament.example.lan/spool/show/42")
+        XCTAssertEqual(ep.classify(label.url.absoluteString),.spool(42));XCTAssertTrue(BambuAliasPolicy.exactReadback(label.url.absoluteString,label:label,current:label))
+        XCTAssertFalse(BambuAliasPolicy.exactReadback("HL-000042",label:label,current:label));XCTAssertFalse(BambuAliasPolicy.exactReadback("https://other.example.lan/spool/show/42",label:label,current:label));XCTAssertFalse(BambuAliasPolicy.exactReadback(label.url.absoluteString,label:label,current:nil))
+        XCTAssertNil(BambuAliasPolicy.label(endpoint:ep,stock:stock,state:try state(),spoolID:42,fresh:false))
+        row["rfid_protected"]=false;payload["rows"]=[row];XCTAssertNil(BambuAliasPolicy.label(endpoint:ep,stock:stock,state:try state(),spoolID:42,fresh:true))
+        row["rfid_protected"]=true;row["carrier_id"]="HC-ABCDEF0123456789";payload["rows"]=[row];XCTAssertNil(BambuAliasPolicy.label(endpoint:ep,stock:stock,state:try state(),spoolID:42,fresh:true))
+        row.removeValue(forKey:"carrier_id");row["native_bambu_tagged"]=false;payload["rows"]=[row];payload["slots"]=[];XCTAssertNil(BambuAliasPolicy.label(endpoint:ep,stock:stock,state:try state(),spoolID:42,fresh:true));XCTAssertNotNil(BambuAliasPolicy.label(endpoint:ep,stock:stock,state:try state(),spoolID:42,fresh:true,reviewConfirmed:true));payload["errors"]=["fixture conflict"];XCTAssertNil(BambuAliasPolicy.label(endpoint:ep,stock:stock,state:try state(),spoolID:42,fresh:true))
+        XCTAssertEqual(NDEFPolicy.decide(access:.readWrite,evidence:.verifiedZeroLength,writeRequested:true,rewriteMatching:false),.writeBlank)
+        XCTAssertEqual(NDEFPolicy.decide(access:.readWrite,evidence:.otherContent,writeRequested:true,rewriteMatching:false),.refuse)
+        XCTAssertEqual(NDEFPolicy.decide(access:.readWrite,evidence:.matchingURI,writeRequested:true,rewriteMatching:false),.alreadyCorrect)
+    }
+}
+
+
+extension CoreTests {
+    func testInventoryReviewExactExistingRoleOnlyAndDurablePending() throws {
+        let server="11111111-2222-4333-8444-555555555555",host="https://filament.example.lan",token=String(repeating:"a",count:64),identity=String(repeating:"b",count:64)
+        var row:[String:Any]=["spool_id":42,"row_identity":identity,"review_status":"NEEDS_REVIEW","marker_valid":false,"archived":false,"rfid_protected":true,"carrier_active":false]
+        var raw:[String:Any]=["schema":"mobile-inventory-review-v1","server_id":server,"snapshot_token":token,"scope_active":true,"ledger_revision":1,"rows":[row],"confirmed_ids":[],"needs_review_ids":[42],"not_scoped_ids":[],"archived_ids":[]]
+        func state()throws->InventoryReviewState {try JSONDecoder().decode(InventoryReviewState.self,from:JSONSerialization.data(withJSONObject:raw))}
+        let old=try state();XCTAssertTrue(old.valid);let selected=try XCTUnwrap(old.rows.first)
+        XCTAssertNil(ReviewOperation.make(state:old,row:selected,confirmed:false))
+        let op=try XCTUnwrap(ReviewOperation.make(state:old,row:selected,confirmed:true));let ep=try XCTUnwrap(ServerEndpoint(host));let req=try op.request(endpoint:ep)
+        let body=try XCTUnwrap(JSONSerialization.jsonObject(with:XCTUnwrap(req.httpBody)) as? [String:Any]);XCTAssertEqual(Set(body.keys),Set(["operation_id","server_id","snapshot_token","action","confirmed","spool_id","row_identity","physical_identity_confirmed"]))
+        XCTAssertEqual(body["action"] as? String,"confirm_one");XCTAssertEqual(body["spool_id"] as? Int,42);XCTAssertEqual(req.value(forHTTPHeaderField:"Origin"),host)
+        let receiptRaw:[String:Any]=["status":"APPLIED","operation_id":op.operationID,"server_id":server,"action":"confirm_one","snapshot_token":String(repeating:"c",count:64),"scope_active":true,"confirmed_ids":[42],"ownership_changed":false,"stock_changed":false,"replayed":false]
+        let receipt=try JSONDecoder().decode(ReviewReceipt.self,from:JSONSerialization.data(withJSONObject:receiptRaw));XCTAssertTrue(receipt.matches(op));XCTAssertFalse(receipt.readback(old,operation:op))
+        row["review_status"]="CONFIRMED";row["marker_valid"]=true;raw["rows"]=[row];raw["confirmed_ids"]=[42];raw["needs_review_ids"]=[];raw["snapshot_token"]=String(repeating:"d",count:64)
+        XCTAssertTrue(receipt.readback(try state(),operation:op));XCTAssertNil(ReviewOperation.make(state:try state(),row:(try state()).rows[0],confirmed:true))
+        raw["needs_review_ids"]=[42];XCTAssertFalse((try state()).valid)
+        var disk=OfflineData();disk.reviewEdits=[PendingReview(origin:host,operation:op,status:.uncertain,message:nil)]
+        let resumed=try JSONDecoder().decode(OfflineData.self,from:JSONEncoder().encode(disk));XCTAssertEqual(resumed.reviewEdits?.first?.operation,op);XCTAssertTrue(resumed.replayable(origin:host,serverID:server).isEmpty)
+    }
+}

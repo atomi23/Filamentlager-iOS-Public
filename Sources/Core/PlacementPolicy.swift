@@ -82,3 +82,22 @@ public enum RollInfoPolicy {
         return prefix+": "+String(format:"%.0f g",g)
     }
 }
+
+/// An original Bambu fill receives only a local HL alias, never a new HC identity.
+public enum BambuAliasPolicy {
+    public static func label(endpoint:ServerEndpoint,stock:[Spool],state:SlotState?,spoolID:Int,fresh:Bool,reviewConfirmed:Bool=false)->BatchLabel? {
+        guard fresh,let state=state,state.fixture==false,state.errors==[],spoolID>0 else{return nil}
+        let matches=stock.filter{$0.id==spoolID && $0.archived != true}
+        let rows=state.rows?.filter{$0.id==spoolID} ?? []
+        guard matches.count==1,let spool=matches.first,rows.count==1,let row=rows.first,row.hlID==spool.hl,!row.archived,row.rfidProtected,row.carrierID==nil,row.localManualSlot==nil else{return nil}
+        let observedOriginal=state.slots.contains{$0.printerID != 1 && ["A1","A2","A3","A4"].contains($0.slot) && $0.spoolID==spoolID && $0.protected==true}
+        guard row.nativeBambuTagged==true || observedOriginal || reviewConfirmed else{return nil}
+        guard spool.filament?.vendor?.name?.caseInsensitiveCompare("Bambu Lab") == .orderedSame || spool.filament?.vendor?.name?.caseInsensitiveCompare("Bambu") == .orderedSame else{return nil}
+        let url=endpoint.url("/spool/show/"+String(spoolID))
+        guard endpoint.classify(url.absoluteString) == .spool(spoolID) else{return nil}
+        return BatchLabel(id:spool.hl,url:url,spoolID:spoolID,kind:"HL")
+    }
+    public static func exactReadback(_ raw:String,label:BatchLabel,current:BatchLabel?)->Bool {
+        label.kind=="HL" && current==label && raw==label.url.absoluteString
+    }
+}

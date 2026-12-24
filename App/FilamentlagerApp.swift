@@ -20,6 +20,12 @@ import Combine
     @Published var lastSync: Date?
     @Published private(set) var usageEstimate:UsageEstimate?
     @Published private(set) var verifiedEnrollmentResult:VerifiedEnrollmentResult?
+    @Published private(set) var reviewState:InventoryReviewState?
+    @Published private(set) var reviewStatus=""
+    private var reviewFetched:Date?
+    var onlineReviewEdits:[PendingReview]{(offline.reviewEdits ?? []).filter{$0.origin==origin}}
+    var reviewFresh:Bool{guard let fetched=reviewFetched,let state=reviewState else{return false};return freshPhysical && Date().timeIntervalSince(fetched)<=45 && state.serverID==verifiedServerID}
+    var reviewNeedsIDs:Set<Int>{Set(reviewState?.needsReviewIDs ?? [])}
     @Published var suggestions: [CatalogSuggestion] = []
     private var generation = UUID()
 
@@ -630,11 +636,40 @@ import Combine
         if generation==g {mutationBusy=false}
     }
 
+
+    func confirmReview(_ row:InventoryReviewRow,confirmed:Bool) async {
+        guard storageReady,reviewFresh,!busy,!mutationBusy,!dataMutationBusy,onlineReviewEdits.isEmpty,let state=reviewState,let op=ReviewOperation.make(state:state,row:row,confirmed:confirmed),stock.contains(where:{$0.id==row.id && $0.archived != true}) else{reviewStatus="Nicht eindeutig. Serverstand prüfen; keine neue Rolle anlegen.";return}
+        let job=PendingReview(origin:origin,operation:op,status:.uncertain,message:nil)
+        var next=offline;next.reviewEdits=(next.reviewEdits ?? [])+[job];guard persist(next) else{return}
+        await submitReview(job)
+    }
+    func retryReview(_ job:PendingReview) async {guard job.status == .uncertain else{return};await submitReview(job)}
+    func discardReview(_ job:PendingReview){guard !dataMutationBusy,job.origin==origin,job.status == .conflict else{return};var next=offline;next.reviewEdits=(next.reviewEdits ?? []).filter{$0.id != job.id};_ = persist(next)}
+    private func submitReview(_ job:PendingReview) async {
+        guard foreground,storageReady,job.origin==origin,job.operation.serverID==verifiedServerID,!busy,!dataMutationBusy,!mutationBusy,let ep=endpoint else{reviewStatus="Denselben Server online bestätigen; Vorgang bleibt gespeichert.";return}
+        dataMutationBusy=true;let g=generation;defer{dataMutationBusy=false}
+        do {
+            let receipt=try await LANClient(ep).confirmInventoryReview(job.operation)
+            guard generation==g,job.origin==origin,job.operation.serverID==verifiedServerID else{return}
+            if receipt.status=="CONFLICT" || receipt.status=="INVALID" {
+                var next=offline;var jobs=next.reviewEdits ?? [];guard let index=jobs.firstIndex(where:{$0.id==job.id}) else{return}
+                jobs[index].status = .conflict;jobs[index].message=receipt.reason;next.reviewEdits=jobs;_ = persist(next);reviewStatus="Serverkonflikt. Rolle erneut prüfen.";return
+            }
+            if receipt.matches(job.operation) {
+                let state=try await LANClient(ep).inventoryReview()
+                guard generation==g,origin==job.origin,verifiedServerID==job.operation.serverID,state.serverID==job.operation.serverID else{return}
+                reviewState=state;reviewFetched=Date()
+                guard receipt.readback(state,operation:job.operation) else{reviewStatus="Antwort offen – ursprünglichen Vorgang erneut prüfen.";return}
+                var next=offline;next.reviewEdits=(next.reviewEdits ?? []).filter{$0.id != job.id};if persist(next){reviewStatus="Bestehende Rolle bestätigt. Kein neuer Bestand angelegt."}
+            }else{reviewStatus="Server hält den Vorgang. Gleiche Vorgangs-ID bleibt gespeichert."}
+        }catch{reviewStatus="Antwort offen. Keine neue Vorgangs-ID erzeugen."}
+    }
+
     var endpoint: ServerEndpoint? { ServerEndpoint(origin) }
     func select(_ server: String) {
         guard !mutationBusy,!dataMutationBusy,servers.contains(server), ServerEndpoint(server) != nil else { return }
         mutationStatus=""
-        usageEstimate=nil;verifiedEnrollmentResult=nil;generation = UUID(); origin = server; UserDefaults.standard.set(server, forKey:"server")
+        usageEstimate=nil;verifiedEnrollmentResult=nil;reviewState=nil;reviewFetched=nil;reviewStatus="";generation = UUID(); origin = server; UserDefaults.standard.set(server, forKey:"server")
         scan=nil;raw="";suggestions=[];busy=false;mobileStatus="";status="Server gewechselt";restoreVisibleCache()
     }
     func add(_ s: String) -> Bool {
@@ -649,15 +684,15 @@ import Combine
         return true
     }
     func remove(_ v: String) {
-        guard !mutationBusy,!dataMutationBusy,pendingByOrigin[v]==nil,offline.queued(origin:v).isEmpty,!(offline.productEdits ?? []).contains(where:{$0.origin==v}),!(offline.carrierEdits ?? []).contains(where:{$0.origin==v}),!(offline.refillEdits ?? []).contains(where:{$0.origin==v}),!(offline.enrollmentEdits ?? []).contains(where:{$0.origin==v}),!(offline.poolEdits ?? []).contains(where:{$0.origin==v}),!(offline.newProductEdits ?? []).contains(where:{$0.origin==v}),!(offline.v5Edits ?? []).contains(where:{$0.origin==v}) else{mutationStatus="Offenen Vorgang zuerst auflösen.";return}
+        guard !mutationBusy,!dataMutationBusy,pendingByOrigin[v]==nil,offline.queued(origin:v).isEmpty,!(offline.productEdits ?? []).contains(where:{$0.origin==v}),!(offline.carrierEdits ?? []).contains(where:{$0.origin==v}),!(offline.refillEdits ?? []).contains(where:{$0.origin==v}),!(offline.enrollmentEdits ?? []).contains(where:{$0.origin==v}),!(offline.poolEdits ?? []).contains(where:{$0.origin==v}),!(offline.newProductEdits ?? []).contains(where:{$0.origin==v}),!(offline.v5Edits ?? []).contains(where:{$0.origin==v}),!(offline.reviewEdits ?? []).contains(where:{$0.origin==v}) else{mutationStatus="Offenen Vorgang zuerst auflösen.";return}
         var next=offline;next.snapshots.removeValue(forKey:v);next.baselines.removeValue(forKey:v);next.enrollmentDrafts?.removeValue(forKey:v)
         guard persist(next) else{mutationStatus="Lokalen Servercache nicht sicher entfernbar.";return}
         servers.removeAll{$0 == v}; UserDefaults.standard.set(servers, forKey:"servers"); serverNames.removeValue(forKey:v); UserDefaults.standard.set(serverNames,forKey:"serverNames")
-        if origin == v { if let first = servers.first { select(first) } else { usageEstimate=nil;verifiedEnrollmentResult=nil;generation = UUID(); origin = ""; UserDefaults.standard.set("",forKey:"server"); stock=[]; slots=nil; carriers=nil; scan=nil; raw=""; suggestions=[]; lastSync=nil; busy=false; cachedAt=nil;status="Kein Server eingerichtet" } }
+        if origin == v { if let first = servers.first { select(first) } else { usageEstimate=nil;verifiedEnrollmentResult=nil;generation = UUID(); origin = ""; reviewState=nil;reviewFetched=nil; UserDefaults.standard.set("",forKey:"server"); stock=[]; slots=nil; carriers=nil; scan=nil; raw=""; suggestions=[]; lastSync=nil; busy=false; cachedAt=nil;status="Kein Server eingerichtet" } }
     }
     func refresh(allowReplay:Bool=true) async {
         guard !busy,(!dataMutationBusy || !allowReplay),let ep=endpoint else{return}
-        let g=generation;let host=origin;busy=true;usageEstimate=nil;status="Daten werden gelesen …";lastSync=nil
+        let g=generation;let host=origin;busy=true;usageEstimate=nil;reviewFetched=nil;status="Daten werden gelesen …";lastSync=nil
         let api=LANClient(ep)
         var readOK=false
         var mobile:MobileInventory?
@@ -696,6 +731,12 @@ import Combine
             }
         }
         guard generation==g else{return}
+        if readOK,let mobile=mobile {
+            let review=try? await api.inventoryReview()
+            guard generation==g,origin==host else{return}
+            if let review=review,review.serverID==mobile.serverID{reviewState=review;reviewFetched=Date()}
+            else{reviewState=nil;reviewFetched=nil}
+        }
         busy=false
         if readOK {lastSync=(foreground && networkReachable != false) ? Date():nil;status="Bestand synchronisiert"}
         if allowReplay,let mobile=mobile,readOK,storageReady,!mutationBusy {
@@ -744,6 +785,7 @@ struct MainView: View {
     @State private var labelChooser=false
     @State private var assignmentInput:AssignmentInput?
     @State private var rollInfo=false
+    @State private var inventoryReview=false
     @State private var cameraPoolProof:PoolClaimInput?
     @State private var batchLabels=false
     @State private var carrierSetup:CarrierSetupInput?
@@ -768,6 +810,8 @@ struct MainView: View {
     @State private var slotEditor:SlotEditorInput?
     @State private var confirmRetry=false
     @State private var selectedTab=4
+    @AppStorage("filamentlager.appearance") private var appearance="system"
+    @AppStorage("filamentlager.spoolShape") private var spoolShape="automatic"
     @State private var newServer=""
     @State private var query=""
     @State private var manual=""
@@ -778,7 +822,7 @@ struct MainView: View {
     @State private var labelText=""
     @State private var ocrStatus=""
     var body: some View {
-        onlineRetryDialog
+        onlineRetryDialog.preferredColorScheme(appearance=="dark" ? .dark : appearance=="light" ? .light:nil).tint(Color(red:0.03,green:0.51,blue:0.49))
     }
     private var onlineRetryDialog:AnyView {
         AnyView(
@@ -804,7 +848,7 @@ struct MainView: View {
             inventoryTab.tabItem { Label("Bestand", systemImage: "shippingbox") }.tag(0)
             scanTab.tabItem { Label("Scannen", systemImage: "barcode.viewfinder") }.tag(1)
             printerTab.tabItem { Label("Drucker", systemImage: "printer") }.tag(2)
-            serverTab.tabItem { Label("Server", systemImage: "server.rack") }.tag(3)
+            serverTab.tabItem { Label("Menü", systemImage: "ellipsis.circle") }.tag(3)
         }
     }
 
@@ -826,7 +870,7 @@ struct MainView: View {
         AnyView(sheetView)
             .sheet(item: $slotEditor) { input in NativeSlotEditor(model: model, input: input) }
             .sheet(item:$mobileEditor){input in NativeMobileEditor(model:model,nfc:nfc,input:input)}
-            .sheet(item:$carrierSetup){input in NativeCarrierSetup(model:model,nfc:nfc,input:input)}
+            .sheet(item:$carrierSetup){input in NativeAssignmentWizard(model:model,nfc:nfc,input:AssignmentInput(origin:input.origin,intent:.placement,carrierSetup:input))}
         )
     }
 
@@ -848,7 +892,7 @@ struct MainView: View {
         AnyView(AnyView(enrollmentSheetView).sheet(item:$assignmentInput){input in NativeAssignmentWizard(model:model,nfc:nfc,input:input)})
     }
     private var rollInfoSheetView:AnyView {
-        AnyView(AnyView(assignmentSheetView).sheet(isPresented:$rollInfo){NativeRollInfo(model:model,origin:model.origin)})
+        AnyView(AnyView(assignmentSheetView).sheet(isPresented:$rollInfo){NativeRollInfo(model:model,origin:model.origin)}.sheet(isPresented:$inventoryReview){NativeInventoryReview(model:model,origin:model.origin)})
     }
     private var basicObservedView: AnyView {
         AnyView(
@@ -858,7 +902,7 @@ struct MainView: View {
                 await model.refresh()
             }
             .onReceive(nfc.$result.compactMap { $0 }) { value in
-                if carrierSetup == nil && refillSetup == nil && mobileEditor == nil && !labelChooser && assignmentInput==nil && !rollInfo { selectedTab = 1; handleScanned(value) }
+                if carrierSetup == nil && refillSetup == nil && mobileEditor == nil && !labelChooser && assignmentInput==nil && !rollInfo && !inventoryReview { selectedTab = 1; handleScanned(value) }
             }
             .onChange(of: photo, perform: photoChanged)
         )
@@ -905,6 +949,7 @@ struct MainView: View {
 
     private var filteredStock: [Spool] {
         model.stock.filter { spool in
+            if let review=model.reviewState,review.scopeActive,!review.confirmedIDs.contains(spool.id){return false}
             let searchText = spool.hl + " " + spool.title + " " + (spool.filament?.material ?? "")
             return query.isEmpty || searchText.localizedCaseInsensitiveContains(query)
         }
@@ -914,7 +959,9 @@ struct MainView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment:.leading,spacing:14){
+                    DashboardStatus(name:model.serverNames[model.origin] ?? "Filamentlager",fresh:model.freshPhysical,count:model.freshPhysical ? model.stock.count:nil,needsReview:model.reviewFresh && model.reviewState?.scopeActive==true ? model.reviewNeedsIDs.count:nil)
                     Text("Was möchtest du tun?").font(.title2.bold())
+                    LazyVGrid(columns:[GridItem(.adaptive(minimum:145),spacing:12)],spacing:12){
                     homeAction("Rolle erfassen",detail:"Zustand und Foto, dann Schritt für Schritt",icon:"plus.circle.fill"){
                         assignmentInput=AssignmentInput(origin:model.origin,intent:.newRoll)
                     }
@@ -924,6 +971,8 @@ struct MainView: View {
                     homeAction("Etiketten drucken",detail:"A4-Bogen mit permanenten HC/RP-QRs",icon:"printer.fill"){batchLabels=true}
                     homeAction("Bestand durchsuchen",detail:"Rollen, Farben und Restbestand",icon:"shippingbox"){selectedTab=0}
                     homeAction("Rollen-Info",detail:"NFC oder QR lesen · nur anzeigen",icon:"info.circle.fill"){nfc.cancel();rollInfo=true}
+                    homeAction("Bestand prüfen",detail:"Vorhandene Rollen bestätigen",icon:"checklist"){inventoryReview=true}
+                    }
                     Text(model.status).font(.caption).foregroundStyle(.secondary)
                 }.padding()
             }.navigationTitle("Filamentlager")
@@ -931,11 +980,11 @@ struct MainView: View {
     }
     private func homeAction(_ title:String,detail:String,icon:String,action:@escaping()->Void)->some View {
         Button(action:action){
-            HStack(spacing:14){
-                Image(systemName:icon).font(.title2).frame(width:36).foregroundStyle(Color.accentColor)
-                VStack(alignment:.leading,spacing:3){Text(title).font(.headline);Text(detail).font(.caption).foregroundStyle(.secondary)}
-                Spacer();Image(systemName:"chevron.right").font(.caption).foregroundStyle(.secondary)
-            }.padding(16).frame(maxWidth:.infinity,alignment:.leading).background(Color.secondary.opacity(0.09),in:RoundedRectangle(cornerRadius:14))
+            VStack(alignment:.leading,spacing:9){
+                Image(systemName:icon).font(.title2.bold()).foregroundStyle(Color.accentColor).padding(10).background(Color.accentColor.opacity(0.12),in:RoundedRectangle(cornerRadius:11))
+                Text(title).font(.headline).fixedSize(horizontal:false,vertical:true)
+                Text(detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+            }.padding(13).frame(maxWidth:.infinity,minHeight:132,alignment:.topLeading).background(Color.secondary.opacity(0.075),in:RoundedRectangle(cornerRadius:18)).overlay(RoundedRectangle(cornerRadius:18).strokeBorder(Color.primary.opacity(0.06)))
         }.buttonStyle(.plain).disabled(model.endpoint==nil)
     }
     private var inventoryTab: some View {
@@ -944,7 +993,7 @@ struct MainView: View {
                 inventorySummary
                 if !model.queuedEdits.isEmpty{pendingDataSection}
                 if onlinePendingCount>0{pendingOnlineSection}
-                Section("Filamente (\(model.stock.count))") {
+                Section("Filamente (\(filteredStock.count))") {
                     ForEach(filteredStock) { spool in spoolRow(spool) }
                 }
             }
@@ -962,8 +1011,11 @@ struct MainView: View {
             if !model.freshPhysical && model.cachedAt != nil {Text("Offline / noch nicht bestätigt – physische Zuordnungen gesperrt").font(.caption).foregroundStyle(.orange)}
             if !model.mobileStatus.isEmpty {Text(model.mobileStatus).font(.caption)}
             if !model.offlineError.isEmpty {Text(model.offlineError).font(.caption).foregroundStyle(.red)}
+            Button("Bestand prüfen (\(model.reviewNeedsIDs.count))"){inventoryReview=true}.buttonStyle(.borderless)
+            if model.reviewState?.scopeActive==true && !model.reviewFresh{Text("Prüfstatus zuletzt geladen, nicht aktuell.").font(.caption).foregroundStyle(.orange)}
             Text("Offene Datenänderungen: \(model.queuedEdits.count)").font(.caption)
             if onlinePendingCount>0{Text("Offene Online-Vorgänge: \(onlinePendingCount)").font(.caption)}
+            if !model.onlineReviewEdits.isEmpty{Button("Offenen Prüfvorgang öffnen"){inventoryReview=true}.buttonStyle(.borderless)}
             Button("Jetzt synchronisieren") { Task { await model.refresh() } }
                 .disabled(model.busy || model.endpoint == nil)
         }
@@ -998,7 +1050,7 @@ struct MainView: View {
     private var onlinePendingCount:Int {
         let dataCount:Int=model.onlineEnrollments.count+model.onlineProductEdits.count+model.onlineNewProductEdits.count+model.onlineV5Edits.count
         let carrierCount:Int=model.onlineRefillEdits.count+model.onlineCarrierEdits.count+model.onlinePoolEdits.count
-        return dataCount+carrierCount
+        return dataCount+carrierCount+model.onlineReviewEdits.count
     }
     private var pendingOnlineSection:some View {
         Section("Offene Online-Vorgänge · keine automatische Wiederholung"){
@@ -1166,6 +1218,7 @@ struct MainView: View {
 
     private var printerSection: some View {
         Section("Druckerplätze") {
+            HStack{VStack{PrinterGlyph(bambu:false);Text("WonderMaker").font(.caption.bold())}.frame(maxWidth:.infinity);VStack{PrinterGlyph(bambu:true);Text("Bambu + AMS").font(.caption.bold())}.frame(maxWidth:.infinity)}
             if !model.mutationStatus.isEmpty { Text(model.mutationStatus).font(.caption) }
             if let pending = model.pending { pendingOperationRows(pending) }
             if let state = model.slots {
@@ -1198,7 +1251,7 @@ struct MainView: View {
             if let id = slot.spoolID {
                 if let spool=model.stock.first(where:{$0.id==id}) {
                     Text(spool.title)
-                    MaterialColorSwatches(colors:spool.filament?.colors ?? [])
+                    MaterialColorSwatches(colors:spool.filament?.colors ?? [],vendor:spool.filament?.vendor?.name)
                 } else {Text("#\(id)");MaterialColorSwatches(colors:[])}
                 if let projection=slot.nativeDBProjectionStatus ?? model.slots?.rows?.first(where:{$0.id==id})?.nativeDBProjectionStatus {
                     if projection=="VERIFIED"{Text("Spoolman-Datenbank: Zuordnung verifiziert").font(.caption)}
@@ -1233,7 +1286,7 @@ struct MainView: View {
             Text(pack.id)
             Text(pack.state).font(.caption)
             if let spool=model.stock.first(where:{$0.id==pack.fillID}) {
-                MaterialColorSwatches(colors:spool.filament?.colors ?? [])
+                MaterialColorSwatches(colors:spool.filament?.colors ?? [],vendor:spool.filament?.vendor?.name)
             }
             if pack.state=="ready"{Button("Refill-QR anzeigen"){packSetup=PackSetupInput(origin:model.origin,spoolID:pack.fillID)}}
         }
@@ -1250,15 +1303,18 @@ struct MainView: View {
     private var serverTab: some View {
         NavigationStack {
             Form {
-                appVersionSection
-                savedServersSection
-                addServerSection
-                advancedWebSection
-                Section("Sicherheit") {
-                    Text("Die App liest den ausgewählten Server und speichert bestätigte WonderMaker-Kopfzuordnungen zentral. Gemeinsame Produktdaten und der einzelne HC-Pilot werden online in der App eingerichtet. Neue Artikel bleiben optional im Browser verfügbar. Refills werden nativ mit bestätigter Entnahme und QR-/NFC-Identität übernommen. Nur vertrauenswürdige HTTPS-Zertifikate; Original-Tags bleiben geschützt.")
+                Section("Darstellung") {
+                    Picker("Design",selection:$appearance){Text("System").tag("system");Text("Hell").tag("light");Text("Dunkel").tag("dark")}.pickerStyle(.segmented)
+                    Picker("Spulensymbol",selection:$spoolShape){Text("Automatisch nach Hersteller").tag("automatic");Text("3 Speichen").tag("3");Text("4 Speichen").tag("4");Text("5 Speichen").tag("5");Text("6 Speichen").tag("6")}
+                    HStack {SpoolGlyph(colors:model.stock.first?.filament?.colors ?? [],vendor:model.stock.first?.filament?.vendor?.name);Text("Nur Darstellung auf diesem Gerät. Keine Änderung im Lager.").font(.caption)}
                 }
-            }
-            .navigationTitle("Server")
+                if model.endpoint==nil {savedServersSection;addServerSection}
+                else {Section("Verbindung"){NavigationLink{Form{savedServersSection;addServerSection;advancedWebSection}.navigationTitle("Server & Verbindung")}label:{Label("Server & Verbindung",systemImage:"server.rack")}}}
+                Section("Information") {
+                    NavigationLink{Form{appVersionSection;Section("Über Filamentlager"){Text("Dein Filamentbestand, NFC- und QR-Etiketten, geführte Aufnahme und zentrale Druckerzuordnung.");Text("Die App arbeitet mit ausgewähltem HTTPS-Server. Original-RFID bleibt geschützt. Keine Druckerbefehle durch Etikettaktionen.").font(.caption)}}.navigationTitle("Über die App")}label:{Label("Über die App",systemImage:"info.circle")}
+                    Text(appVersionDescription).font(.caption).foregroundStyle(.secondary)
+                }
+            }.navigationTitle("Menü")
         }
     }
 
@@ -1427,7 +1483,7 @@ struct MainView: View {
         VStack(alignment:.leading,spacing:4){
             Text(s.title.isEmpty ? s.hl:s.title).font(.headline)
             Text(s.hl+" · "+(s.filament?.material ?? "Material unbekannt"))
-            MaterialColorSwatches(colors:s.filament?.colors ?? [])
+            MaterialColorSwatches(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name)
             Text((s.remainingWeight.map{String(format:"%.0f g",$0)} ?? "Menge unbekannt")+" · "+(s.location ?? "Ort unbekannt")).font(.caption)
             Button("Daten & Lagerort"){mobileEditor=model.editInput(s)}.buttonStyle(.borderless).font(.caption)
             if model.canStartCarrier(spoolID:s.id){Button("NFC-Träger einrichten"){carrierSetup=CarrierSetupInput(origin:model.origin,spoolID:s.id)}.buttonStyle(.borderless).font(.caption)}
@@ -1441,7 +1497,7 @@ struct MainView: View {
         VStack(alignment:.leading,spacing:6){Text(c.id).font(.headline);Text("Füllung #\(c.currentFillID) · Generation \(c.epoch)").font(.caption)
             if let spool=model.stock.first(where:{$0.id==c.currentFillID}) {
                 Text(spool.title)
-                MaterialColorSwatches(colors:spool.filament?.colors ?? [])
+                MaterialColorSwatches(colors:spool.filament?.colors ?? [],vendor:spool.filament?.vendor?.name)
             } else {MaterialColorSwatches(colors:[])}
             if c.active {
                 Button("Rolle zuweisen / umsetzen"){assignmentInput=AssignmentInput(origin:model.origin,intent:.placement,preferredSpoolID:c.currentFillID)}.buttonStyle(.borderless)
@@ -1493,48 +1549,69 @@ struct NativeSlotEditor:View {
     let input:SlotEditorInput
     @Environment(\.dismiss) private var dismiss
     @State private var choice:Int?
-    @State private var confirmed=false
     @State private var search=""
+    @State private var requested=false
+    @State private var saving=false
     var release:Bool {input.slot.spoolID != nil}
     var choices:[SlotRow] {
-        let rows=model.slots?.rows ?? []
-        if release{return rows.filter{$0.id==input.slot.spoolID && $0.eligible}}
-        return rows.filter{$0.assignable && (input.preferredSpoolID==nil || $0.id==input.preferredSpoolID)}
+        guard let state=model.slots else{return []}
+        let rows=state.rows ?? []
+        if release{return rows.filter{$0.id==input.slot.spoolID && PlacementPolicy.currentLocalSlot(state:state,spoolID:$0.id)?.slot==input.slot.slot}}
+        return rows.filter{row in row.assignable && (input.preferredSpoolID==nil || row.id==input.preferredSpoolID) && PlacementPolicy.eligibleTargets(state:state,spoolID:row.id).contains(where:{$0.slot==input.slot.slot})}
+    }
+    private var fresh:Bool{input.origin==model.origin && model.verifiedServerID != nil && !model.busy && !model.mutationBusy && !model.dataMutationBusy && model.pending==nil && !saving}
+    private var verified:Bool {
+        guard requested,fresh,let state=model.slots,let id=choice,let head=state.slots.first(where:{$0.id==input.slot.id}) else{return false}
+        if release{guard let row=state.rows?.first(where:{$0.id==id}),row.eligible else{return false};return head.spoolID==nil && !state.slots.contains(where:{$0.spoolID==id}) && row.localManualSlot==nil}
+        return GuidedFinishPolicy.slotVerified(fresh:fresh,state:state,spoolID:id,slot:head.slot)
     }
     func title(_ row:SlotRow)->String {
         let name=model.stock.first(where:{$0.id==row.id})?.title ?? ""
         return row.reference+" · "+name
     }
     var body:some View {
-        NavigationStack { Form {
-            Section(input.slot.display) {
-                Text(release ? "Rolle entnommen?":"Welche Rolle ist jetzt eingelegt?")
-                if !release && input.preferredSpoolID==nil {TextField("Nach Rolle, Material oder ID suchen",text:$search)}
-                ForEach(choices.filter{search.isEmpty || title($0).localizedCaseInsensitiveContains(search) || $0.hlID.localizedCaseInsensitiveContains(search)}) { row in
-                    Button {choice=row.id;confirmed=false} label:{HStack{Text(title(row));Spacer();if choice==row.id{Image(systemName:"checkmark")}}}
-                }
-            }
-            if let sid=choice,let row=choices.first(where:{$0.id==sid}) {
-                Section("Physische Bestätigung") {
-                    Text(title(row))
-                    Toggle(release ? "Genau diese Rolle wurde aus dem Kopf entnommen":"Genau diese Rolle liegt physisch in diesem Kopf",isOn:$confirmed)
-                    Button(release ? "Freigabe speichern":"Zuordnung speichern") {Task{await model.saveSlot(input:input,spoolID:sid,confirmed:confirmed);dismiss()}}.disabled(!confirmed || model.mutationBusy || model.busy)
-                    Text("Speichert nur zentral im Filamentlager. Keine Druckerbefehle und keine Verbrauchsbuchung.").font(.caption)
-                }
-            }
-        }.navigationTitle(release ? "Kopf freigeben":"Rolle zuordnen").toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){dismiss()}.disabled(model.mutationBusy || model.dataMutationBusy)}}
-        }.onAppear {
+        NavigationStack {VStack(alignment:.leading,spacing:16){
+            Text(input.slot.display).font(.headline)
+            if verified{Label(release ? "Kopf zentral freigegeben":"Rolle zentral zugeordnet",systemImage:"checkmark.circle.fill").font(.title2.bold()).foregroundStyle(.green);big("Fertig"){dismiss()}}
+            else if requested {Text("Serverbestätigung abwarten").font(.title2.bold());Text(model.mutationStatus).font(.caption);big("Serverstand prüfen"){Task{await model.refresh()}}.disabled(model.busy || saving);if model.pending != nil{Button("Denselben Vorgang prüfen"){Task{await model.retryPending()}}.buttonStyle(.bordered).disabled(saving)}}
+            else if let id=choice,let row=choices.first(where:{$0.id==id}) {confirmation(id,row)}
+            else{choosePage}
+            if saving{ProgressView()}
+            Spacer(minLength:0)
+        }.padding(20).navigationTitle(release ? "Kopf freigeben":"Rolle zuordnen").navigationBarTitleDisplayMode(.inline).toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){dismiss()}.disabled(saving || model.mutationBusy || model.dataMutationBusy)}}}
+        .onAppear {
             if let id=input.slot.spoolID{choice=id}
             else if let id=input.preferredSpoolID,choices.contains(where:{$0.id==id}){choice=id}
             else if case .spool(let id)?=model.scan,choices.contains(where:{$0.id==id}){choice=id}
             else if case .carrier(let ref)?=model.scan,let row=choices.first(where:{$0.reference==ref}){choice=row.id}
-        }.interactiveDismissDisabled(model.mutationBusy)
+        }.interactiveDismissDisabled(saving || model.mutationBusy)
     }
+    private func big(_ s:String,action:@escaping()->Void)->some View {Button(action:action){Text(s).frame(maxWidth:.infinity,minHeight:44)}.buttonStyle(.borderedProminent).controlSize(.large)}
+    private var choosePage:some View {VStack(alignment:.leading,spacing:12){
+        Text("Welche Rolle liegt im Kopf?").font(.largeTitle.bold())
+        TextField("Rolle, Material oder ID",text:$search).textFieldStyle(.roundedBorder)
+        ScrollView{VStack(alignment:.leading,spacing:8){ForEach(choices.filter{search.isEmpty || title($0).localizedCaseInsensitiveContains(search) || $0.hlID.localizedCaseInsensitiveContains(search)}){row in Button(title(row)){choice=row.id}.buttonStyle(.bordered)}}}.frame(maxHeight:320)
+        if choices.isEmpty{Text("Keine sicher freigegebene Rolle. Kein belegter oder geschützter Platz wird überschrieben.").font(.caption)}
+    }}
+    private func confirmation(_ id:Int,_ row:SlotRow)->some View {VStack(alignment:.leading,spacing:12){
+        Text(release ? "Rolle entnommen?":"Rolle eingelegt?").font(.largeTitle.bold());Text(title(row)).font(.headline)
+        Text(release ? "Genau diese Rolle wurde physisch entnommen.":"Genau diese Rolle liegt physisch in diesem Kopf.")
+        big(release ? "Ja, Kopf freigeben":"Ja, Zuweisung speichern"){
+            guard fresh,input.revision==model.slots?.revision,input.snapshotToken==model.slots?.snapshotToken else{return};saving=true
+            Task{await model.saveSlot(input:input,spoolID:id,confirmed:true);saving=false;requested=true}
+        }.disabled(!fresh || input.revision != model.slots?.revision || input.snapshotToken != model.slots?.snapshotToken)
+        if !release{Button("Andere Rolle wählen"){choice=nil}.buttonStyle(.bordered)}
+        Text("Speichert nur zentral. Keine Druckerbefehle und keine Verbrauchsbuchung.").font(.caption)
+    }}
 }
 
 struct MaterialColorSwatches:View {
     let colors:[FilamentColor]
+    var vendor:String?=nil
     var body:some View {
+        HStack(spacing:8){SpoolGlyph(colors:colors,vendor:vendor);swatchContent}
+    }
+    @ViewBuilder private var swatchContent:some View {
         if colors.isEmpty {
             Label("Farbe unbekannt",systemImage:"questionmark.circle").font(.caption).foregroundStyle(.secondary)
         } else {

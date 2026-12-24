@@ -9,9 +9,10 @@ struct AssignmentInput:Identifiable {
     var preferredSpoolID:Int?=nil
     var poolProof:PoolClaimInput?=nil
     var intake:IntakeWizardInput?=nil
+    var carrierSetup:CarrierSetupInput?=nil
 }
 private enum AssignmentStage {
-    case scan, claim(PoolClaimInput), setup(CarrierSetupInput), location(Int), intake(IntakeWizardInput), label(Int)
+    case scan, claim(PoolClaimInput), setup(CarrierSetupInput), location(Int), intake(IntakeWizardInput), label(Int), pack(Int)
 }
 struct NativeAssignmentWizard:View {
     @ObservedObject var model:Lager
@@ -24,6 +25,7 @@ struct NativeAssignmentWizard:View {
         stageContent.onAppear {
             guard !started else{return};started=true
             if let proof=input.poolProof,proof.origin==model.origin{stage = .claim(proof)}
+            else if let setup=input.carrierSetup{stage = .setup(setup)}
             else if let id=input.preferredSpoolID{routeToSpool(id)}
             else if let intake=input.intake{stage = .intake(intake)}
             else if input.intent == .newRoll{stage = .intake(IntakeWizardInput(origin:input.origin))}
@@ -44,11 +46,18 @@ struct NativeAssignmentWizard:View {
             case .location(let id):
                 NativePlacementPage(model:model,origin:input.origin,spoolID:id,onRescan:{nfc.cancel();stage = .scan})
             case .intake(let intake):
-                NativeIntakeWizard(model:model,input:intake,onVerified:{id in stage = .label(id)})
+                NativeIntakeWizard(model:model,input:intake,onVerified:{id in routeNewRoll(id)})
+            case .pack(let id):
+                NativePackSetup(model:model,input:PackSetupInput(origin:input.origin,spoolID:id),onComplete:{stage = .location(id)})
             case .label(let id):
                 IntakeLabelPage(model:model,nfc:nfc,origin:input.origin,spoolID:id,onPool:{stage = .claim($0)},onSkip:{routeToSpool(id)},onOwnLabel:{stage = .setup(CarrierSetupInput(origin:input.origin,spoolID:id))})
             }
         }
+    }
+    private func routeNewRoll(_ id:Int){
+        guard model.origin==input.origin,model.verifiedServerID != nil else{stage = .scan;return}
+        if model.carriers?.rows?.first(where:{$0.id==id})?.packageForm=="refill"{stage = .pack(id)}
+        else{stage = .label(id)}
     }
     private func routeToSpool(_ id:Int){
         guard input.origin==model.origin,model.stock.contains(where:{$0.id==id && $0.archived != true}) else{stage = .scan;return}
@@ -112,7 +121,7 @@ private struct AssignmentScanPage:View {
     }
     private func spoolRow(_ spool:Spool)->some View {
         Button{onSpool(spool.id)}label:{
-            VStack(alignment:.leading,spacing:4){Text(spool.hl+" · "+spool.title).font(.headline);MaterialColorSwatches(colors:spool.filament?.colors ?? []);Text(spool.location ?? "Ort unbekannt").font(.caption)}
+            VStack(alignment:.leading,spacing:4){Text(spool.hl+" · "+spool.title).font(.headline);MaterialColorSwatches(colors:spool.filament?.colors ?? [],vendor:spool.filament?.vendor?.name);Text(spool.location ?? "Ort unbekannt").font(.caption)}
         }.buttonStyle(.borderless)
     }
     private func resolve(_ raw:String,cameraProof:Bool){
@@ -180,7 +189,7 @@ private struct NativePlacementPage:View {
         }.interactiveDismissDisabled(saving)
     }
     private var identity:some View {VStack(alignment:.leading,spacing:5){
-        if let s=spool{Text(s.hl+" · "+s.title).font(.headline);MaterialColorSwatches(colors:s.filament?.colors ?? [])}
+        if let s=spool{Text(s.hl+" · "+s.title).font(.headline);MaterialColorSwatches(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name)}
         if let c=model.carriers?.carriers.first(where:{$0.currentFillID==spoolID}){Text(c.id).font(.caption.monospaced())}
     }}
     private func big(_ title:String,action:@escaping()->Void)->some View {Button(action:action){Text(title).frame(maxWidth:.infinity,minHeight:44)}.buttonStyle(.borderedProminent).controlSize(.large)}

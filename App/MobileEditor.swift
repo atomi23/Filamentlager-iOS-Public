@@ -143,7 +143,7 @@ struct NativeMobileEditor:View {
     @ViewBuilder private func detailContent(_ sheet:MobileDetailSheet)->some View {
         switch sheet {
         case .product(let productID):NativeProductEditor(model:model,productID:productID,spoolID:input.spool.id)
-        case .carrier:NativeCarrierSetup(model:model,nfc:nfc,input:CarrierSetupInput(origin:input.origin,spoolID:input.spool.id))
+        case .carrier:NativeAssignmentWizard(model:model,nfc:nfc,input:AssignmentInput(origin:input.origin,intent:.placement,carrierSetup:CarrierSetupInput(origin:input.origin,spoolID:input.spool.id)))
         case .pack:NativePackSetup(model:model,input:PackSetupInput(origin:input.origin,spoolID:input.spool.id))
         case .activeTag(let url):DetailNFCWriter(model:model,nfc:nfc,origin:input.origin,url:url)
         case .activeQR(let url):DetailQRReprint(model:model,origin:input.origin,url:url)
@@ -260,7 +260,7 @@ struct LabelInventoryChooser:View {
                 .toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){dismiss()}}}
         }
         .sheet(isPresented:$camera,onDismiss:{if let next=pendingPoolScan{pendingPoolScan=nil;poolClaim=next}}){CodeScanner{raw in selectScan(raw);camera=false}}
-        .sheet(item:$poolClaim){input in NativePoolClaim(model:model,nfc:nfc,input:input)}
+        .sheet(item:$poolClaim){input in NativeAssignmentWizard(model:model,nfc:nfc,input:AssignmentInput(origin:input.origin,intent:.placement,poolProof:input))}
         .sheet(item:$detail){value in NativeMobileEditor(model:model,nfc:nfc,input:value)}
         .onAppear{if case .spool(let sid)?=model.scan,model.stock.contains(where:{$0.id==sid}){selectedID=sid}}
     }

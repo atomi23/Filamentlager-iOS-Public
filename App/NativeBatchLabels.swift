@@ -167,7 +167,7 @@ private struct BatchShareSheet:UIViewControllerRepresentable {
     func makeUIViewController(context:Context)->UIActivityViewController {UIActivityViewController(activityItems:[url],applicationActivities:nil)}
     func updateUIViewController(_ controller:UIActivityViewController,context:Context){}
 }
-private enum BatchPDF {
+enum BatchPDF {
     private static let mm:CGFloat=72.0/25.4
     static func render(_ labels:[BatchLabel]) throws->URL {
         guard !labels.isEmpty,labels.count<=24 else{throw CocoaError(.fileWriteUnknown)}

@@ -24,7 +24,7 @@ import Combine
     var body:some View {
         NavigationStack {
             VStack(alignment:.leading,spacing:18){
-                if let s=spool{Text(s.hl+" · "+s.title).font(.headline);MaterialColorSwatches(colors:s.filament?.colors ?? [])}
+                if let s=spool{Text(s.hl+" · "+s.title).font(.headline);MaterialColorSwatches(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name)}
                 if let c=carrier{Text(c.id).font(.caption.monospaced())}
                 if input.origin != model.origin {Text("Server gewechselt. Vorgang neu starten.")}
                 else if carrier?.active==true {Text("Träger bereits aktiv.").font(.title2.bold());big("Standort wählen"){onPlacement(input.spoolID)}}

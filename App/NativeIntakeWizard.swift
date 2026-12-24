@@ -142,7 +142,7 @@ private enum IntakePage:Equatable {
             if let product=known {
                 Text(product.product.vendor+" · "+product.product.name).font(.headline)
                 Text("\(product.product.material) · \(product.product.diameter) mm · \(product.product.netGrams) g")
-                if let spool=model.stock.first(where:{$0.filament?.id==product.productID}){MaterialColorSwatches(colors:spool.filament?.colors ?? [])}
+                if let spool=model.stock.first(where:{$0.filament?.id==product.productID}){MaterialColorSwatches(colors:spool.filament?.colors ?? [],vendor:spool.filament?.vendor?.name)}
                 big("Ja, genau dieses Produkt"){acceptKnown(product)}
                 Button("Nein, anderes / neues Produkt"){known=nil;knownRejected=true;nextFact()}.buttonStyle(.borderless)
             }
@@ -171,7 +171,7 @@ private enum IntakePage:Equatable {
     }
     private func swatchButton(_ entry:EnrollmentDraftColor)->some View {
         Button{draft.color=entry;nextFact()}label:{
-            VStack{RoundedRectangle(cornerRadius:8).fill(colorFor(entry.hex)).frame(height:38).overlay(RoundedRectangle(cornerRadius:8).strokeBorder(Color.secondary));Text(entry.name).font(.caption)}
+            VStack{SpoolGlyph(colors:FilamentColor.read(single:entry.hex,multi:nil),vendor:draft.vendor);Text(entry.name).font(.caption)}
         }.buttonStyle(.plain)
     }
     private var customColorQuestion:some View {

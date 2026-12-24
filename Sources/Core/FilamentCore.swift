@@ -771,3 +771,19 @@ public extension LANClient {
         if http.statusCode==200 && receipt.status=="APPLIED"{return receipt};if http.statusCode==409 && receipt.status=="CONFLICT"{return receipt};throw APIError.badResponse
     }
 }
+
+public extension LANClient {
+    func inventoryReview() async throws->InventoryReviewState {
+        let state=try await get("/mobile/api/v1/inventory-review",as:InventoryReviewState.self);guard state.valid else{throw APIError.invalidData};return state
+    }
+    func confirmInventoryReview(_ op:ReviewOperation) async throws->ReviewReceipt {
+        let request=try op.request(endpoint:endpoint),pair=try await session.data(for:request)
+        guard let http=pair.1 as? HTTPURLResponse,[200,409,422,503].contains(http.statusCode),let final=http.url,endpoint.owns(final),pair.0.count<=256*1024 else{throw APIError.badResponse}
+        let receipt=try JSONDecoder().decode(ReviewReceipt.self,from:pair.0)
+        if http.statusCode==200,receipt.matches(op){return receipt}
+        if http.statusCode==409,receipt.status=="CONFLICT",receipt.operationID==op.operationID,receipt.serverID==nil || receipt.serverID==op.serverID{return receipt}
+        if http.statusCode==422,receipt.status=="INVALID",receipt.operationID==nil || receipt.operationID==op.operationID{return receipt}
+        if http.statusCode==503,receipt.status=="HOLD"{return receipt}
+        throw APIError.badResponse
+    }
+}

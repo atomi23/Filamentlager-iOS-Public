@@ -12,6 +12,9 @@ import Combine
     @State private var camera=false
     @State private var cameraValue:String?
     @State private var raw:String?
+    @State private var choosingOriginal=false
+    @State private var originalID:Int?
+    @State private var originalServerID:String?
     private var result:RollInfoIdentity? {
         guard origin==model.origin,let ep=model.endpoint,let value=raw else{return nil}
         return RollInfoPolicy.resolve(value,endpoint:ep,stock:model.stock,carriers:model.carriers)
@@ -20,6 +23,8 @@ import Combine
         NavigationStack {
             VStack(alignment:.leading,spacing:16){
                 if origin != model.origin{Text("Server gewechselt. Bitte neu öffnen.")}
+                else if let id=originalID,let sid=originalServerID {BambuAliasWizard(model:model,origin:origin,serverID:sid,spoolID:id,onDone:{originalID=nil;originalServerID=nil})}
+                else if choosingOriginal {originalChoices}
                 else if let value=result {details(value)}
                 else{startPage}
                 if model.busy{ProgressView("Bestand wird gelesen …")}
@@ -40,6 +45,7 @@ import Combine
         big("NFC lesen",icon:"wave.3.right.circle"){nfc.cancel();waitingNFC=true;nfc.read()}.disabled(!NFCController.available)
         big("QR mit Kamera lesen",icon:"qrcode.viewfinder"){waitingNFC=false;nfc.cancel();cameraValue=nil;camera=true}
         Text(nfc.status).font(.caption)
+        Button("Bambu-Rolle kennzeichnen"){choosingOriginal=true;Task{await model.refresh(allowReplay:false)}}.buttonStyle(.bordered)
     }}
     private func big(_ title:String,icon:String,action:@escaping()->Void)->some View {Button(action:action){Label(title,systemImage:icon).frame(maxWidth:.infinity,minHeight:44)}.buttonStyle(.borderedProminent).controlSize(.large)}
     private func read(_ value:String){guard origin==model.origin else{return};raw=value;Task{await model.refresh(allowReplay:false)}}
@@ -60,14 +66,38 @@ import Combine
             Text(s.filament?.name ?? "Produkt unbekannt").font(.title.bold())
             Text("Hersteller: "+(s.filament?.vendor?.name ?? "unbekannt"))
             Text("Material: "+(s.filament?.material ?? "unbekannt"))
-            MaterialColorSwatches(colors:s.filament?.colors ?? [])
+            MaterialColorSwatches(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name)
             Text(RollInfoPolicy.weightDescription(s)).font(.headline)
             location(s)
             if let label=label {Text(label).font(.caption.monospaced())}
             else if let c=model.carriers?.carriers.first(where:{$0.currentFillID==id}),let ep=model.endpoint,let link=ep.carrierURL(c.id),RollInfoPolicy.resolve(link.absoluteString,endpoint:ep,stock:model.stock,carriers:model.carriers) == .carrier(c.id,id,c.active) {Text(c.id+" · "+(c.active ? "Aktiv":"Noch nicht aktiviert")).font(.caption.monospaced())}
             else{Text("Kein bekannter HC-Träger").font(.caption)}
-            if let row=model.slots?.rows?.first(where:{$0.id==id}),row.rfidProtected || row.nativeBambuTagged==true {Label("Geschützter Original-RFID · nur Anzeige",systemImage:"lock.fill").font(.caption)}
+            if let row=model.slots?.rows?.first(where:{$0.id==id}),row.rfidProtected || row.nativeBambuTagged==true {Label("Geschützter Original-RFID · nur Anzeige",systemImage:"lock.fill").font(.caption)
+                if originalLabel(id) != nil {Button("Bambu-Rolle kennzeichnen"){openOriginal(id)}.buttonStyle(.bordered)}
+            }
         }else{Text("Rolle nicht im geladenen Bestand.")}
+    }
+
+    private func originalLabel(_ id:Int)->BatchLabel? {
+        guard let ep=model.endpoint,model.origin==origin,model.verifiedServerID != nil else{return nil}
+        return BambuAliasPolicy.label(endpoint:ep,stock:model.stock,state:model.slots,spoolID:id,fresh:model.freshPhysical,reviewConfirmed:model.reviewFresh && model.reviewState?.confirmedIDs.contains(id)==true)
+    }
+    private func openOriginal(_ id:Int){
+        guard originalLabel(id) != nil,let sid=model.verifiedServerID else{return}
+        nfc.cancel();waitingNFC=false;originalServerID=sid;originalID=id;choosingOriginal=false
+    }
+    private var originalChoices:some View {
+        VStack(alignment:.leading,spacing:10){
+            Text("Welche Original-Bambu-Rolle?").font(.title2.bold())
+            Text("Nur bestehende eindeutig geschützte Rollen. Die HL-ID bleibt unverändert.").font(.caption)
+            ScrollView{VStack(alignment:.leading){
+                ForEach(model.stock.filter{originalLabel($0.id) != nil}){s in
+                    Button{openOriginal(s.id)}label:{HStack{VStack(alignment:.leading){Text(s.hl).font(.headline);Text(s.title).font(.caption);MaterialColorSwatches(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name)};Spacer();Image(systemName:"chevron.right")}}.buttonStyle(.bordered)
+                }
+            }}.frame(maxHeight:280)
+            Button("Serverstand aktualisieren"){Task{await model.refresh(allowReplay:false)}}.buttonStyle(.bordered).disabled(model.busy)
+            Button("Zurück"){choosingOriginal=false}.buttonStyle(.bordered)
+        }
     }
     private func location(_ spool:Spool)->some View {
         let hits=(model.slots?.slots ?? []).filter{$0.spoolID==spool.id}

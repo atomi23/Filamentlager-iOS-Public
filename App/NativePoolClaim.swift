@@ -16,6 +16,7 @@ struct NativePoolClaim:View {
     var onContinueCarrier:((CarrierSetupInput)->Void)?=nil
     @Environment(\.dismiss) private var dismiss
     @State private var chosenID:Int?
+    @State private var chooseExisting=false
     @State private var confirming=false
     @State private var busy=false
     @State private var setup:CarrierSetupInput?
@@ -37,13 +38,14 @@ struct NativePoolClaim:View {
                 Section("Gelesener vorgedruckter HC-QR") {Text(input.hc).font(.headline);Text("Noch keine Zuordnung durch den Scan allein.").font(.caption)}
                 if let carrier=bound{boundSection(carrier)}
                 else if selected != nil {stockSection}
-                else{newRollSection;stockSection}
+                else if chooseExisting{stockSection;Section{Button("Neue Rolle aufnehmen"){chooseExisting=false}.buttonStyle(.borderless)}}
+                else{newRollSection;Section{Button("Rolle bereits im Bestand – auswählen"){chooseExisting=true}.buttonStyle(.borderedProminent)}}
                 if !model.mutationStatus.isEmpty{Text(model.mutationStatus).font(.caption)}
             }.navigationTitle("Rolle zuordnen")
                 .toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){dismiss()}.disabled(busy)}}
         }
         .onAppear{if let id=input.preferredSpoolID,model.eligiblePoolSpool(id){chosenID=id}}
-        .sheet(item:$setup){value in NativeCarrierSetup(model:model,nfc:nfc,input:value)}
+        .sheet(item:$setup){value in NativeAssignmentWizard(model:model,nfc:nfc,input:AssignmentInput(origin:value.origin,intent:.placement,carrierSetup:value))}
         .sheet(item:$locationEditor){value in NativeMobileEditor(model:model,nfc:nfc,input:value)}
         .sheet(isPresented:$camera,onDismiss:{if let bytes=photoBytes{photoBytes=nil;processPhoto(bytes)}}){ManufacturerPhotoCamera{data in photoBytes=data;camera=false}}
         .sheet(item:$enrollment,onDismiss:resumeAfterEnrollment){value in NativeIntakeWizard(model:model,input:value,onVerified:{_ in enrollment=nil})}
@@ -105,9 +107,9 @@ struct NativePoolClaim:View {
         Section("Welche Rolle ist es?"){
             if let spool=selected {
                 Text("Ausgewählt: "+spool.hl+" · "+spool.title).font(.headline)
-                MaterialColorSwatches(colors:spool.filament?.colors ?? [])
+                MaterialColorSwatches(colors:spool.filament?.colors ?? [],vendor:spool.filament?.vendor?.name)
                 Button("Diese Rolle mit HC verbinden"){confirming=true}.buttonStyle(.borderedProminent).disabled(busy || input.origin != model.origin)
-                Button("Andere Rolle auswählen"){chosenID=nil;search=""}.buttonStyle(.borderless).disabled(busy)
+                Button("Andere Rolle auswählen"){chosenID=nil;search="";chooseExisting=true}.buttonStyle(.borderless).disabled(busy)
             }else{
                 TextField("HL-ID, Material, Farbe",text:$search)
                 ForEach(available){spool in
