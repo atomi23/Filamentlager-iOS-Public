@@ -10,14 +10,15 @@ final class NFCController: NSObject, ObservableObject, NFCNDEFReaderSessionDeleg
     private var session:NFCNDEFReaderSession?
     private var writeURL:URL?
     private var ending=false
+    private var rewriteMatching=false
     func read(){start(nil)}
-    func write(_ url:URL){start(url)}
+    func write(_ url:URL,rewriteOwnMatching:Bool=false){start(url,rewriteOwnMatching:rewriteOwnMatching)}
     func cancel(){session?.invalidate();session=nil;writeURL=nil;result=nil;verifiedWriteURL=nil}
-    private func start(_ url:URL?){
+    private func start(_ url:URL?,rewriteOwnMatching:Bool=false){
         guard Self.available, session==nil else {status="NFC nicht verfügbar oder bereits aktiv";return}
-        ending=false;result=nil;verifiedWriteURL=nil;writeURL=url
+        ending=false;result=nil;verifiedWriteURL=nil;writeURL=url;rewriteMatching=rewriteOwnMatching
         let s=NFCNDEFReaderSession(delegate:self, queue:DispatchQueue.main,invalidateAfterFirstRead:false)
-        s.alertMessage=url == nil ? "NFC-Aufkleber an das iPhone halten":"Nur den eigenen leeren Aufkleber anhalten"
+        s.alertMessage=url == nil ? "NFC-Aufkleber an das iPhone halten":"Eigenen leeren oder bereits richtig beschrifteten HC-Tag anhalten"
         session=s;s.begin()
     }
     private func finish(_ s:NFCNDEFReaderSession,_ msg:String,ok:Bool=false){
@@ -35,7 +36,8 @@ final class NFCController: NSObject, ObservableObject, NFCNDEFReaderSessionDeleg
         let ns=err as NSError
         if ns.domain==NFCErrorDomain,let nfc=err as? NFCReaderError {
             // A stable system error case/code, not userInfo or raw tag diagnostics/UIDs.
-            return action+" – Core NFC \(nfc.code.rawValue) (\(String(describing:nfc.code)))"
+            if nfc.code.rawValue==401 {return "NFC unterbrochen. Tag ruhig an die obere iPhone-Kante halten und erneut versuchen (401). Nichts wird ungeprüft überschrieben."}
+            return action+". Tag ruhig halten und erneut versuchen (Code \(nfc.code.rawValue))."
         }
         return action+" – nicht bestätigter NFC-Fehler (Code \(ns.code))"
     }
@@ -89,17 +91,18 @@ final class NFCController: NSObject, ObservableObject, NFCNDEFReaderSessionDeleg
                     guard self.session === s else{return}
                     let url=self.writeURL
                     let observed=self.evidence(message,error:error,url:url)
-                    let action=NDEFPolicy.decide(access:access,evidence:observed,writeRequested:url != nil)
+                    let action=NDEFPolicy.decide(access:access,evidence:observed,writeRequested:url != nil,rewriteMatching:self.rewriteMatching)
                     switch action {
                     case .emptyWritable:self.finish(s,"NFC-Aufkleber leer und beschreibbar",ok:true)
                     case .emptyReadOnly:self.finish(s,"NFC-Aufkleber leer, jedoch schreibgeschützt",ok:true)
                     case .readContent:
                         if let msg=message{self.receive([msg],s)}else{self.finish(s,"NDEF-Inhalt nicht eindeutig")}
-                    case .alreadyCorrect:self.verifiedWriteURL=url;self.finish(s,"Dieser Aufkleber ist bereits richtig beschriftet",ok:true)
+                    case .alreadyCorrect:self.verifiedWriteURL=url;self.finish(s,access == .readOnly && self.rewriteMatching ? "Tag ist schreibgeschützt, aber die HC-URI stimmt exakt. Geprüft, nicht überschrieben.":"Dieser eigene HC-Tag ist bereits richtig beschriftet. Geprüft; kein erneutes Schreiben nötig.",ok:true)
                     case .refuse:
                         if observed == .unreadable{self.finish(s,self.diagnostic("Tag nicht eindeutig lesbar; nichts geschrieben",error))}
-                        else{self.finish(s,"Fremder oder geschützter Tag – nichts geschrieben")}
-                    case .writeBlank:
+                        else if self.rewriteMatching && (observed == .standardEmpty || observed == .verifiedZeroLength){self.finish(s,"Tag ist leer. Bitte die normale Funktion NFC prüfen / schreiben verwenden.")}
+                        else{self.finish(s,"Dieser Tag enthält andere oder geschützte Daten. Nicht überschrieben. Verwende einen eigenen leeren Tag oder den exakt passenden HC-Tag.")}
+                    case .writeBlank,.rewriteMatching:
                         guard let url=url,let payload=NFCNDEFPayload.wellKnownTypeURIPayload(url:url) else{self.finish(s,"Keine bestätigte Träger-URL; nichts geschrieben");return}
                         let new=NFCNDEFMessage(records:[payload])
                         guard capacity>0,new.length<=capacity else{self.finish(s,"Aufkleber hat zu wenig Speicher");return}
