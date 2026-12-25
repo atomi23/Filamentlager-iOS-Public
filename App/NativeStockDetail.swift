@@ -29,9 +29,12 @@ private enum StockDetailAction:Identifiable {
     private var originalAlias:BatchLabel?{guard fresh,let ep=model.endpoint else{return nil};return BambuAliasPolicy.label(endpoint:ep,stock:model.stock,state:model.slots,spoolID:input.spoolID,fresh:model.freshPhysical,reviewConfirmed:model.reviewFresh && model.reviewState?.confirmedIDs.contains(input.spoolID)==true)}
     private var reviewRow:InventoryReviewRow?{model.reviewState?.rows.first(where:{$0.id==input.spoolID && !$0.archived})}
     @State private var printedLabel:SpoolPrintedLabelSN?
+    @State private var carrierKindState:CarrierKindSnapshot?
+    @State private var chooseCarrierKind=false
     @State private var labelEvidence:ProductLabelEvidence?
     private func refreshLabelEvidence() async {
         printedLabel=await model.readPrintedLabelSN(spoolID:input.spoolID)
+        carrierKindState=await model.readCarrierKind(spoolID:input.spoolID)
         labelEvidence=await model.readLabelEvidence(spoolID:input.spoolID)?.evidence
     }
     private var evidenceSection:some View{VStack(alignment:.leading,spacing:4){
@@ -44,7 +47,7 @@ private enum StockDetailAction:Identifiable {
         NavigationStack {
             ScrollView {
                 VStack(alignment:.leading,spacing:14){
-                    if let s=spool{identity(s);location(s);labelStatus(s);evidenceSection;actions(s)}
+                    if let s=spool{identity(s);carrierKindSection(s);location(s);labelStatus(s);evidenceSection;actions(s)}
                     else{Label("Rolle nicht im geladenen Bestand",systemImage:"exclamationmark.triangle").font(.headline)}
                     if !model.freshPhysical{Text(model.cachedAt.map{"Offline / letzter gespeicherter Stand: "+$0.formatted()} ?? "Noch kein bestätigter Serverbestand").font(.caption).foregroundStyle(.orange)}
                     if model.busy{ProgressView("Bestand wird gelesen …")}
@@ -53,8 +56,31 @@ private enum StockDetailAction:Identifiable {
                 }.padding(18).frame(maxWidth:.infinity,alignment:.leading)
             }.navigationTitle("Rollendetails").navigationBarTitleDisplayMode(.inline).toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){nfc.cancel();dismiss()}}}
         }.sheet(item:$action,onDismiss:{nfc.cancel();Task{await model.refresh(allowReplay:false)}}){value in actionContent(value)}
+        .confirmationDialog("Spulentyp dieser physischen Rolle bestätigen?",isPresented:$chooseCarrierKind,titleVisibility:.visible){
+            if let state=carrierKindState,state.editable,state.serverID==model.verifiedServerID,state.spoolID==input.spoolID{
+                ForEach(CarrierKind.allCases.filter{$0 != state.carrierKind}){kind in
+                    Button(kind.display+" bestätigen"){Task{await model.saveCarrierKind(state,kind:kind,confirmed:true);carrierKindState=await model.readCarrierKind(spoolID:input.spoolID)}}
+                }
+            }
+            Button("Abbrechen",role:.cancel){}
+        }message:{Text("Nur diese tatsächliche Rolle: "+(spool?.hl ?? "unbekannt")+". Keine Stilllegung, kein neuer QR, keine Bestandsänderung.")}
         .task{await model.refresh(allowReplay:false);await refreshLabelEvidence()}.onDisappear{nfc.cancel()}
     }
+    private func carrierKindSection(_ s:Spool)->some View {VStack(alignment:.leading,spacing:5){
+        if let state=carrierKindState,state.spoolID==s.id,state.serverID==model.verifiedServerID{
+            Text("Spulentyp: "+state.carrierKind.display).font(.headline)
+            Text("Beschreibende Angabe; keine Freigabe zur Stilllegung oder Wiederverwendung.").font(.caption).foregroundStyle(.secondary)
+            if !state.editable,let reason=state.reason,!reason.isEmpty {Text(reason).font(.caption).foregroundStyle(.secondary)}
+        }
+        if let job=model.onlineCarrierKindEdits.first(where:{$0.operation.spoolID==s.id}){
+            Text(job.status == .conflict ? "Typkonflikt; aktueller Serverwert bleibt.":"Typvorgang noch offen.").font(.caption).foregroundStyle(.orange)
+            if let message=job.message{Text(message).font(.caption).foregroundStyle(.secondary)}
+            if job.status == .uncertain{Button("Denselben Typvorgang prüfen"){Task{await model.refresh(allowReplay:false);await model.retryCarrierKind(job);carrierKindState=await model.readCarrierKind(spoolID:s.id)}}.buttonStyle(.bordered).disabled(model.dataMutationBusy || model.busy)}
+            else if job.status == .conflict{Button("Abgelehnten Typvorgang abschließen"){model.discardCarrierKindConflict(job);Task{await model.refresh(allowReplay:false);carrierKindState=await model.readCarrierKind(spoolID:s.id)}}.buttonStyle(.bordered).disabled(model.dataMutationBusy)}
+        }else if let state=carrierKindState,state.spoolID==s.id,state.serverID==model.verifiedServerID,state.editable,model.freshPhysical,!protectedOriginal{
+            Button("Spulentyp bestätigen / ändern"){chooseCarrierKind=true}.buttonStyle(.bordered).disabled(model.busy || model.dataMutationBusy || model.mutationBusy)
+        }
+    }}
     private func identity(_ s:Spool)->some View {VStack(alignment:.leading,spacing:9){
         HStack(alignment:.center,spacing:12){SpoolGlyph(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name,spoolDesign:model.spoolDesign(for:s)).scaleEffect(1.3).frame(width:52,height:52);VStack(alignment:.leading,spacing:4){Text(s.filament?.name ?? "Produkt unbekannt").font(.title2.bold());Text(s.hl).font(.headline.monospaced());Text(s.filament?.vendor?.name ?? "Hersteller unbekannt").font(.caption).foregroundStyle(.secondary)}}
         Text("Material: "+(s.filament?.material ?? "unbekannt")).font(.subheadline)

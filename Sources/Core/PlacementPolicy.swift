@@ -1,5 +1,13 @@
 import Foundation
 
+/// Exact read-only projection of an existing HC and its current physical role.
+public struct ExistingBoundLabel:Equatable {
+    public let carrierID:String
+    public let spoolID:Int
+    public let epoch:Int
+    public let active:Bool
+    public let canonicalURL:String
+}
 /// Guided assignment only projects existing identities and the same exact legacy SlotOperation gates.
 public enum PlacementPolicy {
     public static func resolvedSpool(_ scan:ScanValue,stock:[Spool],carriers:CarrierState?)->Int? {
@@ -10,6 +18,27 @@ public enum PlacementPolicy {
         case .pack,.product,.unrecognized:id=nil
         }
         guard let id=id,stock.contains(where:{$0.id==id && $0.archived != true}) else{return nil};return id
+    }
+    public static func exactBoundLabel(raw:String,endpoint:ServerEndpoint,stock:[Spool],state:CarrierState)->ExistingBoundLabel? {
+        guard state.canPilot,case .carrier(let ref,let id,let active)=RollInfoPolicy.resolve(raw,endpoint:endpoint,stock:stock,carriers:state),
+              let canonical=endpoint.carrierURL(ref),raw==canonical.absoluteString else{return nil}
+        let carriers=state.carriers.filter{$0.id==ref}
+        let rows=(state.rows ?? []).filter{$0.id==id}
+        guard carriers.count==1,let carrier=carriers.first,carrier.currentFillID==id,carrier.epoch>0,carrier.active==active,
+              rows.count==1,let row=rows.first,!row.archived,row.carrierID==ref,row.carrierActive==active else{return nil}
+        return ExistingBoundLabel(carrierID:ref,spoolID:id,epoch:carrier.epoch,active:active,canonicalURL:canonical.absoluteString)
+    }
+    public static func permitsNoCarrierShelf(fresh:Bool,busy:Bool,pending:Bool,state:CarrierState?,stock:[Spool],spoolID:Int)->Bool{
+        fresh && !busy && !pending && verifiedWithoutCarrier(state:state,stock:stock,spoolID:spoolID)
+    }
+    public static func verifiedWithoutCarrier(state:CarrierState?,stock:[Spool],spoolID:Int)->Bool {
+        guard let state,state.canPilot,stock.filter({$0.id==spoolID && $0.archived != true}).count==1 else{return false}
+        let rows=(state.rows ?? []).filter{$0.id==spoolID}
+        guard rows.count==1,let row=rows.first,row.eligible,row.nativeBambuTagged != true,row.carrierID==nil,row.carrierActive != true,
+              row.localManualSlot==nil,row.manualBambuSlot==nil,row.packageForm != "refill",
+              row.nativeDBProjectionStatus==nil || row.nativeDBProjectionStatus=="OFF" else{return false}
+        return !state.carriers.contains(where:{$0.currentFillID==spoolID || $0.history?.contains(where:{$0.fillID==spoolID})==true}) &&
+            !state.packs.contains(where:{$0.fillID==spoolID})
     }
     public static func offerExistingLabel(state:CarrierState?,spoolID:Int)->Bool {
         guard spoolID>0 else{return false}
@@ -62,6 +91,10 @@ public enum PlacementPolicy {
 public enum GuidedFinishPolicy {
     public static func exactAttachment(raw:String,expected:URL,current:URL?,attached:Bool)->Bool {
         attached && current==expected && raw==expected.absoluteString
+    }
+    /// On sealed foil only a camera scan of this exact preprinted QR is evidence; never NFC or activation.
+    public static func temporaryFoilQRVerified(raw:String,expected:URL,current:URL?,packaged:Bool,active:Bool,cameraEvidence:Bool)->Bool {
+        packaged && !active && cameraEvidence && exactAttachment(raw:raw,expected:expected,current:current,attached:true)
     }
     public static func slotVerified(fresh:Bool,state:SlotState?,spoolID:Int,slot:String)->Bool {
         guard fresh,let state=state else{return false}

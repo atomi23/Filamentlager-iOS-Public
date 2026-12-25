@@ -27,9 +27,27 @@ assert 'nfc.read(requireURI:true)' in refill
 print('PASS refill epoch proof, same-server pending slot, and exact single NFC record')
 
 label=s.split("private struct IntakeLabelPage",1)[1]
-assert label.index("PlacementPolicy.exactPendingClaim")<label.index("if let bound=state.carriers")
+assert label.index("PlacementPolicy.exactPendingClaim")<label.index("if state.carriers.contains(where:{$0.id==ref})")
 assert "hasPendingClaimForRole(id){stage = .label(id);return}" in s
 assert "if hasPendingClaimForRole(id){return}" in s
-assert "disabled(checking || hasRolePendingClaim)" in label
+assert "disabled(!canContinueWithoutLabel)" in label and "!checking && !hasRolePendingClaim" in label
 assert "jobs.count==1" in policy and 'job.operation.valid' in policy
 print("PASS exact pending claim re-entry before active/bound routes; unrelated pending HOLD")
+
+assert 'struct ExistingBoundLabel' in policy and 'func exactBoundLabel' in policy
+assert 'func verifiedWithoutCarrier' in policy
+assert 'private func openConflictingRole' in label and 'onExisting' in label
+assert 'Zu dieser vorhandenen Rolle wechseln' in label
+assert 'canContinueWithoutLabel' in label and 'hasRolePendingClaim' in label
+assert 'case .shelf(let id)' in s and 'initialShelf:true' in s
+assert 'onBack:{' in s and 'activePage=false' in label
+print("PASS verified wrong-HC display and explicit existing-role navigation; no-HC shelf and safe back")
+
+offline=(r/'Sources/Core/OfflineStore.swift').read_text(encoding='utf8')
+assert 'func guidedShelfReady' in m and 'onlinePoolEdits.contains(where:' in m.split('func hasShelfPendingWork',1)[1].split('func guidedShelfReady',1)[0]
+assert 'requiresNoCarrier' in offline and 'job.requiresNoCarrier==true' in m
+assert 'guidedShelfReady(spoolID:row.spoolID' in m
+assert 'requiresNoCarrier:initialShelf' in s
+assert 'else if initialShelf' in s and 'shelfOnlyHoldPage' in s
+assert 'onlyID==job.id' in m
+print("PASS no-carrier shelf race guard and explicit replay-only proof, no printer destination fallback")

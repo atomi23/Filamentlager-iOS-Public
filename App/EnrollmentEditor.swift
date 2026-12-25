@@ -44,7 +44,7 @@ struct NativeEnrollmentEditor:View {
               let product=product,model.verifiedServerID==product.serverID,colorCompatible(product),let form=draft.form,
               let net=Double(draft.labelNet.replacingOccurrences(of:",",with:".")),
               !model.onlineEnrollments.contains(where:{$0.operation.productID==product.productID}) else{return false}
-        return EnrollmentOperation.make(product:product,confirmed:confirmed,labelNet:net,form:form,article:draft.code.isEmpty ? nil:draft.code,serial:draft.serial.isEmpty ? nil:draft.serial,location:draft.location.isEmpty ? nil:draft.location,manufacturerLabelSN:PrintedManufacturerLabelSN.clean(draft.printedLabelSN)) != nil
+        return EnrollmentOperation.make(product:product,confirmed:confirmed,labelNet:net,form:form,article:draft.code.isEmpty ? nil:draft.code,serial:draft.serial.isEmpty ? nil:draft.serial,location:draft.location.isEmpty ? nil:draft.location,manufacturerLabelSN:PrintedManufacturerLabelSN.clean(draft.printedLabelSN),carrierKind:draft.carrierKind) != nil
     }
     var body:some View {
         NavigationStack {

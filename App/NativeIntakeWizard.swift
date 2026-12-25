@@ -34,6 +34,7 @@ private enum IntakePage:Equatable {
     private var hasPending:Bool{pendingEnrollment != nil || pendingV5 != nil}
     private var hasConflict:Bool{(pendingEnrollment != nil && pendingV5 != nil) || (pendingEnrollment.map{$0.status != .uncertain} ?? false) || (pendingV5.map{$0.status != .uncertain} ?? false)}
     private var pendingRetry:Bool{hasPending && !hasConflict}
+    private var pendingKindSupersession:EnrollmentKindSupersession?{hasConflict ? nil:(pendingEnrollment?.kindSupersession ?? pendingV5?.kindSupersession)}
     private func submissionDecision(inFlight:Bool)->IntakeSubmitDecision{
         IntakeSubmitDecision.choose(busy:inFlight,handedOff:handedOff,active:scenePhase == .active && input.origin==model.origin,remainingValid:IntakeDraftPolicy.remainingValid(draft),enrollment:pendingEnrollment?.status,v5:pendingV5?.status)
     }
@@ -42,6 +43,7 @@ private enum IntakePage:Equatable {
     @State private var existingReviewChoice:IntakeExistingReviewChoice?
     @State private var existingReviewVerifiedID:Int?
     @State private var knownEvidence:ProductLabelEvidence?
+    @State private var kindCapability:CarrierKindCapability?
     @State private var knownRejected=false
     @State private var catalogSearched=false
     @State private var catalogOptions:[CatalogSuggestion]=[]
@@ -74,6 +76,11 @@ private enum IntakePage:Equatable {
                 }
         }
         .task{begin()}
+        .task(id:page){
+            if page == .review && !hasPending && draft.form == .spool && input.origin==model.origin{
+                kindCapability=await model.readCarrierKindCapability()
+            }
+        }
         .onChange(of:model.verifiedServerID){_ in if !busy{finishVerified()}}
         .onChange(of:scenePhase){phase in if phase == .active,!busy{finishVerified()}}
         .sheet(item:$existingReviewChoice,onDismiss:finishExistingReview){choice in
@@ -229,7 +236,7 @@ private enum IntakePage:Equatable {
         catalogOptions=[];nextFact()
     }
     private var formQuestion:some View {
-        VStack(spacing:12){big("Komplettrolle"){draft.form = .spool;afterForm()};big("Nachfüllpackung (Refill)"){draft.form = .refillPack;afterForm()}}
+        VStack(spacing:12){big("Komplettrolle"){draft.form = .spool;afterForm()};big("Nachfüllpackung (Refill)"){draft.form = .refillPack;draft.carrierKind=nil;afterForm()}}
     }
     private func knownColorHex(_ product:EnrollmentProduct)->String? {
         guard let colors=model.stock.first(where:{$0.filament?.id==product.productID})?.filament?.colors,colors.count==1,let color=colors.first,color.alpha==255 else{return nil}
@@ -356,6 +363,21 @@ private enum IntakePage:Equatable {
             big("Nein, nur vorhandenen Hersteller verwenden"){createVendor=false;go(.review)}
         }
     }
+    @ViewBuilder private var carrierKindChoice:some View {
+        if draft.form == .spool,let cap=kindCapability,cap.serverID==model.verifiedServerID {
+            HStack{
+                Text("Spulentyp (optional)")
+                Spacer()
+                Menu(draft.carrierKind?.display ?? "Unbekannt"){
+                    ForEach(CarrierKind.allCases){kind in Button(kind.display){draft.carrierKind=kind;persistDraft()}}
+                }.buttonStyle(.bordered)
+            }
+            Text("Nur Beschreibung; Aufkleber und Entsorgung bleiben getrennt.").font(.caption).foregroundStyle(.secondary)
+        }else if draft.carrierKind != nil{
+            Text("Spulentyp auf diesem Server derzeit nicht verfügbar.").font(.caption).foregroundStyle(.orange)
+            Button("Ohne Spulentyp speichern"){draft.carrierKind=nil;persistDraft()}.buttonStyle(.borderless)
+        }
+    }
     private var reviewQuestion:some View {
         VStack(alignment:.leading,spacing:8){
             Text("\(draft.vendor ?? "") · \(draft.name)").font(.headline)
@@ -365,6 +387,7 @@ private enum IntakePage:Equatable {
             Text("Neu / gebraucht: \(draft.condition == .sealed ? "Neu, versiegelt":"Gebraucht")")
             Text("Netto laut Etikett: \(draft.labelNet) g")
             Text("Rest: \(draft.remainingText ?? "offen") g · \(remainingName)")
+            carrierKindChoice
             if let facts=draft.labelFacts,!facts.nozzleBands.isEmpty || facts.bedMin != nil || facts.spoolHeatBelow != nil{
                 Text("Etikettwerte werden nach der Aufnahme getrennt vom Druckprofil synchronisiert.").font(.caption)
                 if let evidence=ProductLabelEvidence.from(draft){ForEach(evidence.lines,id:\.self){Text($0).font(.caption)}}else{Text("Etikettwerte nicht vollständig oder nicht plausibel – Foto erneut prüfen.").font(.caption).foregroundStyle(.orange)}
@@ -387,6 +410,10 @@ private enum IntakePage:Equatable {
             if page == .review {
                 if busy{big("Wird gespeichert …",action:{}).disabled(true)}
                 else if hasConflict{big("Entwurf sichern",action:saveAndClose)}
+                else if let proof=pendingKindSupersession{
+                    Text("Bereits gespeichert: "+proof.spoolReference+"; aktueller bestätigter Typ: "+proof.currentKind.display+". Keine neue Rolle.").font(.caption).foregroundStyle(.orange)
+                    big("Aufnahme abschließen – aktuellen Typ behalten",action:acceptCurrentKind)
+                }
                 else if pendingRetry{big("Denselben Aufnahmevorgang prüfen",action:submit)}
                 else if known != nil && draft.condition == .used{big("Entwurf sichern",action:saveAndClose)}
                 else{big("Daten bestätigen und Rolle speichern",action:submit)}
@@ -530,6 +557,16 @@ private enum IntakePage:Equatable {
               let result=model.verifiedEnrollmentResult,result.draftID==draft.draftID,result.origin==model.origin,result.serverID==model.verifiedServerID else{return}
         handedOff=true;onVerified(result.spoolID)
     }
+    private func acceptCurrentKind(){
+        guard !busy,!handedOff,!hasConflict,input.origin==model.origin,let proof=pendingKindSupersession else{return}
+        busy=true;note="";progressText="Bereits gespeicherte Rolle wird exakt geprüft."
+        Task{
+            if let job=pendingEnrollment,job.kindSupersession==proof{await model.acknowledgeEnrollmentKindSupersession(job,deferEvidence:true)}
+            else if let job=pendingV5,job.kindSupersession==proof{await model.acknowledgeV5KindSupersession(job,deferEvidence:true)}
+            busy=false;finishVerified()
+            if !handedOff{note=model.mobileStatus}
+        }
+    }
     private func submit(){
         guard !busy,!handedOff,input.origin==model.origin,!hasConflict else{return}
         finishVerified();guard !handedOff else{return}
@@ -551,7 +588,7 @@ private enum IntakePage:Equatable {
                 await model.retryV5(job,deferEvidence:true)
             }else if decision == .newOperation,let product=known,draft.condition == .sealed{
                 await model.saveEnrollment(product:product,draft:draft,confirmed:true,deferEvidence:true)
-            }else if decision == .newOperation,known==nil,IntakeDraftPolicy.densityValid(draft),let preflight=await model.loadV5Preflight(printedLabelSN:draft.printedLabelSN){
+            }else if decision == .newOperation,known==nil,IntakeDraftPolicy.densityValid(draft),let preflight=await model.loadV5Preflight(printedLabelSN:draft.printedLabelSN,carrierKind:draft.carrierKind){
                 await model.saveV5(preflight:preflight,draft:draft,productConfirmed:true,physicalConfirmed:true,createVendor:createVendor,deferEvidence:true)
             }else{busy=false;note="Aufnahme derzeit nicht freigegeben. Entwurf bleibt gespeichert.";return}
             busy=false;finishVerified()

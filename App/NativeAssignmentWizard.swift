@@ -12,7 +12,7 @@ struct AssignmentInput:Identifiable {
     var carrierSetup:CarrierSetupInput?=nil
 }
 private enum AssignmentStage {
-    case scan, claim(PoolClaimInput), setup(CarrierSetupInput), location(Int), intake(IntakeWizardInput), label(Int), pack(Int)
+    case scan, claim(PoolClaimInput), setup(CarrierSetupInput), location(Int), shelf(Int), intake(IntakeWizardInput), label(Int), pack(Int)
 }
 struct NativeAssignmentWizard:View {
     @ObservedObject var model:Lager
@@ -45,12 +45,14 @@ struct NativeAssignmentWizard:View {
                 GuidedCarrierFinish(model:model,nfc:nfc,input:carrier,onPlacement:{id in stage = .location(id)})
             case .location(let id):
                 NativePlacementPage(model:model,origin:input.origin,spoolID:id,onRescan:{nfc.cancel();stage = .scan})
+            case .shelf(let id):
+                NativePlacementPage(model:model,origin:input.origin,spoolID:id,onRescan:{nfc.cancel();stage = .scan},initialShelf:true)
             case .intake(let intake):
                 NativeIntakeWizard(model:model,input:intake,onVerified:{id in routeNewRoll(id)})
             case .pack(let id):
                 NativePackSetup(model:model,input:PackSetupInput(origin:input.origin,spoolID:id),onComplete:{stage = .location(id)})
             case .label(let id):
-                IntakeLabelPage(model:model,nfc:nfc,origin:input.origin,spoolID:id,onPool:{stage = .claim($0)},onSkip:{skipLabelToLocation(id)},onOwnLabel:{stage = .setup(CarrierSetupInput(origin:input.origin,spoolID:id))})
+                IntakeLabelPage(model:model,nfc:nfc,origin:input.origin,spoolID:id,onPool:{stage = .claim($0)},onSkip:{skipLabelToLocation(id)},onExisting:{routeToSpool($0)},onBack:{nfc.cancel();stage = .scan})
             }
         }
     }
@@ -78,9 +80,8 @@ struct NativeAssignmentWizard:View {
         guard input.origin==model.origin,model.stock.contains(where:{$0.id==id && $0.archived != true}) else{stage = .scan;return}
         nfc.cancel()
         if hasPendingClaimForRole(id){return}
-        if let carrier=model.carriers?.carriers.first(where:{$0.currentFillID==id}),!carrier.active{
-            stage = .setup(CarrierSetupInput(origin:input.origin,spoolID:id))
-        }else{stage = .location(id)}
+        guard model.guidedShelfReady(spoolID:id,requiresNoCarrier:true) else{return}
+        stage = .shelf(id)
     }
 }
 
@@ -168,6 +169,7 @@ private struct NativePlacementPage:View {
     let origin:String
     let spoolID:Int
     let onRescan:()->Void
+    var initialShelf=false
     @Environment(\.dismiss) private var dismiss
     @State private var target:SlotEditorInput?
     @State private var shelf=""
@@ -183,17 +185,16 @@ private struct NativePlacementPage:View {
     @State private var checkingLocation=false
     private var fresh:Bool{origin==model.origin && model.verifiedServerID != nil && model.pending==nil && model.onlineBambuManualEdits.isEmpty && !model.busy && !model.mutationBusy && !model.dataMutationBusy && !saving}
     private var shelfFresh:Bool{
-        origin==model.origin && model.verifiedServerID != nil && !model.busy && !model.mutationBusy && !model.dataMutationBusy && !saving && !checkingLocation &&
-        model.pending?.spoolID != spoolID && !model.onlineBambuManualEdits.contains(where:{$0.spoolID==spoolID}) && !model.onlineCarrierEdits.contains(where:{$0.operation.fillID==spoolID})
+        origin==model.origin && !saving && !checkingLocation && model.guidedShelfReady(spoolID:spoolID,requiresNoCarrier:initialShelf)
     }
     private var hasReportedPlacement:Bool{model.slots?.slots.contains(where:{$0.spoolID==spoolID})==true || row?.manualBambuSlot != nil || model.currentBambuManual(spoolID) != nil || model.currentBambuManualConflict(spoolID) != nil}
     private var current:Slot?{guard let state=model.slots else{return nil};return PlacementPolicy.currentLocalSlot(state:state,spoolID:spoolID)}
     private var targets:[Slot]{guard fresh,let state=model.slots else{return []};return PlacementPolicy.eligibleTargets(state:state,spoolID:spoolID)}
-    private var shelfAllowed:Bool{shelfFresh && PlacementPolicy.shelfAllowed(row:row,mobile:model.mobileRow(spoolID),reportedPlacement:hasReportedPlacement,pending:model.queuedEdits.contains(where:{$0.operation.spoolID==spoolID}) || model.onlineCarrierEdits.contains(where:{$0.operation.fillID==spoolID}))}
+    private var shelfAllowed:Bool{shelfFresh && PlacementPolicy.shelfAllowed(row:row,mobile:model.mobileRow(spoolID),reportedPlacement:hasReportedPlacement,pending:model.hasShelfPendingWork(spoolID:spoolID))}
     private var shelfChoices:[String]{Array(Set(["Regal","Lager"]+model.stock.compactMap(\.location))).filter(PlacementPolicy.ordinaryShelf).sorted()}
     private var locationVerified:Bool {
         if let key=desiredSlot{return GuidedFinishPolicy.slotVerified(fresh:fresh,state:model.slots,spoolID:spoolID,slot:key)}
-        if let value=desiredShelf{return GuidedFinishPolicy.shelfVerified(fresh:shelfFresh,reportedPlacement:hasReportedPlacement,eligible:row?.eligible==true,pending:model.queuedEdits.contains(where:{$0.operation.spoolID==spoolID}),stockLocation:spool?.location,mobileLocation:model.mobileRow(spoolID)?.fields.location,expected:value)}
+        if let value=desiredShelf{return GuidedFinishPolicy.shelfVerified(fresh:shelfFresh,reportedPlacement:hasReportedPlacement,eligible:row?.eligible==true,pending:model.hasShelfPendingWork(spoolID:spoolID),stockLocation:spool?.location,mobileLocation:model.mobileRow(spoolID)?.fields.location,expected:value)}
         return false
     }
     var body:some View {
@@ -202,6 +203,10 @@ private struct NativePlacementPage:View {
                 identity
                 if locationVerified {summary}
                 else if desiredSlot != nil || desiredShelf != nil {pendingPage}
+                else if initialShelf {
+                    if shelfAllowed && showShelf {shelfPage}
+                    else {shelfOnlyHoldPage}
+                }
                 else if let t=target {slotConfirmation(t)}
                 else if showShelf {shelfPage}
                 else if showReadOnly {readonlyPage}
@@ -211,11 +216,20 @@ private struct NativePlacementPage:View {
             }.padding(20)}.navigationTitle("Rolle zuweisen").navigationBarTitleDisplayMode(.inline)
                 .toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){dismiss()}.disabled(saving)}}
         }.interactiveDismissDisabled(saving)
-        .task{await checkLocationReadOnly()}
+        .task{await refreshShelfOnly()}
+    }
+    private func refreshShelfOnly() async {
+        if initialShelf{shelfConfirmed=false}
+        await checkLocationReadOnly()
+        if initialShelf {
+            if shelfAllowed {if !showShelf && shelf.isEmpty{shelf=spool?.location ?? ""};showShelf=true}
+            else{showShelf=false;shelfConfirmed=false}
+        }
     }
     private func checkLocationReadOnly() async {
         guard !checkingLocation,!saving,origin==model.origin else{return}
         if shelfAllowed || hasReportedPlacement{return}
+        if initialShelf && model.hasShelfPendingWork(spoolID:spoolID){await model.refresh(allowReplay:false);return}
         checkingLocation=true
         defer{checkingLocation=false}
         for attempt in 0..<3 {
@@ -231,7 +245,7 @@ private struct NativePlacementPage:View {
             if let job=model.onlineCarrierEdits.first(where:{$0.operation.fillID==spoolID && $0.status == .uncertain}){
                 await model.recheckCarrierReadOnly(job)
             }else{await model.refresh(allowReplay:false)}
-            if model.verifiedServerID != nil,PlacementPolicy.shelfAllowed(row:row,mobile:model.mobileRow(spoolID),reportedPlacement:hasReportedPlacement,pending:model.queuedEdits.contains(where:{$0.operation.spoolID==spoolID}) || model.onlineCarrierEdits.contains(where:{$0.operation.fillID==spoolID})){return}
+            if model.guidedShelfReady(spoolID:spoolID,requiresNoCarrier:initialShelf),PlacementPolicy.shelfAllowed(row:row,mobile:model.mobileRow(spoolID),reportedPlacement:hasReportedPlacement,pending:model.hasShelfPendingWork(spoolID:spoolID)){return}
             if hasReportedPlacement{return}
         }
     }
@@ -284,33 +298,48 @@ private struct NativePlacementPage:View {
         }.disabled(!fresh || t.revision != model.slots?.revision || t.snapshotToken != model.slots?.snapshotToken)
         Button("Zurück"){target=nil}.buttonStyle(.bordered).disabled(saving)
     }}
+    private var shelfOnlyHoldPage:some View {VStack(alignment:.leading,spacing:16){
+        Text("Regal / Lager noch nicht freigegeben").font(.title2.bold())
+        Text("Der aktuelle Rollenstand oder ein offener Vorgang ist nicht eindeutig. Kein Lagerort und kein Druckerplatz werden geändert. Denselben Serverstand prüfen.").foregroundStyle(.orange).fixedSize(horizontal:false,vertical:true)
+        big("Serverstand prüfen"){Task{await refreshShelfOnly()}}.disabled(saving || checkingLocation || model.busy || model.mutationBusy || model.dataMutationBusy)
+        if let job=model.queuedEdits.first(where:{$0.operation.spoolID==spoolID && $0.requiresNoCarrier==true && $0.status != .conflict}){
+            Button("Denselben Lagerort-Vorgang prüfen"){
+                saving=true;Task{await model.retryGuidedLocation(job);saving=false;await refreshShelfOnly()}
+            }.buttonStyle(.bordered).disabled(saving || !model.guidedShelfReady(spoolID:spoolID,excludingQueuedID:job.id,requiresNoCarrier:true))
+        }
+        Button("Zurück zur Rollenauswahl",action:onRescan).buttonStyle(.bordered).disabled(saving)
+    }}
     private var shelfPage:some View {VStack(alignment:.leading,spacing:16){
         if !shelfConfirmed {Text("Welcher Lagerort?").font(.largeTitle.bold())
         Menu("Lagerort auswählen"){ForEach(shelfChoices,id:\.self){value in Button(value){shelf=value;shelfConfirmed=false}}}.buttonStyle(.bordered)
         TextField("Lagerort",text:$shelf).textFieldStyle(.roundedBorder).onChange(of:shelf){_ in shelfConfirmed=false}
         big("Weiter"){shelfConfirmed=true}.disabled(!PlacementPolicy.ordinaryShelf(shelf))}
         else {Text("Liegt die Rolle tatsächlich hier?").font(.largeTitle.bold());Text(shelf).font(.headline);big("Ja, Lagerort speichern"){if let mobile=model.mobileRow(spoolID){saveShelf(mobile)}}.disabled(!shelfAllowed || !PlacementPolicy.ordinaryShelf(shelf))}
-        Button("Zurück"){if shelfConfirmed{shelfConfirmed=false}else{showShelf=false}}.buttonStyle(.bordered).disabled(saving)
+        if !shelfAllowed && !saving && !checkingLocation{Text("Lagerfreigabe nicht mehr aktuell. Keine unbestätigte Änderung.").font(.caption).foregroundStyle(.orange);Button("Lagerfreigabe prüfen"){Task{await refreshShelfOnly()}}.buttonStyle(.bordered)}
+        Button("Zurück"){if shelfConfirmed{shelfConfirmed=false}else if initialShelf{onRescan()}else{showShelf=false}}.buttonStyle(.bordered).disabled(saving)
     }}
     private func saveShelf(_ mobile:MobileRow){
-        guard shelfAllowed,shelfConfirmed,PlacementPolicy.ordinaryShelf(shelf),let spool=spool,model.mobileRow(spoolID)==mobile,mobile.allows(.location),current==nil,!hasReportedPlacement,row?.eligible==true else{return}
+        guard shelfAllowed,model.guidedShelfReady(spoolID:spoolID,requiresNoCarrier:initialShelf),shelfConfirmed,PlacementPolicy.ordinaryShelf(shelf),let spool=spool,model.mobileRow(spoolID)==mobile,mobile.allows(.location),current==nil,!hasReportedPlacement,row?.eligible==true else{message="Lagerfreigabe geändert. Kein Standort gespeichert.";return}
         let value=shelf
         if mobile.fields.location==value && spool.location==value{desiredShelf=value;return}
         saving=true;let input=model.editInput(spool),fields=MobileFields(location:value,comment:mobile.fields.comment,lotNumber:mobile.fields.lotNumber)
         desiredShelf=value;message=""
-        Task{let ok=await model.queueEdit(input,proposed:fields,guidedOnly:true);saving=false;if !ok{desiredShelf=nil;message="Lagerort nicht gespeichert. Serverstand prüfen."}}
+        Task{let ok=await model.queueEdit(input,proposed:fields,guidedOnly:true,requiresNoCarrier:initialShelf);saving=false;if !ok{desiredShelf=nil;message="Lagerort nicht gespeichert. Serverstand prüfen."}}
     }
     private var readonlyPage:some View {
         NativeBambuManualPage(model:model,origin:origin,spoolID:spoolID,onRelease:{showReadOnly=false},onBack:{showReadOnly=false})
     }
     private var pendingPage:some View {VStack(alignment:.leading,spacing:16){
         Text("Standort wird geprüft").font(.title2.bold());Text("Erst nach exakter Serverbestätigung ist die Zuordnung fertig.")
+        if initialShelf,!model.guidedShelfReady(spoolID:spoolID,excludingQueuedID:model.queuedEdits.first(where:{$0.operation.spoolID==spoolID && $0.requiresNoCarrier==true})?.id,requiresNoCarrier:true){
+            Text("QR- oder Rollenfreigabe nicht mehr eindeutig. Der Regalvorgang bleibt offen; kein Druckerplatz wird angeboten.").font(.caption).foregroundStyle(.orange)
+        }
         big("Serverstand erneut prüfen"){Task{await model.refresh(allowReplay:false)}}.disabled(saving)
         if let job=model.queuedEdits.first(where:{$0.operation.spoolID==spoolID && $0.status != .conflict}),desiredShelf != nil{
-            Button("Denselben Lagerort-Vorgang prüfen"){saving=true;Task{await model.retryGuidedLocation(job);saving=false}}.buttonStyle(.bordered).disabled(saving)
+            Button("Denselben Lagerort-Vorgang prüfen"){saving=true;Task{await model.retryGuidedLocation(job);saving=false}}.buttonStyle(.bordered).disabled(saving || (initialShelf && job.requiresNoCarrier != true) || !model.guidedShelfReady(spoolID:spoolID,excludingQueuedID:job.id,requiresNoCarrier:initialShelf || job.requiresNoCarrier==true))
         }
         if model.pending?.spoolID==spoolID,desiredSlot != nil{Button("Denselben Vorgang prüfen"){Task{await model.retryPending()}}.buttonStyle(.bordered).disabled(saving)}
-        if model.pending==nil && !model.queuedEdits.contains(where:{$0.operation.spoolID==spoolID}){Button("Zurück zur Ortswahl"){desiredSlot=nil;desiredShelf=nil;showShelf=false}.buttonStyle(.bordered)}
+        if model.pending==nil && !model.queuedEdits.contains(where:{$0.operation.spoolID==spoolID}){Button(initialShelf ? "Zurück zur Rollenauswahl":"Zurück zur Ortswahl"){desiredSlot=nil;desiredShelf=nil;showShelf=false;if initialShelf{onRescan()}}.buttonStyle(.bordered)}
     }}
     private var summary:some View {VStack(alignment:.leading,spacing:15){
         Label("Standort zentral bestätigt",systemImage:"checkmark.circle.fill").font(.title2.bold()).foregroundStyle(.green)
@@ -329,12 +358,19 @@ private struct IntakeLabelPage:View {
     let spoolID:Int
     let onPool:(PoolClaimInput)->Void
     let onSkip:()->Void
-    let onOwnLabel:()->Void
+    let onExisting:(Int)->Void
+    let onBack:()->Void
     @State private var camera=false
     @State private var pending:String?
     @State private var note=""
     @State private var checking=false
     @State private var lastScanned:String?
+    @State private var conflictingLabel:ExistingBoundLabel?
+    @State private var conflictingServerID:String?
+    @State private var activePage=true
+    private var canContinueWithoutLabel:Bool {
+        !checking && !hasRolePendingClaim && origin==model.origin && model.guidedShelfReady(spoolID:spoolID,requiresNoCarrier:true)
+    }
     private var hasRolePendingClaim:Bool {
         model.onlinePoolEdits.contains(where:{$0.operation.action == .claimCarrier && $0.operation.fillID==spoolID})
     }
@@ -350,16 +386,49 @@ private struct IntakeLabelPage:View {
                 if checking || model.busy{ProgressView("Serverstand wird geprüft")}
                 if let code=lastScanned,!checking,!note.isEmpty{Button("Diesen QR erneut prüfen"){resolve(code)}.buttonStyle(.bordered).disabled(model.busy)}
                 else if model.verifiedServerID==nil && !checking{Button("Serverstand prüfen"){Task{await model.refresh(allowReplay:false)}}.buttonStyle(.bordered).disabled(model.busy)}
-                Button("Ohne Etikett weiter – Standort wählen",action:onSkip).buttonStyle(.bordered).controlSize(.large).disabled(checking || hasRolePendingClaim)
+                if let conflict=conflictingLabel,let other=model.stock.first(where:{$0.id==conflict.spoolID && $0.archived != true}){
+                    VStack(alignment:.leading,spacing:6){
+                        Text("Der gescannte QR gehört bereits zu:").font(.caption)
+                        Text(other.hl+" · "+other.title).font(.headline)
+                        Text(conflict.active ? "Etikett bereits aktiv":"Etikett bereits zugeordnet, noch inaktiv").font(.caption)
+                        Text("Die ausgewählte Rolle bleibt unverändert. Nur wenn du genau die andere physische Rolle vor dir hast, dorthin wechseln.").font(.caption)
+                        Button("Zu dieser vorhandenen Rolle wechseln"){openConflictingRole(conflict)}.buttonStyle(.borderedProminent).disabled(checking || model.busy || !model.onlinePoolEdits.isEmpty)
+                    }.padding(10).background(Color.orange.opacity(0.08),in:RoundedRectangle(cornerRadius:10))
+                }
+                Button("Ohne Etikett ins Regal / Lager",action:onSkip).buttonStyle(.bordered).controlSize(.large).disabled(!canContinueWithoutLabel)
+                if let job=model.queuedEdits.first(where:{$0.operation.spoolID==spoolID && $0.requiresNoCarrier==true && $0.status != .conflict}){
+                    Button("Offenen Lagerort-Vorgang prüfen"){
+                        checking=true;Task{await model.refresh(allowReplay:false);await model.retryGuidedLocation(job);checking=false}
+                    }.buttonStyle(.bordered).disabled(checking || model.busy || model.dataMutationBusy || model.mutationBusy)
+                }
+                if !canContinueWithoutLabel && !hasRolePendingClaim && !checking{Text("Ohne Etikett nur mit sicher bestätigter, freier Rolle. Serverstand bei Bedarf erneut prüfen.").font(.caption)}
+                if !model.freshPhysical && !checking && !model.busy{Button("Serverstand prüfen"){Task{await model.refresh(allowReplay:false)}}.buttonStyle(.bordered)}
+                Button("Zurück zur Rollenauswahl"){activePage=false;nfc.cancel();onBack()}.buttonStyle(.bordered)
                 if !note.isEmpty{Text(note).font(.caption)}
                 Spacer()
-            }.padding(20).navigationTitle("Rolle erfassen").navigationBarTitleDisplayMode(.inline).toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){dismiss()}}}
+            }.padding(20).navigationTitle("Rolle erfassen").navigationBarTitleDisplayMode(.inline).toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){activePage=false;nfc.cancel();dismiss()}}}
         }.sheet(isPresented:$camera,onDismiss:{if let raw=pending{pending=nil;resolve(raw)}}){CodeScanner{raw in pending=raw;camera=false}}
         .task{await model.refresh(allowReplay:false)}
+        .onDisappear{nfc.cancel()}
         .interactiveDismissDisabled(checking)
     }
+    private func openConflictingRole(_ proof:ExistingBoundLabel){
+        guard activePage,!checking,!model.busy,!hasRolePendingClaim,model.onlinePoolEdits.isEmpty,
+              origin==model.origin,let sid=conflictingServerID,model.verifiedServerID==sid else{return}
+        checking=true
+        Task{
+            await model.refresh(allowReplay:false);checking=false
+            guard activePage,origin==model.origin,model.verifiedServerID==sid,model.freshPhysical,model.onlinePoolEdits.isEmpty,
+                  let ep=model.endpoint,let state=model.carriers,
+                  PlacementPolicy.exactBoundLabel(raw:proof.canonicalURL,endpoint:ep,stock:model.stock,state:state)==proof,
+                  proof.spoolID != spoolID else{note="Die andere Rolle nicht mehr exakt bestätigt. Nichts geändert; denselben QR prüfen.";return}
+            activePage=false;onExisting(proof.spoolID)
+        }
+    }
     private func resolve(_ raw:String){
-        guard !checking,origin==model.origin,let ep=model.endpoint,case .carrier(let ref)=ep.classify(raw),
+        guard activePage,!checking else{return}
+        conflictingLabel=nil;conflictingServerID=nil;lastScanned=nil
+        guard origin==model.origin,let ep=model.endpoint,case .carrier(let ref)=ep.classify(raw),
               let canonical=ep.carrierURL(ref),raw==canonical.absoluteString else{note="Kein exakter HC-QR dieses Servers. Vorhandenen Aufkleber prüfen.";return}
         lastScanned=raw
         guard let sid=model.verifiedServerID,!model.busy else{note="Serverstand fehlt. Diesen QR erneut prüfen; keinen neuen Aufkleber verwenden.";return}
@@ -367,25 +436,30 @@ private struct IntakeLabelPage:View {
         Task {
             await model.refresh(allowReplay:false)
             checking=false
-            guard origin==model.origin,model.verifiedServerID==sid,model.freshPhysical,let state=model.carriers else{
+            guard activePage,origin==model.origin,model.verifiedServerID==sid,model.freshPhysical,let state=model.carriers else{
                 note="Serverstand nicht sicher lesbar. Derselbe QR bleibt erhalten.";return
             }
             if !model.onlinePoolEdits.isEmpty{
                 guard PlacementPolicy.exactPendingClaim(model.onlinePoolEdits,origin:origin,serverID:sid,carrierID:ref,spoolID:spoolID) != nil else{
                     note="Ein anderer Etikettvorgang ist offen. Keine neue Zuordnung; denselben QR und dieselbe Rolle prüfen.";return
                 }
-                onPool(PoolClaimInput(origin:origin,hc:ref,scannedURL:canonical,preferredSpoolID:spoolID))
+                activePage=false;onPool(PoolClaimInput(origin:origin,hc:ref,scannedURL:canonical,preferredSpoolID:spoolID))
                 return
             }
             guard state.poolAvailable else{note="Etikettverwaltung derzeit nicht freigegeben. Keine Zuordnung gesendet.";return}
-            if let bound=state.carriers.first(where:{$0.id==ref}){
-                guard bound.currentFillID==spoolID,bound.label?.url==canonical.absoluteString else{note="Dieser QR gehört zu einer anderen Rolle. Nichts geändert; Aufkleber prüfen.";return}
-                onSkip();return
+            if state.carriers.contains(where:{$0.id==ref}){
+                guard let bound=PlacementPolicy.exactBoundLabel(raw:raw,endpoint:ep,stock:model.stock,state:state) else{
+                    note="Bestehender QR nicht eindeutig zurückgelesen. Bitte denselben QR prüfen.";return
+                }
+                if bound.spoolID==spoolID{activePage=false;onExisting(spoolID);return}
+                conflictingLabel=bound;conflictingServerID=sid
+                note="Dieser QR ist bereits einer anderen Rolle zugeordnet. Keine Zuordnung geändert."
+                return
             }
             guard model.eligiblePoolSpool(spoolID),let row=state.labelPool?.first(where:{$0.id==ref && $0.state=="reserved"}),row.exactURL(ep)==canonical else{
                 note="Rolle oder QR derzeit nicht freigegeben. Keine Zuordnung gesendet; denselben QR prüfen.";return
             }
-            onPool(PoolClaimInput(origin:origin,hc:ref,scannedURL:canonical,preferredSpoolID:spoolID))
+            activePage=false;onPool(PoolClaimInput(origin:origin,hc:ref,scannedURL:canonical,preferredSpoolID:spoolID))
         }
     }
 }

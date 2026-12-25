@@ -771,6 +771,20 @@ extension LANClient {
 }
 
 extension LANClient {
+    public func carrierKindCapability() async throws->CarrierKindCapability {
+        let cap=try await get("/mobile/api/v1/enroll/v3",as:CarrierKindCapability.self);guard cap.valid else{throw APIError.invalidData};return cap
+    }
+    public func carrierKind(spoolID:Int) async throws->CarrierKindSnapshot {
+        guard spoolID>0 else{throw APIError.invalidData}
+        let result=try await get("/mobile/api/v1/spool/\(spoolID)/carrier-kind",as:CarrierKindSnapshot.self)
+        guard result.valid,result.spoolID==spoolID else{throw APIError.invalidData};return result
+    }
+    public func editCarrierKind(_ op:CarrierKindOperation) async throws->CarrierKindReceipt {
+        let request=try op.request(endpoint:endpoint)
+        let (data,response)=try await session.data(for:request)
+        guard let http=response as? HTTPURLResponse,[200,409,422].contains(http.statusCode),let final=http.url,endpoint.owns(final),data.count<=256*1024 else{throw APIError.badResponse}
+        return try JSONDecoder().decode(CarrierKindReceipt.self,from:data)
+    }
     public func repeatableLabelSNCapability() async throws->RepeatableLabelSNCapability {
         let cap=try await get("/mobile/api/v1/enroll/v2",as:RepeatableLabelSNCapability.self);guard cap.valid else{throw APIError.invalidData};return cap
     }
@@ -839,8 +853,9 @@ public extension LANClient {
 }
 
 public extension LANClient {
-    func intakeV5Preflight(repeatableSN:Bool=false) async throws->V5Preflight {
-        let r=try await get(repeatableSN ? "/mobile/api/v1/enroll/new-product-v6":"/mobile/api/v1/enroll/new-product-v5",as:V5Preflight.self);guard r.valid,r.supportsRepeatableSN==repeatableSN else{throw APIError.invalidData};return r
+    func intakeV5Preflight(repeatableSN:Bool=false,carrierKind:Bool=false) async throws->V5Preflight {
+        let path=carrierKind ? "/mobile/api/v1/enroll/new-product-v7":(repeatableSN ? "/mobile/api/v1/enroll/new-product-v6":"/mobile/api/v1/enroll/new-product-v5")
+        let r=try await get(path,as:V5Preflight.self);guard r.valid,r.supportsCarrierKind==carrierKind,(carrierKind || r.supportsRepeatableSN==repeatableSN) else{throw APIError.invalidData};return r
     }
     func enrollV5(_ op:V5Operation) async throws->V5Receipt {
         let request=try op.request(endpoint:endpoint),pair=try await session.data(for:request)
