@@ -36,6 +36,44 @@ public struct PackagingLookup:Decodable {
     public let filamentID:Int?
     enum CodingKeys:String,CodingKey{case filamentID="filament_id"}
 }
+public enum PrintedManufacturerLabelSN {
+    public static func valid(_ value:String?)->Bool {
+        guard let value else{return true}
+        return EnrollmentOperation.validCode(value) && value.range(of:#"^(?:HL|HC|RP)-"#,options:[.regularExpression,.caseInsensitive])==nil && !value.contains("://")
+    }
+    public static func clean(_ value:String?)->String? {
+        guard let value else{return nil};let trimmed=value.trimmingCharacters(in:.whitespacesAndNewlines);return trimmed.isEmpty ? nil:trimmed
+    }
+}
+public enum KnownProductMatch:Equatable { case exact,nameDiffers,hardConflict }
+public enum KnownProductMatchPolicy {
+    public static func normalizedName(_ name:String,material:String)->String {
+        let stripped=name.replacingOccurrences(of:#"\s*\(Altbestand\)\s*$"#,with:"",options:[.regularExpression,.caseInsensitive])
+        var result=LabelFacts.norm(stripped);let m=LabelFacts.norm(material)
+        if result.hasPrefix(m+" "){result=String(result.dropFirst(m.count+1))};return result
+    }
+    public static func evaluate(_ draft:EnrollmentDraft,product p:EnrollmentProduct,verifiedServerID:String?,knownColorHex:String?=nil)->KnownProductMatch {
+        guard p.valid,p.eligible,p.serverID==verifiedServerID else{return .hardConflict}
+        let f=p.product
+        let exactCode = !draft.code.isEmpty && f.articleNumber?.caseInsensitiveCompare(draft.code) == .orderedSame
+        if !draft.code.isEmpty && !exactCode{return .hardConflict}
+        if draft.code.isEmpty {
+            guard let vendor=draft.vendor,LabelFacts.norm(vendor)==LabelFacts.norm(f.vendor),
+                  !draft.material.isEmpty,LabelFacts.norm(draft.material)==LabelFacts.norm(f.material),
+                  let diameter=IntakeDraftPolicy.number(draft.diameterText),abs(diameter-f.diameter)<0.000001,
+                  let net=IntakeDraftPolicy.number(draft.labelNet),abs(net-f.netGrams)<0.000001,
+                  !draft.name.isEmpty,normalizedName(draft.name,material:f.material)==normalizedName(f.name,material:f.material) else{return .hardConflict}
+        }
+        if (!draft.material.isEmpty && LabelFacts.norm(draft.material) != LabelFacts.norm(f.material)) || (IntakeDraftPolicy.number(draft.diameterText).map{abs($0-f.diameter)>0.000001}==true) || (draft.vendor.map{!$0.isEmpty && LabelFacts.norm($0) != LabelFacts.norm(f.vendor)}==true) || (IntakeDraftPolicy.number(draft.labelNet).map{abs($0-f.netGrams)>0.000001}==true) || (f.packageForm != nil && f.packageForm != draft.form){return .hardConflict}
+        if let color=draft.color,color.exactHex,let knownColorHex,color.hex.caseInsensitiveCompare(knownColorHex) != .orderedSame{return .hardConflict}
+        if !draft.name.isEmpty,normalizedName(draft.name,material:f.material) != normalizedName(f.name,material:f.material){return .nameDiffers}
+        return .exact
+    }
+    public static func displayNumber(_ value:Double)->String {
+        let f=NumberFormatter();f.locale=Locale(identifier:"de_DE");f.numberStyle = .decimal;f.maximumFractionDigits=3;f.minimumFractionDigits=0;f.usesGroupingSeparator=false
+        return f.string(from:NSNumber(value:value)) ?? "-"
+    }
+}
 public struct EnrollmentOperation:Codable,Equatable {
     public let operationID:String
     public let serverID:String
@@ -47,22 +85,23 @@ public struct EnrollmentOperation:Codable,Equatable {
     public let form:EnrollmentForm
     public let articleNumber:String?
     public let manufacturerSerial:String?
+    public let manufacturerLabelSN:String?
     public let location:String?
     enum CodingKeys:String,CodingKey {
-        case operationID="operation_id",serverID="server_id",productID="product_id",productRowIdentity="product_row_identity",expectedExistingSpoolIDs="expected_existing_spool_ids",confirmedNewPhysical="confirmed_new_physical",confirmedLabelNetGrams="confirmed_label_net_grams",articleNumber="article_number",manufacturerSerial="manufacturer_serial";case form,location
+        case operationID="operation_id",serverID="server_id",productID="product_id",productRowIdentity="product_row_identity",expectedExistingSpoolIDs="expected_existing_spool_ids",confirmedNewPhysical="confirmed_new_physical",confirmedLabelNetGrams="confirmed_label_net_grams",articleNumber="article_number",manufacturerSerial="manufacturer_serial",manufacturerLabelSN="manufacturer_label_sn";case form,location
     }
     public static func validCode(_ code:String?)->Bool {
         guard let c=code else{return true}
         return c.range(of:#"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}$"#,options:.regularExpression) != nil &&
         c.range(of:#"^HL-[0-9]+$"#,options:[.regularExpression,.caseInsensitive]) == nil
     }
-    public static func make(product p:EnrollmentProduct,confirmed:Bool,labelNet:Double,form:EnrollmentForm,article:String?,serial:String?,location:String?)->EnrollmentOperation? {
+    public static func make(product p:EnrollmentProduct,confirmed:Bool,labelNet:Double,form:EnrollmentForm,article:String?,serial:String?,location:String?,manufacturerLabelSN:String?=nil)->EnrollmentOperation? {
         guard p.valid,p.eligible,confirmed,labelNet.isFinite,labelNet==p.product.netGrams,
               p.product.packageForm==nil || p.product.packageForm==form,
-              validCode(article),validCode(serial),MobileEditOperation.validValue(location,field:.location) else{return nil}
+              validCode(article),validCode(serial),PrintedManufacturerLabelSN.valid(manufacturerLabelSN),MobileEditOperation.validValue(location,field:.location) else{return nil}
         if let article=article {guard let known=p.product.articleNumber,article.caseInsensitiveCompare(known) == .orderedSame else{return nil}}
         if let serial=serial,let code=article ?? p.product.articleNumber,serial.caseInsensitiveCompare(code) == .orderedSame{return nil}
-        let op=EnrollmentOperation(operationID:UUID().uuidString.lowercased(),serverID:p.serverID,productID:p.productID,productRowIdentity:p.productRowIdentity,expectedExistingSpoolIDs:p.existingSpoolIDs,confirmedNewPhysical:true,confirmedLabelNetGrams:labelNet,form:form,articleNumber:article,manufacturerSerial:serial,location:location)
+        let op=EnrollmentOperation(operationID:UUID().uuidString.lowercased(),serverID:p.serverID,productID:p.productID,productRowIdentity:p.productRowIdentity,expectedExistingSpoolIDs:p.existingSpoolIDs,confirmedNewPhysical:true,confirmedLabelNetGrams:labelNet,form:form,articleNumber:article,manufacturerSerial:serial,manufacturerLabelSN:manufacturerLabelSN,location:location)
         return op.valid ? op:nil
     }
     public var valid:Bool {
@@ -70,17 +109,17 @@ public struct EnrollmentOperation:Codable,Equatable {
         productRowIdentity.range(of:#"^[a-f0-9]{64}$"#,options:.regularExpression) != nil &&
         expectedExistingSpoolIDs.count<=10000 && expectedExistingSpoolIDs.allSatisfy{$0>0} && Set(expectedExistingSpoolIDs).count==expectedExistingSpoolIDs.count &&
         confirmedNewPhysical && confirmedLabelNetGrams.isFinite && confirmedLabelNetGrams>0 &&
-        Self.validCode(articleNumber) && Self.validCode(manufacturerSerial) && MobileEditOperation.validValue(location,field:.location)
+        Self.validCode(articleNumber) && Self.validCode(manufacturerSerial) && PrintedManufacturerLabelSN.valid(manufacturerLabelSN) && (manufacturerSerial == nil || manufacturerLabelSN == nil || manufacturerSerial!.caseInsensitiveCompare(manufacturerLabelSN!) != .orderedSame) && MobileEditOperation.validValue(location,field:.location)
     }
     public func encode(to encoder:Encoder)throws {
         var c=encoder.container(keyedBy:CodingKeys.self)
         try c.encode(operationID,forKey:.operationID);try c.encode(serverID,forKey:.serverID);try c.encode(productID,forKey:.productID);try c.encode(productRowIdentity,forKey:.productRowIdentity)
         try c.encode(expectedExistingSpoolIDs,forKey:.expectedExistingSpoolIDs);try c.encode(confirmedNewPhysical,forKey:.confirmedNewPhysical);try c.encode(confirmedLabelNetGrams,forKey:.confirmedLabelNetGrams);try c.encode(form,forKey:.form)
-        try c.encode(articleNumber,forKey:.articleNumber);try c.encode(manufacturerSerial,forKey:.manufacturerSerial);try c.encode(location,forKey:.location)
+        try c.encode(articleNumber,forKey:.articleNumber);try c.encode(manufacturerSerial,forKey:.manufacturerSerial);try c.encodeIfPresent(manufacturerLabelSN,forKey:.manufacturerLabelSN);try c.encode(location,forKey:.location)
     }
     public func request(endpoint:ServerEndpoint)throws->URLRequest {
         guard valid else{throw APIError.invalidData}
-        var request=URLRequest(url:endpoint.url("/mobile/api/v1/enroll"))
+        var request=URLRequest(url:endpoint.url(manufacturerLabelSN == nil ? "/mobile/api/v1/enroll":"/mobile/api/v1/enroll/v2"))
         request.httpMethod = "POST"
         request.setValue(endpoint.origin.absoluteString,forHTTPHeaderField:"Origin")
         request.setValue("application/json",forHTTPHeaderField:"Content-Type")
@@ -88,6 +127,24 @@ public struct EnrollmentOperation:Codable,Equatable {
         let encoder=JSONEncoder();encoder.outputFormatting=[.sortedKeys];request.httpBody=try encoder.encode(self)
         return request
     }
+}
+public struct RepeatableLabelSNCapability:Decodable {
+    public let schema:String,serverID:String,capability:String
+    public let maxLength:Int
+    enum CodingKeys:String,CodingKey{case schema,capability;case serverID="server_id",maxLength="manufacturer_label_sn_max_length"}
+    public var valid:Bool {schema=="mobile-inventory-edit-v1" && capability=="confirmed-existing-product-v2-repeatable-label-sn" && UUID(uuidString:serverID) != nil && maxLength==64}
+}
+public struct SpoolPrintedLabelSN:Decodable {
+    public let schema:String,serverID:String,rowIdentity:String
+    public let spoolID:Int
+    public let manufacturerLabelSN:String?,manufacturerLabelSNProvenance:String?
+    public let editable:Bool
+    public let reason:String?
+    public let matchingPrintedLabelCount:Int?,matchingLegacyIndividualSerialCount:Int?
+    public var hasRepeatedPrintedLabel:Bool{(matchingPrintedLabelCount ?? 0)>0 || (matchingLegacyIndividualSerialCount ?? 0)>0}
+    enum CodingKeys:String,CodingKey{case schema,editable,reason;case matchingPrintedLabelCount="matching_printed_label_count",matchingLegacyIndividualSerialCount="matching_legacy_individual_serial_count";case serverID="server_id",spoolID="spool_id",rowIdentity="row_identity",manufacturerLabelSN="manufacturer_label_sn",manufacturerLabelSNProvenance="manufacturer_label_sn_provenance"}
+    public var valid:Bool {schema=="mobile-maker-label-sn-v1" && UUID(uuidString:serverID) != nil && spoolID>0 && rowIdentity.range(of:#"^[a-f0-9]{64}$"#,options:.regularExpression) != nil && PrintedManufacturerLabelSN.valid(manufacturerLabelSN) && manufacturerLabelSNProvenance==(manufacturerLabelSN == nil ? nil:"printed_label_repeatable")}
+    public func matches(serverID:String,spoolID:Int,rowIdentity:String,raw:String)->Bool {valid && self.serverID==serverID && self.spoolID==spoolID && self.rowIdentity==rowIdentity && manufacturerLabelSN==raw && manufacturerLabelSNProvenance=="printed_label_repeatable"}
 }
 public struct EnrollmentReceipt:Decodable {
     public let status:String
@@ -102,11 +159,13 @@ public struct EnrollmentReceipt:Decodable {
     public let remainingWeight:Double?
     public let replayed:Bool?
     public let reason:String?
-    enum CodingKeys:String,CodingKey {case status,form,replayed,reason;case operationID="operation_id",serverID="server_id",productID="product_id",spoolID="spool_id",rowIdentity="row_identity",spoolReference="spool_reference",initialWeight="initial_weight",remainingWeight="remaining_weight"}
+    public var manufacturerLabelSN:String?=nil
+    public var manufacturerLabelSNProvenance:String?=nil
+    enum CodingKeys:String,CodingKey {case status,form,replayed,reason;case manufacturerLabelSN="manufacturer_label_sn",manufacturerLabelSNProvenance="manufacturer_label_sn_provenance",operationID="operation_id",serverID="server_id",productID="product_id",spoolID="spool_id",rowIdentity="row_identity",spoolReference="spool_reference",initialWeight="initial_weight",remainingWeight="remaining_weight"}
     public func matches(_ op:EnrollmentOperation)->Bool {
         guard status=="APPLIED",operationID==op.operationID,serverID==op.serverID,productID==op.productID,
               let sid=spoolID,sid>0,!op.expectedExistingSpoolIDs.contains(sid),let identity=rowIdentity,identity.range(of:#"^[a-f0-9]{64}$"#,options:.regularExpression) != nil,
-              form==op.form,initialWeight==op.confirmedLabelNetGrams,remainingWeight==op.confirmedLabelNetGrams,replayed != nil else{return false}
+              form==op.form,initialWeight==op.confirmedLabelNetGrams,remainingWeight==op.confirmedLabelNetGrams,replayed != nil,manufacturerLabelSN==op.manufacturerLabelSN,manufacturerLabelSNProvenance==(op.manufacturerLabelSN == nil ? nil:"printed_label_repeatable") else{return false}
         return spoolReference=="HL-"+String(repeating:"0",count:max(0,6-String(sid).count))+String(sid)
     }
 }
@@ -118,6 +177,37 @@ public struct PendingEnrollment:Codable,Identifiable,Equatable {
     public var status:MobileQueueStatus
     public var message:String?
 }
+public struct EnrollmentDraftColor:Codable,Equatable,Identifiable {
+    public var id:String{name+"|"+hex}
+    public let name:String
+    public let hex:String
+    /// Generic swatches represent an approximate human-selected color, never a manufacturer code.
+    public let exactHex:Bool
+    public static let swatches:[EnrollmentDraftColor]=[
+        .init(name:"Rot",hex:"D32F2F",exactHex:false),.init(name:"Orange",hex:"F57C00",exactHex:false),
+        .init(name:"Gelb",hex:"FBC02D",exactHex:false),.init(name:"Grün",hex:"388E3C",exactHex:false),
+        .init(name:"Blau",hex:"1976D2",exactHex:false),.init(name:"Violett",hex:"7B1FA2",exactHex:false),
+        .init(name:"Rosa",hex:"E91E63",exactHex:false),.init(name:"Schwarz",hex:"000000",exactHex:false),
+        .init(name:"Weiß",hex:"FFFFFF",exactHex:false),.init(name:"Grau",hex:"808080",exactHex:false),
+        .init(name:"Braun",hex:"795548",exactHex:false),.init(name:"Beige",hex:"D7C2A3",exactHex:false)
+    ]
+    public static func custom(name:String,hex:String,exact:Bool)->EnrollmentDraftColor? {
+        let title=name.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !title.isEmpty,title.count<=64,let parsed=FilamentColor.parse(hex),parsed.hex.count==6 else{return nil}
+        return EnrollmentDraftColor(name:title,hex:parsed.hex,exactHex:exact)
+    }
+    public func matchesExact(_ colors:[FilamentColor])->Bool {
+        guard exactHex,colors.count==1,let color=colors.first,color.alpha==255 else{return false}
+        return String(color.hex.prefix(6))==hex
+    }
+}
+public enum DraftFactStep:String,CaseIterable,Identifiable,Hashable {
+    case vendor,material,name,color,weight,diameter,density
+    public var id:String{rawValue}
+    public var title:String {
+        switch self{case .vendor:return "Hersteller";case .material:return "Material";case .name:return "Produktname";case .color:return "Farbe";case .weight:return "Nettogewicht";case .diameter:return "Durchmesser";case .density:return "Dichte"}
+    }
+}
 public struct EnrollmentDraft:Codable,Equatable {
     public let draftID:UUID
     public let origin:String
@@ -127,10 +217,89 @@ public struct EnrollmentDraft:Codable,Equatable {
     public var material:String
     public var labelNet:String
     public var serial:String
+    public var printedLabelSN:String?
     public var location:String
     public var form:EnrollmentForm?
     public var productID:Int?
-    public init(origin:String,serverID:String?,code:String="",name:String="",material:String="",labelNet:String="",serial:String="",location:String="",form:EnrollmentForm?=nil,productID:Int?=nil){
-        self.draftID=UUID();self.origin=origin;self.serverID=serverID;self.code=code;self.name=name;self.material=material;self.labelNet=labelNet;self.serial=serial;self.location=location;self.form=form;self.productID=productID
+    public var vendor:String?
+    public var color:EnrollmentDraftColor?
+    public var diameterText:String?
+    public var densityText:String?
+    public var condition:IntakeCondition?
+    public var densityProvenance:DensityProvenance?
+    public var confirmedDensityEstimate:Bool?
+    public var remainingText:String?
+    public var remainingProvenance:RemainingProvenance?
+    public var confirmedRemaining:Bool?
+    public var labelFacts:LabelFacts?
+    public var confirmedLabelEvidence:Bool?
+    public var catalogDensityHint:Double?
+    public init(origin:String,serverID:String?,code:String="",name:String="",material:String="",labelNet:String="",serial:String="",location:String="",form:EnrollmentForm?=nil,productID:Int?=nil,vendor:String?=nil,color:EnrollmentDraftColor?=nil,diameterText:String?=nil,densityText:String?=nil){
+        self.draftID=UUID();self.origin=origin;self.serverID=serverID;self.code=code;self.name=name;self.material=material;self.labelNet=labelNet;self.serial=serial;self.location=location;self.form=form;self.productID=productID;self.vendor=vendor;self.color=color;self.diameterText=diameterText;self.densityText=densityText
+    }
+}
+
+public extension EnrollmentDraft {
+    private func nonblank(_ value:String?)->Bool {!(value ?? "").trimmingCharacters(in:.whitespacesAndNewlines).isEmpty}
+    private func positive(_ value:String?)->Bool {
+        guard let value=value,let number=Double(value.replacingOccurrences(of:",",with:".")) else{return false};return number.isFinite && number>0
+    }
+    mutating func absorbLabel(_ facts:LabelFacts) {
+        var incoming=facts
+        confirmedLabelEvidence=false
+        if (incoming.printedLabelSNCandidates ?? []).contains(where:{$0.caseInsensitiveCompare(code) == .orderedSame}) {code=""}
+        if !code.isEmpty,!incoming.articleCandidates.isEmpty,!incoming.articleCandidates.contains(where:{$0.caseInsensitiveCompare(code) == .orderedSame}){
+            incoming.articleCandidates.append(code);incoming.articleCode=nil;code=""
+        }
+        if let current=printedLabelSN,let recognized=facts.printedLabelSN,current != recognized {
+            var choices=incoming.printedLabelSNCandidates ?? [];if !choices.contains(current){choices.append(current)}
+            incoming.printedLabelSNCandidates=choices;incoming.printedLabelSN=nil;printedLabelSN=nil
+        }
+        labelFacts=incoming
+        if printedLabelSN==nil{printedLabelSN=incoming.printedLabelSN}
+        if name.isEmpty{name=facts.name ?? ""}
+        if material.isEmpty{material=facts.material ?? ""}
+        if code.isEmpty{code=incoming.articleCode ?? ""}
+        if labelNet.isEmpty,let n=facts.netGrams{labelNet=String(n)}
+        if diameterText==nil,let d=facts.diameter{diameterText=String(d)}
+        if vendor==nil{vendor=facts.vendor}
+        if densityText==nil,let d=facts.density{densityText=String(d)}
+    }
+    var catalogFacts:LabelFacts {
+        var facts=LabelFacts()
+        facts.name=name;facts.material=material;facts.vendor=vendor
+        facts.diameter=IntakeDraftPolicy.number(diameterText);facts.netGrams=IntakeDraftPolicy.number(labelNet)
+        return facts
+    }
+    func matchingCatalog(_ suggestions:[CatalogSuggestion])->[CatalogSuggestion] {
+        guard let key=catalogFacts.catalogKey else{return []}
+        return suggestions.filter{item in
+            guard item.row.key==key else{return false}
+            if let vendor=vendor,!vendor.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,LabelFacts.norm(vendor) != LabelFacts.norm(item.maker){return false}
+            if let form=form,let refill=item.row.isRefill,(form == .refillPack) != refill{return false}
+            return true
+        }
+    }
+    /// Only call after deliberate confirmation of the displayed exact catalog suggestion.
+    mutating func applyCatalog(_ item:CatalogSuggestion)->Bool {
+        guard matchingCatalog([item]).count==1 else{return false}
+        if !nonblank(vendor){vendor=item.maker}
+        if color==nil,let hex=item.row.colorHex {color=EnrollmentDraftColor.custom(name:name,hex:hex,exact:false)}
+        if densityText==nil,let d=item.row.density,d.isFinite,(0.1...30).contains(d){catalogDensityHint=d;densityText=String(d)}
+        // Community catalog hints never claim manufacturer's evidence or auto-confirm estimates.
+        return true
+    }
+    var missingFacts:[DraftFactStep] {
+        DraftFactStep.allCases.filter{step in
+            switch step {
+            case .vendor:return !nonblank(vendor)
+            case .material:return !nonblank(material)
+            case .name:return !nonblank(name)
+            case .color:return color==nil
+            case .weight:return !positive(labelNet)
+            case .diameter:return !positive(diameterText)
+            case .density:return !positive(densityText)
+            }
+        }
     }
 }
