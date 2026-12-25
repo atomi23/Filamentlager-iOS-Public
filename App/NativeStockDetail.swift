@@ -28,8 +28,12 @@ private enum StockDetailAction:Identifiable {
     private var canPlace:Bool{guard fresh,!protectedOriginal,let row=row else{return false};return row.eligible || row.localManualSlot != nil || row.manualBambuSlot != nil}
     private var originalAlias:BatchLabel?{guard fresh,let ep=model.endpoint else{return nil};return BambuAliasPolicy.label(endpoint:ep,stock:model.stock,state:model.slots,spoolID:input.spoolID,fresh:model.freshPhysical,reviewConfirmed:model.reviewFresh && model.reviewState?.confirmedIDs.contains(input.spoolID)==true)}
     private var reviewRow:InventoryReviewRow?{model.reviewState?.rows.first(where:{$0.id==input.spoolID && !$0.archived})}
+    @State private var printedLabel:SpoolPrintedLabelSN?
     @State private var labelEvidence:ProductLabelEvidence?
-    private func refreshLabelEvidence() async {labelEvidence=await model.readLabelEvidence(spoolID:input.spoolID)?.evidence}
+    private func refreshLabelEvidence() async {
+        printedLabel=await model.readPrintedLabelSN(spoolID:input.spoolID)
+        labelEvidence=await model.readLabelEvidence(spoolID:input.spoolID)?.evidence
+    }
     private var evidenceSection:some View{VStack(alignment:.leading,spacing:4){
         Text("Etikettwerte · kein Druckprofil").font(.headline)
         if let evidence=labelEvidence{ForEach(evidence.lines,id:\.self){Text($0).font(.caption)}}
@@ -55,6 +59,10 @@ private enum StockDetailAction:Identifiable {
         HStack(alignment:.center,spacing:12){SpoolGlyph(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name,spoolDesign:model.spoolDesign(for:s)).scaleEffect(1.3).frame(width:52,height:52);VStack(alignment:.leading,spacing:4){Text(s.filament?.name ?? "Produkt unbekannt").font(.title2.bold());Text(s.hl).font(.headline.monospaced());Text(s.filament?.vendor?.name ?? "Hersteller unbekannt").font(.caption).foregroundStyle(.secondary)}}
         Text("Material: "+(s.filament?.material ?? "unbekannt")).font(.subheadline)
         MaterialColorSwatches(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name,spoolDesign:model.spoolDesign(for:s))
+        if let label=printedLabel,label.serverID==model.verifiedServerID,label.spoolID==s.id,let raw=label.manufacturerLabelSN {
+            Text("Gedrucktes S/N: "+raw).font(.caption.monospaced())
+            if label.hasRepeatedPrintedLabel {Text("Mehrfacher Etikettcode; Rollen-ID bleibt eindeutig.").font(.caption).foregroundStyle(.secondary)}
+        }
         Text(RollInfoPolicy.weightDescription(s)).font(.headline)
         if let g=s.initialWeight,g.isFinite,g>=0{Text("Ausgangsnetto: "+String(format:"%.0f g",g)).font(.caption)}
         if let d=s.filament?.diameter,d.isFinite{Text("Durchmesser: "+String(format:"%.2f mm",d)).font(.caption)}

@@ -56,7 +56,8 @@ struct NativeAssignmentWizard:View {
     }
     private func routeNewRoll(_ id:Int){
         guard model.origin==input.origin,model.verifiedServerID != nil else{stage = .scan;return}
-        if model.carriers?.rows?.first(where:{$0.id==id})?.packageForm=="refill"{stage = .pack(id)}
+        if model.carriers?.carriers.contains(where:{$0.currentFillID==id})==true{routeToSpool(id)}
+        else if model.carriers?.rows?.first(where:{$0.id==id})?.packageForm=="refill"{stage = .pack(id)}
         else{stage = .label(id)}
     }
     private func routeToSpool(_ id:Int){

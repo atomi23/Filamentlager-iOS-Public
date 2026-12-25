@@ -29,6 +29,7 @@ struct NativePoolClaim:View {
     @State private var photoStatus=""
     @State private var enrollment:IntakeWizardInput?
     @State private var linkedDraftID:UUID?
+    @State private var wizardVerifiedID:Int?
     private var bound:Carrier? {model.carriers?.carriers.first(where:{$0.id==input.hc})}
     private var available:[Spool] {model.stock.filter{model.eligiblePoolSpool($0.id) && (search.isEmpty || $0.hl.localizedCaseInsensitiveContains(search) || $0.title.localizedCaseInsensitiveContains(search))}}
     private var selected:Spool? {available.first(where:{$0.id==chosenID}) ?? model.stock.first(where:{$0.id==chosenID && model.eligiblePoolSpool($0.id)})}
@@ -48,7 +49,7 @@ struct NativePoolClaim:View {
         .sheet(item:$setup){value in NativeAssignmentWizard(model:model,nfc:nfc,input:AssignmentInput(origin:value.origin,intent:.placement,carrierSetup:value))}
         .sheet(item:$locationEditor){value in NativeMobileEditor(model:model,nfc:nfc,input:value)}
         .sheet(isPresented:$camera,onDismiss:{if let bytes=photoBytes{photoBytes=nil;processPhoto(bytes)}}){ManufacturerPhotoCamera{data in photoBytes=data;camera=false}}
-        .sheet(item:$enrollment,onDismiss:resumeAfterEnrollment){value in NativeIntakeWizard(model:model,input:value,onVerified:{_ in enrollment=nil})}
+        .sheet(item:$enrollment,onDismiss:resumeAfterEnrollment){value in NativeIntakeWizard(model:model,input:value,onVerified:{id in wizardVerifiedID=id;enrollment=nil})}
         .onChange(of:photo){item in if let item=item{Task{if let data=try? await item.loadTransferable(type:Data.self){processPhoto(data)}}}}
         .confirmationDialog("Genau diese Rolle mit diesem QR verbinden?",isPresented:$confirming,titleVisibility:.visible){
             Button("Physische Zuordnung bestätigen"){
@@ -97,6 +98,17 @@ struct NativePoolClaim:View {
         enrollment=IntakeWizardInput(origin:input.origin,draft:draft,photoAlreadyCaptured:photoAlreadyCaptured,forceSpool:true)
     }
     private func resumeAfterEnrollment(){
+        if let id=wizardVerifiedID {
+            wizardVerifiedID=nil
+            if model.verifiedEnrollmentResult?.draftID != linkedDraftID,
+               input.origin==model.origin,model.reviewFresh,model.verifiedServerID != nil,
+               model.reviewState?.rows.contains(where:{$0.id==id && !$0.archived && $0.markerValid && $0.reviewStatus=="CONFIRMED"})==true,
+               model.eligiblePoolSpool(id){
+                chosenID=id;search="";photoStatus="Vorhandene HL-Rolle bestätigt. Bitte physische HC-Zuordnung bestätigen."
+                if let key=draftLinkKey{UserDefaults.standard.removeObject(forKey:key)}
+                return
+            }
+        }
         guard let expected=linkedDraftID,let result=model.verifiedEnrollmentResult,result.draftID==expected,
               result.origin==input.origin,result.origin==model.origin,result.serverID==model.verifiedServerID,
               model.eligiblePoolSpool(result.spoolID) else{photoStatus="HC-QR bleibt frei. Entwurf ggf. fortsetzen oder bestätigte Rolle auswählen.";return}

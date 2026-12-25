@@ -44,7 +44,7 @@ struct NativeEnrollmentEditor:View {
               let product=product,model.verifiedServerID==product.serverID,colorCompatible(product),let form=draft.form,
               let net=Double(draft.labelNet.replacingOccurrences(of:",",with:".")),
               !model.onlineEnrollments.contains(where:{$0.operation.productID==product.productID}) else{return false}
-        return EnrollmentOperation.make(product:product,confirmed:confirmed,labelNet:net,form:form,article:draft.code.isEmpty ? nil:draft.code,serial:draft.serial.isEmpty ? nil:draft.serial,location:draft.location.isEmpty ? nil:draft.location) != nil
+        return EnrollmentOperation.make(product:product,confirmed:confirmed,labelNet:net,form:form,article:draft.code.isEmpty ? nil:draft.code,serial:draft.serial.isEmpty ? nil:draft.serial,location:draft.location.isEmpty ? nil:draft.location,manufacturerLabelSN:PrintedManufacturerLabelSN.clean(draft.printedLabelSN)) != nil
     }
     var body:some View {
         NavigationStack {
@@ -109,7 +109,7 @@ struct NativeEnrollmentEditor:View {
                 if guided{Text("Komplettrolle · freier HC-QR")}else{
                     Picker("Kaufart",selection:$draft.form){Text("Auswählen").tag(EnrollmentForm?.none);ForEach(EnrollmentForm.allCases,id:\.self){type in Text(type.display).tag(Optional(type))}}.onChange(of:draft.form){_ in resetNewProductReview()}
                 }
-                TextField("Seriennummer (optional)",text:$draft.serial).onChange(of:draft.serial){_ in resetNewProductReview()}
+                TextField("Individuell bestätigte Einzelseriennummer (optional)",text:$draft.serial).onChange(of:draft.serial){_ in resetNewProductReview()}
                 TextField("Lagerort (optional)",text:$draft.location).onChange(of:draft.location){_ in resetNewProductReview()}
                 Button("Neues Produkt online prüfen"){
                     preflightChecking=true;resetNewProductReview();Task{newPreflight=await model.loadNewProductPreflight();preflightChecking=false}
@@ -205,7 +205,7 @@ struct NativeEnrollmentEditor:View {
                 ForEach(EnrollmentForm.allCases,id:\.self){form in Text(form.display).tag(Optional(form))}
             }.onChange(of:draft.form){_ in confirmed=false}}
             TextField("Nettogewicht auf Label (g)",text:$draft.labelNet).keyboardType(.decimalPad).onChange(of:draft.labelNet){_ in confirmed=false}
-            TextField("Hersteller-Seriennummer (optional)",text:$draft.serial).textInputAutocapitalization(.never).autocorrectionDisabled().onChange(of:draft.serial){_ in confirmed=false}
+            TextField("Individuell bestätigte Einzelseriennummer (optional)",text:$draft.serial).textInputAutocapitalization(.never).autocorrectionDisabled().onChange(of:draft.serial){_ in confirmed=false}
             TextField("Lagerort (optional)",text:$draft.location).onChange(of:draft.location){_ in confirmed=false}
             Toggle("Genau eine neue, versiegelte physische Rolle/Packung vor mir. Produkt, Kaufart, vorhandene Rollen und aufgedrucktes Nettogewicht abgeglichen.",isOn:$confirmed)
             Button("Neue Rolle online aufnehmen"){

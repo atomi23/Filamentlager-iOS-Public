@@ -10,7 +10,7 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(endpoint.classify("https://filament.example.lan/slots/carriers/show/HC-ABCDEF0123456789"), .carrier("HC-ABCDEF0123456789"))
         XCTAssertEqual(endpoint.classify("HC-ABCDEF0123456789"), .carrier("HC-ABCDEF0123456789"))
         XCTAssertEqual(endpoint.classify("HL-000003"), .spool(3))
-        XCTAssertEqual(endpoint.classify("1510102A"), .product("1510102A"))
+        XCTAssertEqual(endpoint.classify("DEMOART72"), .product("DEMOART72"))
         XCTAssertEqual(endpoint.classify("https://evil.example/slots/carriers/show/HC-ABCDEF0123456789"), .unrecognized)
         XCTAssertEqual(endpoint.classify("https://filament.example.lan/slots/carriers/show/HC-ABCDEF0123456789?foo=1"), .unrecognized)
         XCTAssertEqual(endpoint.classify("RP-0123456789ABCDEF0123456789ABCDEF"), .pack("RP-0123456789ABCDEF0123456789ABCDEF"))
@@ -25,7 +25,7 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(facts.catalogKey, "pla|amber example|1.75|1000")
         XCTAssertNil(LabelFacts.parse("Black\nSome photo").material)
         XCTAssertNil(LabelFacts.parse("PLA PETG\n1.75mm").material)
-        XCTAssertNil(LabelFacts.parse("PLA White\nS/N:0903302032Z").articleCode)
+        XCTAssertNil(LabelFacts.parse("PLA White\nS/N:DEMO12345Z").articleCode)
     }
     func testDecodeCurrentDataShape() throws {
         let stock = #"[{"id":3,"filament":{"id":4,"name":"Support for PLA","vendor":{"name":"Bambu Lab"},"material":"PLA","article_number":"ABC"},"remaining_weight":250,"location":"Regal","archived":false}]"#
@@ -1073,5 +1073,46 @@ final class SharedSpoolAppearanceTests:XCTestCase {
         var vendors=try XCTUnwrap(doc["vendors"] as? [[String:Any]]);vendors[0]["vendor_identity"]=rowHash;doc["vendors"]=vendors
         let changed=try JSONDecoder().decode(SpoolDesignState.self,from:JSONSerialization.data(withJSONObject:doc))
         XCTAssertTrue(changed.valid);XCTAssertNil(changed.liveProfile(purple));XCTAssertEqual(changed.resolve(vendorID:2,carrierID:hc,spoolID:nil,rowIdentity:nil)?.profileID,gray)
+    }
+}
+
+extension CoreTests {
+    func testRepeatablePrintedMakerLabelNeverBecomesArticle() throws {
+        let facts=LabelFacts.parse("PLA White\nS/N: DEMO12345Z\nDEMOART72",barcodes:["DEMO12345Z","DEMOART72"])
+        XCTAssertEqual(facts.printedLabelSN,"DEMO12345Z")
+        XCTAssertEqual(facts.articleCode,"DEMOART72")
+        XCTAssertFalse(PrintedManufacturerLabelSN.valid("HC-ABCDEF0123456789"))
+        XCTAssertFalse(PrintedManufacturerLabelSN.valid("https://example.test/a"))
+        XCTAssertTrue(PrintedManufacturerLabelSN.valid("Abc-123"))
+        XCTAssertEqual(KnownProductMatchPolicy.normalizedName("PLA White (Altbestand)",material:"PLA"),"white")
+        XCTAssertEqual(KnownProductMatchPolicy.displayNumber(1.75),"1,75")
+    }
+    func testPrintedSNAmbiguityDoesNotGuess() {
+        let facts=LabelFacts.parse("PLA White\nS/N: DEMO12345Z\nS/N: DEMO12346Z")
+        XCTAssertNil(facts.printedLabelSN)
+        XCTAssertNil(facts.articleCode)
+        XCTAssertEqual(facts.printedLabelSNCandidates?.count,2)
+    }
+}
+
+extension CoreTests {
+    func testRepeatableLabelEnrollmentUsesVersionedRequestAndExactCAS() throws {
+        let productJSON:[String:Any]=["schema":"mobile-inventory-edit-v1","server_id":"12345678-1234-1234-1234-123456789012","product_id":72,"product_row_identity":String(repeating:"a",count:64),"existing_spool_ids":[71],"eligible":true,"product":["vendor":"Example","name":"PLA White (Altbestand)","material":"PLA","diameter":1.75,"net_grams":1000,"article_number":"DEMOART72","package_form":"spool"]]
+        let p=try JSONDecoder().decode(EnrollmentProduct.self,from:JSONSerialization.data(withJSONObject:productJSON))
+        let first=try XCTUnwrap(EnrollmentOperation.make(product:p,confirmed:true,labelNet:1000,form:.spool,article:"DEMOART72",serial:nil,location:nil,manufacturerLabelSN:"DEMO12345Z"))
+        let second=try XCTUnwrap(EnrollmentOperation.make(product:p,confirmed:true,labelNet:1000,form:.spool,article:"DEMOART72",serial:nil,location:nil,manufacturerLabelSN:"DEMO12345Z"))
+        XCTAssertNotEqual(first.operationID,second.operationID)
+        XCTAssertEqual(first.manufacturerLabelSN,second.manufacturerLabelSN)
+        let request=try first.request(endpoint:endpoint)
+        XCTAssertEqual(request.url?.path,"/mobile/api/v1/enroll/v2")
+        let body=try XCTUnwrap(request.httpBody)
+        let payload=try XCTUnwrap(JSONSerialization.jsonObject(with:body) as? [String:Any])
+        XCTAssertEqual(payload["manufacturer_label_sn"] as? String,"DEMO12345Z")
+        XCTAssertTrue(payload["manufacturer_serial"] is NSNull)
+        XCTAssertEqual(payload["expected_existing_spool_ids"] as? [Int],[71])
+        XCTAssertEqual(try JSONDecoder().decode(EnrollmentOperation.self,from:JSONEncoder().encode(first)),first)
+        XCTAssertNil(EnrollmentOperation.make(product:p,confirmed:true,labelNet:1000,form:.spool,article:"DEMOART72",serial:"DEMO12345Z",location:nil,manufacturerLabelSN:"DEMO12345Z"))
+        let legacy=try XCTUnwrap(EnrollmentOperation.make(product:p,confirmed:true,labelNet:1000,form:.spool,article:"DEMOART72",serial:nil,location:nil))
+        XCTAssertEqual(try legacy.request(endpoint:endpoint).url?.path,"/mobile/api/v1/enroll")
     }
 }

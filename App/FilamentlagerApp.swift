@@ -210,7 +210,7 @@ import UIKit
         usageEstimate=nil
         if let snapshot=offline.snapshots[origin] {
             stock=snapshot.stock;slots=snapshot.slots;carriers=snapshot.carriers;cachedAt=snapshot.fetchedAt
-            status="Gespeicherter Bestand · Verbindung wird geprüft"
+            status="Gespeicherter Bestand Â· Verbindung wird geprüft"
         } else {stock=[];slots=nil;carriers=nil;cachedAt=nil}
         lastSync=nil
     }
@@ -688,6 +688,14 @@ import UIKit
         guard !jobs.contains(where:{$0.origin==host && $0.serverID==serverID && $0.spoolID==spoolID}) else{return}
         jobs.append(PendingLabelEvidence(origin:host,serverID:serverID,productID:productID,spoolID:spoolID,enrollmentRowIdentity:rowIdentity,evidence:evidence));next.labelEvidenceEdits=jobs
     }
+    func readPrintedLabelSN(spoolID:Int) async->SpoolPrintedLabelSN? {
+        guard freshPhysical,let sid=verifiedServerID,let ep=endpoint,stock.contains(where:{$0.id==spoolID}) else{return nil}
+        let g=generation
+        do{let result=try await LANClient(ep).printedLabelSN(spoolID:spoolID)
+            guard generation==g,origin==ep.origin.absoluteString,result.serverID==sid,verifiedServerID==sid,foreground else{return nil}
+            return result
+        }catch{return nil}
+    }
     func readLabelEvidence(spoolID:Int) async->LabelEvidenceSnapshot? {
         guard freshPhysical,let sid=verifiedServerID,let ep=endpoint,let pid=stock.first(where:{$0.id==spoolID})?.filament?.id else{return nil}
         let g=generation
@@ -721,10 +729,10 @@ import UIKit
         }catch{/* Same intent and exact operation retained locally. No new spool or product. */}
     }
     var onlineV5Edits:[PendingV5] {(offline.v5Edits ?? []).filter{$0.origin==origin}}
-    func loadV5Preflight() async->V5Preflight? {
+    func loadV5Preflight(printedLabelSN:String?=nil) async->V5Preflight? {
         guard newProductReady,onlineV5Edits.isEmpty,let sid=verifiedServerID,let ep=endpoint else{return nil}
         let g=generation;let epoch=lifecycle.epoch
-        do{let result=try await LANClient(ep).intakeV5Preflight();guard auxReadCurrent(g:g,epoch:epoch),result.serverID==sid else{return nil};return result}
+        do{let result=try await LANClient(ep).intakeV5Preflight(repeatableSN:PrintedManufacturerLabelSN.clean(printedLabelSN) != nil);guard auxReadCurrent(g:g,epoch:epoch),result.serverID==sid else{return nil};return result}
         catch{guard auxReadCurrent(g:g,epoch:epoch),!InventoryReadLifecycle.isCancellation(error) else{return nil};mobileStatus="Aufnahme mit Restmengen-/Dichteherkunft auf diesem Server noch nicht freigegeben.";return nil}
     }
     func saveV5(preflight:V5Preflight,draft:EnrollmentDraft,productConfirmed:Bool,physicalConfirmed:Bool,createVendor:Bool,deferEvidence:Bool=false) async {
@@ -747,6 +755,8 @@ import UIKit
             if receipt.matches(job.operation),let id=receipt.spoolID {
                 await refresh(allowReplay:false)
                 guard generation==g,origin==job.origin,verifiedServerID==job.operation.serverID,lastSync != nil,v5Readback(receipt,operation:job.operation,id:id) else{mobileStatus="Aufnahme bestätigt, Herkunft oder Restmenge noch nicht exakt zurückgelesen. Original-ID bleibt offen.";return}
+                guard await verifyPrintedLabelSN(job.operation.base.manufacturerLabelSN,id:id,rowIdentity:receipt.rowIdentity,serverID:job.operation.serverID,host:job.origin,g:g) else{mobileStatus="Gedrucktes S/N noch nicht genau zurueckgelesen; derselbe Vorgang bleibt offen.";return}
+                guard generation==g,origin==job.origin,verifiedServerID==job.operation.serverID else{return}
                 var next=offline;next.v5Edits=(next.v5Edits ?? []).filter{$0.id != job.id}
                 if let pid=receipt.productID{captureEvidence(&next,draftID:job.draftID,serverID:job.operation.serverID,productID:pid,spoolID:id,rowIdentity:receipt.rowIdentity,host:job.origin)}
                 if next.enrollmentDrafts?[job.origin]?.draftID==job.draftID{next.enrollmentDrafts?.removeValue(forKey:job.origin)}
@@ -763,6 +773,13 @@ import UIKit
                 jobs[index].status = .conflict;jobs[index].message=receipt.reason ?? "Server hat Aufnahme abgelehnt.";next.v5Edits=jobs;_ = persist(next);mobileStatus=jobs[index].message ?? "Aufnahme-Konflikt"
             }else{mobileStatus="Aufnahmeantwort ungeklärt; keine neue ID."}
         }catch{mobileStatus="Aufnahmeantwort ungeklärt; nur denselben Originalvorgang online erneut prüfen."}
+    }
+    private func verifyPrintedLabelSN(_ raw:String?,id:Int,rowIdentity:String?,serverID:String,host:String,g:Int) async->Bool {
+        guard let raw else{return true}
+        guard let identity=rowIdentity,let ep=endpoint,generation==g,origin==host,verifiedServerID==serverID,foreground else{return false}
+        do{let result=try await LANClient(ep).printedLabelSN(spoolID:id)
+            return generation==g && origin==host && verifiedServerID==serverID && foreground && result.matches(serverID:serverID,spoolID:id,rowIdentity:identity,raw:raw)
+        }catch{return false}
     }
     private func v5Readback(_ receipt:V5Receipt,operation op:V5Operation,id:Int)->Bool {
         let base=op.base
@@ -846,7 +863,13 @@ import UIKit
               onlineCarrierEdits.isEmpty,onlineRefillEdits.isEmpty,onlineProductEdits.isEmpty,onlineNewProductEdits.isEmpty,onlineV5Edits.isEmpty,
               !(offline.enrollmentEdits ?? []).contains(where:{$0.origin==origin && ($0.operation.productID==product.productID || $0.draftID==draft.draftID)}),
               let net=Double(draft.labelNet.replacingOccurrences(of:",",with:".")),let form=draft.form,
-              let op=EnrollmentOperation.make(product:product,confirmed:confirmed,labelNet:net,form:form,article:draft.code.isEmpty ? nil:draft.code,serial:draft.serial.isEmpty ? nil:draft.serial,location:draft.location.isEmpty ? nil:draft.location) else{mobileStatus="Neue Rolle nicht eindeutig bestätigt. Produkt, Packungsart, Nettogewicht und bestehende Rollen prüfen.";return}
+              let op=EnrollmentOperation.make(product:product,confirmed:confirmed,labelNet:net,form:form,article:draft.code.isEmpty ? nil:draft.code,serial:draft.serial.isEmpty ? nil:draft.serial,location:draft.location.isEmpty ? nil:draft.location,manufacturerLabelSN:PrintedManufacturerLabelSN.clean(draft.printedLabelSN)) else{mobileStatus="Neue Rolle nicht eindeutig bestätigt. Produkt, Packungsart, Nettogewicht und bestehende Rollen prüfen.";return}
+        if op.manufacturerLabelSN != nil {
+            guard let ep=endpoint,foreground else{return};let g=generation;let sid=op.serverID;let host=origin
+            do{let cap=try await LANClient(ep).repeatableLabelSNCapability()
+                guard generation==g,origin==host,verifiedServerID==sid,foreground,!busy,!mutationBusy,!dataMutationBusy,onlineEnrollments.isEmpty,onlineV5Edits.isEmpty,onlineNewProductEdits.isEmpty,onlineCarrierEdits.isEmpty,onlineRefillEdits.isEmpty,onlineProductEdits.isEmpty,cap.serverID==sid else{mobileStatus="Server oder Vorgang hat sich geaendert. Entwurf bleibt erhalten.";return}
+            }catch{mobileStatus="Gedrucktes S/N auf diesem Server noch nicht speicherbar. Entwurf bleibt erhalten, keine Rolle angelegt.";return}
+        }
         let job=PendingEnrollment(origin:origin,draftID:draft.draftID,operation:op,status:.uncertain,message:"Aufnahme noch nicht bestätigt.")
         var next=offline;next.enrollmentEdits=(next.enrollmentEdits ?? [])+[job];var drafts=next.enrollmentDrafts ?? [:];drafts[origin]=draft;next.enrollmentDrafts=drafts
         guard persist(next) else{return};await submitEnrollment(job,deferEvidence:deferEvidence)
@@ -868,6 +891,8 @@ import UIKit
                 guard generation==g,origin==job.origin,verifiedServerID==job.operation.serverID,lastSync != nil,stock.contains(where:{$0.id==id && $0.filament?.id==job.operation.productID && $0.initialWeight==receipt.initialWeight && $0.remainingWeight==receipt.remainingWeight}),
                       slots?.rows?.contains(where:{$0.id==id && $0.packageForm==expectedForm})==true,
                       baseline?.inventory.rows.contains(where:{$0.spoolID==id && $0.rowIdentity==receipt.rowIdentity})==true else{mobileStatus="Neue Rolle serverseitig bestätigt, erneuter Bestandscheck noch uneindeutig; dieselbe ID bleibt offen.";return}
+                guard await verifyPrintedLabelSN(job.operation.manufacturerLabelSN,id:id,rowIdentity:receipt.rowIdentity,serverID:job.operation.serverID,host:job.origin,g:g) else{mobileStatus="Gedrucktes S/N noch nicht genau zurueckgelesen; derselbe Vorgang bleibt offen.";return}
+                guard generation==g,origin==job.origin,verifiedServerID==job.operation.serverID else{return}
                 var next=offline;next.enrollmentEdits=(next.enrollmentEdits ?? []).filter{$0.id != job.id}
                 captureEvidence(&next,draftID:job.draftID,serverID:job.operation.serverID,productID:job.operation.productID,spoolID:id,rowIdentity:receipt.rowIdentity,host:job.origin)
                 if next.enrollmentDrafts?[job.origin]?.draftID==job.draftID{next.enrollmentDrafts?.removeValue(forKey:job.origin)}
@@ -1480,7 +1505,7 @@ struct MainView: View {
                 Text("Verbunden. Das orange Uhrsymbol zeigt offene Vorgänge, keinen Verbindungsfehler.").font(.caption)
             }
             if let date = model.cachedAt { Text("Bestandsstand: "+date.formatted()).font(.caption) }
-            if model.busy{Text("Verbindung wird geprüft …").font(.caption).foregroundStyle(.secondary)}
+            if model.busy{Text("Verbindung wird geprüft â€¦").font(.caption).foregroundStyle(.secondary)}
             else if !model.freshPhysical && model.cachedAt != nil {Text("Offline / noch nicht bestätigt – physische Zuordnungen gesperrt").font(.caption).foregroundStyle(.orange)}
             if !model.busy && !model.mobileStatus.isEmpty {Text(model.mobileStatus).font(.caption)}
             if !model.offlineError.isEmpty {Text(model.offlineError).font(.caption).foregroundStyle(.red)}

@@ -248,6 +248,8 @@ public struct LabelFacts: Codable, Equatable, Sendable {
     public var diameter: Double?
     public var netGrams: Double?
     public var articleCode: String?
+    public var printedLabelSN: String?
+    public var printedLabelSNCandidates: [String]?
     public var vendor:String?
     public var density:Double?
     public var nozzleMin: Int?, nozzleMax: Int?, bedMin: Int?, bedMax: Int?
@@ -300,14 +302,25 @@ public struct LabelFacts: Codable, Equatable, Sendable {
             }
             if Set(names.map(Self.norm)).count==1{facts.name=names.first}
         }
+        // "S/N" on a manufacturer sticker is raw repeatable label evidence, not a unique HL/HC identity.
+        var printedSNs:[String]=[]
+        let prefix = #"^\s*(?:S\s*/?\s*N|Serial(?:\s*(?:No\.?|Number))?|Seriennummer)(?=\s|[:=]|$)\s*[:=]?\s*(.*)$"#
+        for (index,line) in lines.enumerated() {
+            guard let match=captures(prefix,in:line).first,match.count>1 else{continue}
+            let tail=match[1].trimmingCharacters(in:.whitespacesAndNewlines)
+            let raw=tail.isEmpty && index+1<lines.count ? lines[index+1].trimmingCharacters(in:.whitespacesAndNewlines):tail
+            if !raw.isEmpty,PrintedManufacturerLabelSN.valid(raw),!printedSNs.contains(raw){printedSNs.append(raw)}
+        }
+        facts.printedLabelSNCandidates=printedSNs.isEmpty ? nil:printedSNs
+        if printedSNs.count==1{facts.printedLabelSN=printedSNs[0]}
         let textCodes=lines.compactMap{ line -> String? in
             let t=line.trimmingCharacters(in:.whitespacesAndNewlines)
             guard t.range(of:#"^(?=[A-Z0-9]*\d)[A-Z0-9]{7,20}$"#,options:[.regularExpression,.caseInsensitive]) != nil else{return nil}
             return t
         }
         // Only manufacturer product codes. Never consume a carrier QR, URL, serial or pairing payload.
-        let safeCodes=(barcodes+textCodes).map{$0.trimmingCharacters(in:.whitespacesAndNewlines)}.filter{
-            EnrollmentOperation.validCode($0) && $0.range(of:#"^(?:HL|HC|RP)-"#,options:[.regularExpression,.caseInsensitive])==nil && !$0.contains("://")
+        let safeCodes=(barcodes+textCodes).map{$0.trimmingCharacters(in:.whitespacesAndNewlines)}.filter{candidate in
+            EnrollmentOperation.validCode(candidate) && !printedSNs.contains(where:{$0.caseInsensitiveCompare(candidate) == .orderedSame}) && candidate.range(of:#"^(?:HL|HC|RP)-"#,options:[.regularExpression,.caseInsensitive])==nil && !candidate.contains("://")
         }
         var uniqueCodes:[String]=[]
         for code in safeCodes where !uniqueCodes.contains(where:{$0.caseInsensitiveCompare(code) == .orderedSame}) {uniqueCodes.append(code)}
@@ -758,6 +771,13 @@ extension LANClient {
 }
 
 extension LANClient {
+    public func repeatableLabelSNCapability() async throws->RepeatableLabelSNCapability {
+        let cap=try await get("/mobile/api/v1/enroll/v2",as:RepeatableLabelSNCapability.self);guard cap.valid else{throw APIError.invalidData};return cap
+    }
+    public func printedLabelSN(spoolID:Int) async throws->SpoolPrintedLabelSN {
+        guard spoolID>0 else{throw APIError.invalidData}
+        let value=try await get("/mobile/api/v1/spool/\(spoolID)/label-sn",as:SpoolPrintedLabelSN.self);guard value.valid,value.spoolID==spoolID else{throw APIError.invalidData};return value
+    }
     public func enrollmentProduct(_ id:Int) async throws->EnrollmentProduct {
         guard id>0 else{throw APIError.invalidData}
         let product=try await get("/mobile/api/v1/enroll/product/\(id)",as:EnrollmentProduct.self)
@@ -819,8 +839,8 @@ public extension LANClient {
 }
 
 public extension LANClient {
-    func intakeV5Preflight() async throws->V5Preflight {
-        let r=try await get("/mobile/api/v1/enroll/new-product-v5",as:V5Preflight.self);guard r.valid else{throw APIError.invalidData};return r
+    func intakeV5Preflight(repeatableSN:Bool=false) async throws->V5Preflight {
+        let r=try await get(repeatableSN ? "/mobile/api/v1/enroll/new-product-v6":"/mobile/api/v1/enroll/new-product-v5",as:V5Preflight.self);guard r.valid,r.supportsRepeatableSN==repeatableSN else{throw APIError.invalidData};return r
     }
     func enrollV5(_ op:V5Operation) async throws->V5Receipt {
         let request=try op.request(endpoint:endpoint),pair=try await session.data(for:request)

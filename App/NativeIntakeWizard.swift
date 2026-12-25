@@ -9,6 +9,7 @@ struct IntakeWizardInput:Identifiable {
     var photoAlreadyCaptured=false
     var forceSpool=false
 }
+private struct IntakeExistingReviewChoice:Identifiable {let id:Int}
 private enum IntakePage:Equatable {
     case resume,condition,photo,photoReview,form,known,catalog,vendor,material,name,color,customColor,diameter,nominal,remainingSource,remainingValue,densitySource,densityValue,vendorPermission,review
 }
@@ -38,6 +39,8 @@ private enum IntakePage:Equatable {
     }
     @State private var note=""
     @State private var known:EnrollmentProduct?
+    @State private var existingReviewChoice:IntakeExistingReviewChoice?
+    @State private var existingReviewVerifiedID:Int?
     @State private var knownEvidence:ProductLabelEvidence?
     @State private var knownRejected=false
     @State private var catalogSearched=false
@@ -73,6 +76,12 @@ private enum IntakePage:Equatable {
         .task{begin()}
         .onChange(of:model.verifiedServerID){_ in if !busy{finishVerified()}}
         .onChange(of:scenePhase){phase in if phase == .active,!busy{finishVerified()}}
+        .sheet(item:$existingReviewChoice,onDismiss:finishExistingReview){choice in
+            NativeInventoryReview(model:model,origin:input.origin,initialSpoolID:choice.id,onConfirmedExisting:{id in
+                guard id==choice.id,input.origin==model.origin else{return}
+                existingReviewVerifiedID=id;existingReviewChoice=nil
+            })
+        }
         .sheet(isPresented:$camera,onDismiss:{if let bytes=photoBytes{photoBytes=nil;readPhoto(bytes)}}){ManufacturerPhotoCamera{data in photoBytes=data;camera=false}}
         .onChange(of:photo){item in if let item=item{Task{if let data=try? await item.loadTransferable(type:Data.self){readPhoto(data)}}}}
         .confirmationDialog("Vorhandenen Entwurf ersetzen?",isPresented:$replaceDraft,titleVisibility:.visible){
@@ -170,6 +179,9 @@ private enum IntakePage:Equatable {
             TextField("Durchmesser (mm)",text:Binding(get:{draft.diameterText ?? ""},set:{draft.diameterText=$0})).keyboardType(.decimalPad).textFieldStyle(.roundedBorder)
             TextField("Etikett-Netto (g)",text:$draft.labelNet).keyboardType(.decimalPad).textFieldStyle(.roundedBorder)
             TextField("Artikelcode (falls vorhanden)",text:$draft.code).textFieldStyle(.roundedBorder).textInputAutocapitalization(.characters)
+            TextField("Gedrucktes S/N (optional)",text:Binding(get:{draft.printedLabelSN ?? ""},set:{draft.printedLabelSN=PrintedManufacturerLabelSN.clean($0)})).textFieldStyle(.roundedBorder).textInputAutocapitalization(.never).autocorrectionDisabled()
+            if draft.printedLabelSN != nil{Text("Gedrucktes S/N kann sich wiederholen. Es ist keine eindeutige Rollen-ID.").font(.caption).foregroundStyle(.secondary)}
+            if let choices=draft.labelFacts?.printedLabelSNCandidates,choices.count>1{Text("Mehrere S/N erkannt. Bei Bedarf eins bestätigen.").font(.caption).foregroundStyle(.orange);ForEach(choices,id:\.self){value in Button(value){draft.printedLabelSN=value}.buttonStyle(.bordered)}}
             if let facts=draft.labelFacts {
                 if facts.articleConflict {
                     Text("Mehrere Codes erkannt – richtigen Artikelcode wählen oder korrigieren.").font(.caption).foregroundStyle(.orange)
@@ -184,7 +196,7 @@ private enum IntakePage:Equatable {
             }
             Text("Bestätigte Etikettwerte werden nach erfolgreicher Aufnahme zentral gespeichert. Kein automatisch eingestelltes Druckprofil.").font(.caption).foregroundStyle(.secondary)
             big("Angaben prüfen und weiter"){
-                if draft.code.isEmpty || EnrollmentOperation.validCode(draft.code){draft.confirmedLabelEvidence=true;if draft.form==nil{go(.form)}else{afterForm()}}
+                if (draft.code.isEmpty || EnrollmentOperation.validCode(draft.code)) && PrintedManufacturerLabelSN.valid(draft.printedLabelSN){draft.confirmedLabelEvidence=true;if draft.form==nil{go(.form)}else{afterForm()}}
                 else{note="Artikelcode ungültig. Bitte korrigieren."}
             }
             Button("Foto erneut aufnehmen"){go(.photo)}.buttonStyle(.borderless)
@@ -219,15 +231,45 @@ private enum IntakePage:Equatable {
     private var formQuestion:some View {
         VStack(spacing:12){big("Komplettrolle"){draft.form = .spool;afterForm()};big("Nachfüllpackung (Refill)"){draft.form = .refillPack;afterForm()}}
     }
+    private func knownColorHex(_ product:EnrollmentProduct)->String? {
+        guard let colors=model.stock.first(where:{$0.filament?.id==product.productID})?.filament?.colors,colors.count==1,let color=colors.first,color.alpha==255 else{return nil}
+        return String(color.hex.prefix(6))
+    }
+    private func knownMatch(_ product:EnrollmentProduct)->KnownProductMatch {
+        KnownProductMatchPolicy.evaluate(draft,product:product,verifiedServerID:model.verifiedServerID,knownColorHex:knownColorHex(product))
+    }
+    private func knownReviewIDs(_ product:EnrollmentProduct)->[Int] {
+        guard model.reviewFresh,let state=model.reviewState,state.valid,state.scopeActive,state.serverID==product.serverID else{return []}
+        return product.existingSpoolIDs.filter{id in state.rows.contains(where:{$0.spoolID==id && !$0.archived && $0.reviewStatus=="NEEDS_REVIEW"}) && model.stock.contains(where:{$0.id==id && $0.filament?.id==product.productID})}
+    }
+    private func finishExistingReview(){
+        guard let id=existingReviewVerifiedID else{return};existingReviewVerifiedID=nil
+        guard !hasPending,!handedOff,input.origin==model.origin,model.reviewFresh,let p=known,model.verifiedServerID==p.serverID,
+              p.existingSpoolIDs.contains(id),model.stock.contains(where:{$0.id==id && $0.filament?.id==p.productID}),model.reviewState?.rows.contains(where:{$0.spoolID==id && !$0.archived && $0.markerValid && $0.reviewStatus=="CONFIRMED"})==true else{note="Vorhandene Rolle noch nicht exakt bestätigt. Entwurf bleibt erhalten.";return}
+        // User explicitly chose the existing physical role; do not generate a new enrollment operation.
+        model.dropEnrollmentDraft(draft);handedOff=true;onVerified(id)
+    }
     private var knownQuestion:some View {
         VStack(alignment:.leading,spacing:12){
             if let product=known {
+                let match=knownMatch(product)
+                let knownNameDiffers=match == .nameDiffers
+                let reviewIDs=knownReviewIDs(product)
                 Text(product.product.vendor+" · "+product.product.name).font(.headline)
-                Text("\(product.product.material) · \(product.product.diameter) mm · \(product.product.netGrams) g")
+                Text(product.product.material+" · "+KnownProductMatchPolicy.displayNumber(product.product.diameter)+" mm · "+KnownProductMatchPolicy.displayNumber(product.product.netGrams)+" g")
+                if product.product.name.localizedCaseInsensitiveContains("(Altbestand)"){Text("Altbestand ist eine alte Katalogbezeichnung, keine Rollen-ID.").font(.caption).foregroundStyle(.secondary)}
                 if let spool=model.stock.first(where:{$0.filament?.id==product.productID}){MaterialColorSwatches(colors:spool.filament?.colors ?? [],vendor:spool.filament?.vendor?.name,spoolDesign:model.spoolDesignDefault(vendorID:spool.filament?.vendor?.id))}
                 if let evidence=knownEvidence{ForEach(evidence.lines,id:\.self){Text($0).font(.caption)}}
-                if !product.eligible{Text(product.reason ?? "Dieses Produkt kann derzeit nicht aufgenommen werden.").font(.caption).foregroundStyle(.orange)}
-                big("Ja, genau dieses Produkt"){acceptKnown(product)}.disabled(!product.eligible)
+                if match == .hardConflict{Text(product.reason ?? "Artikelcode, Hersteller, Material, Gewicht, Durchmesser, Kaufart oder bestätigte Farbe widersprechen sich. Bitte korrigieren.").font(.caption).foregroundStyle(.orange)}
+                if knownNameDiffers{Text("Bezeichnung auf dem Etikett weicht ab. Vergleiche die tatsächliche Farbe und das Produkt; nur bei Übereinstimmung bestätigen.").font(.caption).foregroundStyle(.orange)}
+                if !reviewIDs.isEmpty && match != .hardConflict {
+                    Text("Ist das eine der vorhandenen, noch nicht bestätigten Rollen?").font(.headline)
+                    ForEach(reviewIDs,id:\.self){id in Button("Vorhandene Rolle bestätigen · #\(id)"){guard model.saveEnrollmentDraft(draft) else{note="Entwurf konnte nicht sicher gesichert werden.";return};existingReviewChoice=IntakeExistingReviewChoice(id:id)}.buttonStyle(.bordered)}
+                    Text("Nur für eine weitere physische Rolle neu aufnehmen. Gedrucktes S/N kann identisch sein.").font(.caption)
+                }else if !model.reviewFresh && !product.existingSpoolIDs.isEmpty{
+                    Button("Bestandsprüfung aktualisieren"){Task{await model.refresh(allowReplay:false)}}.buttonStyle(.bordered)
+                }
+                big(knownNameDiffers ? "Gleiches Produkt und Farbe bestätigen":(reviewIDs.isEmpty ? "Ja, genau dieses Produkt":"Weitere identische Rolle hinzufügen")){acceptKnown(product,confirmNameDifference:knownNameDiffers)}.disabled(match == .hardConflict)
                 Button("Code oder Etikett korrigieren"){known=nil;knownEvidence=nil;knownRejected=false;go(.photoReview)}.buttonStyle(.borderless)
             }
         }
@@ -317,7 +359,8 @@ private enum IntakePage:Equatable {
     private var reviewQuestion:some View {
         VStack(alignment:.leading,spacing:8){
             Text("\(draft.vendor ?? "") · \(draft.name)").font(.headline)
-            Text("\(draft.material) · \(draft.diameterText ?? "–") mm")
+            Text("\(draft.material) · \(IntakeDraftPolicy.number(draft.diameterText).map(KnownProductMatchPolicy.displayNumber) ?? "-") mm")
+            if let raw=draft.printedLabelSN{Text("Gedrucktes S/N: "+raw).font(.caption);Text("Kann sich wiederholen; eigene HL-ID bleibt eindeutig.").font(.caption).foregroundStyle(.secondary)}
             if let color=draft.color {HStack{RoundedRectangle(cornerRadius:5).fill(colorFor(color.hex)).frame(width:28,height:23);Text(color.name+" · #"+color.hex)}}
             Text("Neu / gebraucht: \(draft.condition == .sealed ? "Neu, versiegelt":"Gebraucht")")
             Text("Netto laut Etikett: \(draft.labelNet) g")
@@ -423,14 +466,9 @@ private enum IntakePage:Equatable {
             }catch{busy=false;nextFact();note="Katalog nicht erreichbar. Erkanntes bleibt erhalten; offene Daten bitte ergänzen."}
         }
     }
-    private func acceptKnown(_ product:EnrollmentProduct){
-        guard product.eligible,product.serverID==model.verifiedServerID else{note="Produkt nicht zur Aufnahme freigegeben.";return}
-        if (!draft.material.isEmpty && LabelFacts.norm(draft.material) != LabelFacts.norm(product.product.material)) ||
-            (IntakeDraftPolicy.number(draft.diameterText).map{$0 != product.product.diameter}==true) ||
-            (draft.vendor.map{LabelFacts.norm($0) != LabelFacts.norm(product.product.vendor)}==true) {note="Etikett und Artikelcode widersprechen sich. Bitte anderes Produkt wählen.";return}
-        if let key=draft.catalogFacts.catalogKey,let knownKey=LabelFacts.key(name:product.product.name,material:product.product.material,diameter:product.product.diameter,net:product.product.netGrams),key != knownKey{note="Produktname / Farbe weicht vom Etikett ab.";return}
-        if let net=IntakeDraftPolicy.number(draft.labelNet),net != product.product.netGrams {note="Nenngewicht weicht ab. Bitte andere Variante wählen.";return}
-        if let package=product.product.packageForm,package != draft.form{note="Kaufart weicht ab. Bitte andere Variante wählen.";return}
+    private func acceptKnown(_ product:EnrollmentProduct,confirmNameDifference:Bool=false){
+        let match=knownMatch(product)
+        guard match != .hardConflict,match != .nameDiffers || confirmNameDifference else{note="Etikett und Artikelcode widersprechen sich oder die Abweichung ist nicht bestätigt.";return}
         if let f=model.stock.first(where:{$0.filament?.id==product.productID})?.filament, f.colors.count==1,let color=f.colors.first,color.alpha==255{draft.color=EnrollmentDraftColor.custom(name:product.product.name,hex:String(color.hex.prefix(6)),exact:true)}
         draft.vendor=product.product.vendor;draft.name=product.product.name;draft.material=product.product.material;draft.diameterText=String(product.product.diameter);draft.labelNet=String(product.product.netGrams);draft.productID=product.productID
         if IntakeDraftPolicy.remainingValid(draft){afterRemaining()}else{go(.remainingSource)}
@@ -513,7 +551,7 @@ private enum IntakePage:Equatable {
                 await model.retryV5(job,deferEvidence:true)
             }else if decision == .newOperation,let product=known,draft.condition == .sealed{
                 await model.saveEnrollment(product:product,draft:draft,confirmed:true,deferEvidence:true)
-            }else if decision == .newOperation,known==nil,IntakeDraftPolicy.densityValid(draft),let preflight=await model.loadV5Preflight(){
+            }else if decision == .newOperation,known==nil,IntakeDraftPolicy.densityValid(draft),let preflight=await model.loadV5Preflight(printedLabelSN:draft.printedLabelSN){
                 await model.saveV5(preflight:preflight,draft:draft,productConfirmed:true,physicalConfirmed:true,createVendor:createVendor,deferEvidence:true)
             }else{busy=false;note="Aufnahme derzeit nicht freigegeben. Entwurf bleibt gespeichert.";return}
             busy=false;finishVerified()
