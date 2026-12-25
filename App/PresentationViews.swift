@@ -138,11 +138,12 @@ struct DashboardEqualRowLayout:Layout {
 struct DashboardStatus:View {
     let name:String
     let fresh:Bool
+    let checking:Bool
     let count:Int?
     let needsReview:Int?
     var body:some View {
         VStack(alignment:.leading,spacing:4){
-            HStack{Label(fresh ? "Verbunden":"Noch nicht bestätigt",systemImage:fresh ? "checkmark.circle.fill":"wifi.slash").font(.caption.bold()).foregroundStyle(fresh ? Color.green:Color.orange);Spacer();Text(name).font(.caption).lineLimit(1)}
+            HStack{Label(checking ? "Verbindung wird geprüft":fresh ? "Verbunden":"Noch nicht bestätigt",systemImage:checking ? "arrow.triangle.2.circlepath":fresh ? "checkmark.circle.fill":"wifi.slash").font(.caption.bold()).foregroundStyle(checking ? Color.secondary:fresh ? Color.green:Color.orange);Spacer();Text(name).font(.caption).lineLimit(1)}
             ViewThatFits(in:.horizontal) {
                 HStack(alignment:.firstTextBaseline,spacing:6){countLabel;Spacer();reviewLabel}
                 VStack(alignment:.leading,spacing:3){countLabel;reviewLabel}

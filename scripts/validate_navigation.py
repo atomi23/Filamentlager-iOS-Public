@@ -34,9 +34,11 @@ class NavigationTests(unittest.TestCase):
         self.assertIn("NavigationLink{threeDPrinterView}",APP)
     def test_status(self):
         self.assertIn("selectedTab=3;menuStatusActive=true",APP)
+        self.assertIn("Button{showBadgeInfo=true}",APP)
         self.assertIn(".navigationDestination(isPresented:$menuStatusActive){statusView}",APP)
         self.assertIn("if !model.offlineError.isEmpty",APP)
-        self.assertIn("if !model.freshPhysical || onlinePendingCount>0",APP)
+        self.assertIn("if !model.freshPhysical{return",APP)
+        self.assertIn("if onlinePendingCount>0 || !model.queuedEdits.isEmpty",APP)
     def test_sort_policy(self):
         for token in ("a.id<b.id","localizedStandardCompare","remainingWeight","Unbekannt","enum InventoryPresentation"):
             self.assertIn(token,CORE)

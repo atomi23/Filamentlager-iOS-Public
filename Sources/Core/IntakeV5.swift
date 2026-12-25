@@ -6,12 +6,58 @@ import FoundationNetworking
 public enum IntakeCondition:String,Codable,Equatable {case sealed,used,unknown}
 public enum DensityProvenance:String,Codable,Equatable {case manufacturerValue="manufacturer_value",userApprovedMaterialEstimate="user_approved_material_estimate"}
 public enum RemainingProvenance:String,Codable,Equatable {case labelNominal="label_nominal",userEstimate="user_estimate",measuredNet="measured_net"}
+public enum AutomaticDensitySource:Equatable {
+    case manufacturerLabel,catalogEstimate,materialEstimate
+    public var provenance:DensityProvenance{self == .manufacturerLabel ? .manufacturerValue:.userApprovedMaterialEstimate}
+    public var display:String{switch self{case .manufacturerLabel:return "Herstelleretikett";case .catalogEstimate:return "Katalogwert (geschätzt)";case .materialEstimate:return "Materialrichtwert (geschätzt)"}}
+}
+public struct AutomaticDensitySuggestion:Equatable {
+    public let value:Double
+    public let source:AutomaticDensitySource
+}
 public enum IntakeDraftPolicy {
     public static func number(_ text:String?)->Double? {
         guard let text=text,let value=Double(text.replacingOccurrences(of:",",with:".")),value.isFinite else{return nil};return value
     }
     public static func materialDensityReference(_ material:String)->Double? {
         switch material.trimmingCharacters(in:.whitespacesAndNewlines).uppercased(){case "PETG":return 1.27;case "PLA":return 1.24;case "ABS":return 1.04;default:return nil}
+    }
+    /// Never change an existing product or an explicitly confirmed density.
+    /// Only plain material classes may use their established approximate reference without a separate prompt.
+    public static func automaticDensity(_ draft:EnrollmentDraft)->AutomaticDensitySuggestion? {
+        guard draft.productID==nil else{return nil}
+        let current=number(draft.densityText)
+        if draft.confirmedLabelEvidence==true,let label=draft.labelFacts?.density,label.isFinite,(0.1...30).contains(label),
+           current==nil || current==label {
+            return AutomaticDensitySuggestion(value:label,source:.manufacturerLabel)
+        }
+        let material=draft.material.trimmingCharacters(in:.whitespacesAndNewlines).uppercased()
+        guard let reference=materialDensityReference(material) else{return nil}
+        let name=draft.name.lowercased()
+        // Material often says PLA/PETG even on specialty packages; do not infer a base-polymer density.
+        let special=["pla+","pla +","petg+","abs+","plus","silk","matte","matt","wood","holz","carbon","fiber","fibre","glas","glass","glow","metal","metall","marble","marmor","stone","stein","foam","schaum","lightweight","lw-","tough","high speed","high-speed","blend","reinforced","filled","gefüllt","verbund","esd","conductive","flamm","htpla","hyper","rapid","cf "," gf","-cf","-gf"]
+        let tokens=Set(name.split(whereSeparator:{!$0.isLetter && !$0.isNumber}).map(String.init))
+        guard !special.contains(where:{name.contains($0)}),!tokens.contains("cf"),!tokens.contains("gf") else{return nil}
+        let suggestion:AutomaticDensitySuggestion
+        if let hint=draft.catalogDensityHint,hint.isFinite,(0.1...30).contains(hint){
+            suggestion=AutomaticDensitySuggestion(value:hint,source:.catalogEstimate)
+        }else{suggestion=AutomaticDensitySuggestion(value:reference,source:.materialEstimate)}
+        guard current==nil || current==suggestion.value else{return nil}
+        return suggestion
+    }
+    public static func prepareAutomaticDensity(_ draft:inout EnrollmentDraft)->Bool {
+        guard !densityValid(draft),let suggestion=automaticDensity(draft) else{return false}
+        draft.densityText=String(suggestion.value);draft.densityProvenance=suggestion.source.provenance
+        // Estimates become approved only on the final physical-role confirmation.
+        draft.confirmedDensityEstimate=false
+        return true
+    }
+    public static func confirmAutomaticDensity(_ draft:inout EnrollmentDraft)->Bool {
+        if densityValid(draft){return true}
+        guard let suggestion=automaticDensity(draft),suggestion.source.provenance == .userApprovedMaterialEstimate,
+              draft.densityProvenance==suggestion.source.provenance,number(draft.densityText)==suggestion.value else{return false}
+        draft.confirmedDensityEstimate=true
+        return true
     }
     public static func remainingValid(_ draft:EnrollmentDraft)->Bool {
         guard let condition=draft.condition,let nominal=number(draft.labelNet),nominal>0,let value=number(draft.remainingText),value>=0,value<=nominal,
@@ -99,4 +145,16 @@ public struct PendingV5:Codable,Identifiable,Equatable {
     public let operation:V5Operation
     public var status:MobileQueueStatus
     public var message:String?
+}
+
+/// One explicit user confirmation either starts one operation or rechecks its durable original.
+public enum IntakeSubmitDecision:Equatable {
+    case blocked,newOperation,retryEnrollment,retryV5
+    public static func choose(busy:Bool,handedOff:Bool,active:Bool,remainingValid:Bool,enrollment:MobileQueueStatus?,v5:MobileQueueStatus?)->Self {
+        guard !busy,!handedOff,active else{return .blocked}
+        if enrollment != nil && v5 != nil{return .blocked}
+        if let status=enrollment{return status == .uncertain ? .retryEnrollment:.blocked}
+        if let status=v5{return status == .uncertain ? .retryV5:.blocked}
+        return remainingValid ? .newOperation:.blocked
+    }
 }

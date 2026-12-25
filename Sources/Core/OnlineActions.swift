@@ -176,7 +176,7 @@ public struct CarrierOperation:Codable,Equatable {
         return request
     }
 }
-public struct CarrierReceipt:Decodable {
+public struct CarrierReceipt:Codable,Equatable {
     public let status:String
     public let reason:String?
     public let carrierID:String?
@@ -218,8 +218,20 @@ public struct PendingCarrierEdit:Codable,Identifiable,Equatable {
     public let operation:CarrierOperation
     public var status:MobileQueueStatus
     public var message:String?
+    public var matchedReceipt:CarrierReceipt?=nil
 }
 extension CarrierState {
+    /// A legacy pending mark may be closed read-only only if the fresh canonical server proof
+    /// itself names the exact original operation, physical fill, epoch and label.
+    public func confirmsPackagingOperation(_ op:CarrierOperation,endpoint:ServerEndpoint)->Bool {
+        guard op.valid,op.action == .markPackaging,canPilot,(revision ?? -1)>op.revision,
+              let cid=op.carrierRef,let epoch=op.epoch,let u=endpoint.carrierURL(cid),
+              carriers.filter({$0.id==cid}).count==1,let c=carriers.first(where:{$0.id==cid}),
+              c.currentFillID==op.fillID,c.epoch==epoch,c.isPackagingFoil,!c.active,
+              c.label?.kind=="carrier",c.label?.labelID==cid,c.label?.url==u.absoluteString,c.label?.nfcURL==u.absoluteString,
+              let proof=c.packagingFoil,proof.operationID==op.operationID,proof.fillID==op.fillID,proof.epoch==epoch,!proof.confirmedAt.isEmpty else{return false}
+        return pilotURL(endpoint:endpoint,carrier:c)==u
+    }
     public var canPilot:Bool {
         guard fixture==false,carrierAuthority=="MANUAL_PILOT_ONLY",errors==[],carrierErrors==[],nativeSync=="OFF",usageSync=="OFF",let r=revision,r>=0,let t=carrierSnapshotToken,onlineHash(t) else{return false}
         if let writer=nativeWriter {

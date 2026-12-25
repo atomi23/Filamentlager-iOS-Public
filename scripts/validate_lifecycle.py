@@ -4,7 +4,7 @@ app=(root/"App/FilamentlagerApp.swift").read_text(encoding="utf-8-sig")
 obs=(root/"App/MobileEditor.swift").read_text(encoding="utf-8-sig")
 core=(root/"Sources/Core/FilamentCore.swift").read_text(encoding="utf-8-sig")
 def segment(a,b): return app.split(a,1)[1].split(b,1)[0]
-auto=segment("func autoRefreshIfNeeded()", "private func replayEdits")
+auto=segment("func autoRefreshIfNeeded()", "func retryGuidedLocation")
 refresh=segment("func refresh(allowReplay:Bool=true)", "func accept(")
 replay=segment("private func replayEdits", "var onlineProductEdits")
 root_observers=segment("private var basicObservedView", "private var dialogView")

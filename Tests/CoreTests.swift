@@ -789,15 +789,21 @@ extension CoreTests {
         let foil:[String:Any]=["operation_id":mark.operationID,"fill_id":3,"epoch":1,"confirmed_at":"2026-01-01T00:00:00Z"]
         let label=["kind":"carrier","id":pending.id,"url":url.absoluteString,"nfc_url":url.absoluteString]
         var receiptRaw:[String:Any]=["status":"CARRIER_SAVED","action":"mark_packaging","fixture":false,"carrier_id":pending.id,"epoch":1,"current_fill_id":3,"active":false,"revision":2,"label":label,"native_sync":"OFF","usage_sync":"OFF","production_native_changed":false,"weight_changed":false,"rfid_changed":false,"attachment_status":"PACKAGING_FOIL","packaging_foil":foil]
-        let receipt=try JSONDecoder().decode(CarrierReceipt.self,from:JSONSerialization.data(withJSONObject:receiptRaw));XCTAssertTrue(receipt.matches(mark,endpoint:ep));XCTAssertFalse(receipt.readback(before,endpoint:ep))
-        entries[0]["attachment_status"]="PACKAGING_FOIL";entries[0]["packaging_foil"]=foil;raw["carriers"]=entries;raw["revision"]=2;let onFoil=try state(),carrier=try XCTUnwrap(onFoil.carriers.first);XCTAssertTrue(carrier.isPackagingFoil);XCTAssertFalse(carrier.active);XCTAssertEqual(carrier.id,original.id);XCTAssertTrue(receipt.readback(onFoil,endpoint:ep));XCTAssertNil(CarrierOperation.makeMarkPackaging(state:onFoil,carrier:carrier,endpoint:ep,confirmed:true));XCTAssertNil(CarrierOperation.makeActivate(state:onFoil,carrier:carrier,endpoint:ep,verified:url,confirmed:true))
+        let receipt=try JSONDecoder().decode(CarrierReceipt.self,from:JSONSerialization.data(withJSONObject:receiptRaw));XCTAssertTrue(receipt.matches(mark,endpoint:ep));XCTAssertFalse(receipt.readback(before,endpoint:ep));XCTAssertFalse(before.confirmsPackagingOperation(mark,endpoint:ep))
+        entries[0]["attachment_status"]="PACKAGING_FOIL";entries[0]["packaging_foil"]=foil;raw["carriers"]=entries;raw["revision"]=2;let onFoil=try state(),carrier=try XCTUnwrap(onFoil.carriers.first);XCTAssertTrue(carrier.isPackagingFoil);XCTAssertTrue(onFoil.confirmsPackagingOperation(mark,endpoint:ep));XCTAssertEqual(try JSONDecoder().decode(CarrierReceipt.self,from:JSONEncoder().encode(receipt)),receipt);XCTAssertFalse(carrier.active);XCTAssertEqual(carrier.id,original.id);XCTAssertTrue(receipt.readback(onFoil,endpoint:ep));XCTAssertNil(CarrierOperation.makeMarkPackaging(state:onFoil,carrier:carrier,endpoint:ep,confirmed:true));XCTAssertNil(CarrierOperation.makeActivate(state:onFoil,carrier:carrier,endpoint:ep,verified:url,confirmed:true))
         XCTAssertNil(CarrierOperation.makeActivatePackaged(state:onFoil,carrier:carrier,endpoint:ep,qr:nil,nfc:url,confirmed:true));XCTAssertNil(CarrierOperation.makeActivatePackaged(state:onFoil,carrier:carrier,endpoint:ep,qr:url,nfc:url,confirmed:false));XCTAssertNil(CarrierOperation.makeActivatePackaged(state:onFoil,carrier:carrier,endpoint:ep,qr:URL(string:"https://wrong.example.lan/"),nfc:nil,confirmed:true))
         let promote=try XCTUnwrap(CarrierOperation.makeActivatePackaged(state:onFoil,carrier:carrier,endpoint:ep,qr:url,nfc:nil,confirmed:true));let request=try promote.request(endpoint:ep),body=try XCTUnwrap(JSONSerialization.jsonObject(with:XCTUnwrap(request.httpBody)) as? [String:Any]);XCTAssertEqual(request.url?.path,"/slots/carriers/api/activate_packaged");XCTAssertEqual(Set(body.keys),Set(["operation_id","revision","snapshot_token","carrier_ref","expected_epoch","expected_fill","physical_label","physical_unpacked","qr_readback","nfc_readback"]));XCTAssertEqual(body["qr_readback"] as? String,url.absoluteString);XCTAssertTrue(body["nfc_readback"] is NSNull)
         let both=try XCTUnwrap(CarrierOperation.makeActivatePackaged(state:onFoil,carrier:carrier,endpoint:ep,qr:url,nfc:url,confirmed:true));let bothBody=try XCTUnwrap(JSONSerialization.jsonObject(with:XCTUnwrap(both.request(endpoint:ep).httpBody)) as? [String:Any]);XCTAssertEqual(bothBody["nfc_readback"] as? String,url.absoluteString)
         receiptRaw["action"]="activate_packaged";receiptRaw["active"]=true;receiptRaw["revision"]=3;receiptRaw["attachment_status"]="PERMANENT";let finalReceipt=try JSONDecoder().decode(CarrierReceipt.self,from:JSONSerialization.data(withJSONObject:receiptRaw));XCTAssertTrue(finalReceipt.matches(promote,endpoint:ep));XCTAssertFalse(finalReceipt.readback(onFoil,endpoint:ep));entries[0]["active"]=true;entries[0]["attachment_status"]="PERMANENT";raw["carriers"]=entries;raw["revision"]=3;XCTAssertTrue(finalReceipt.readback(try state(),endpoint:ep))
+        XCTAssertFalse((try state()).confirmsPackagingOperation(mark,endpoint:ep))
+        entries[0]["active"]=false;entries[0]["attachment_status"]="PACKAGING_FOIL";var wrongFoil=foil;wrongFoil["operation_id"]="aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";entries[0]["packaging_foil"]=wrongFoil;raw["carriers"]=entries;XCTAssertFalse((try state()).confirmsPackagingOperation(mark,endpoint:ep))
+        entries[0]["packaging_foil"]=foil;raw["carriers"]=entries;raw["carrier_errors"]=["transient"];XCTAssertFalse((try state()).confirmsPackagingOperation(mark,endpoint:ep));XCTAssertFalse(receipt.readback(try state(),endpoint:ep))
+        // Later foreground read-only refresh: exact same original foil proof, no activation or replacement ID.
+        raw["carrier_errors"]=[];let resumed=try state();XCTAssertTrue(receipt.readback(resumed,endpoint:ep));XCTAssertTrue(resumed.confirmsPackagingOperation(mark,endpoint:ep));XCTAssertFalse(try XCTUnwrap(resumed.carriers.first).active)
         let row=try XCTUnwrap(onFoil.rows?.first),idHash=String(repeating:"a",count:64);let mobileRaw:[String:Any]=["spool_id":3,"row_identity":idHash,"editable":true,"fields":["location":NSNull(),"comment":NSNull(),"lot_nr":NSNull()],"allowed_fields":["location"],"revision":idHash];let mobile=try JSONDecoder().decode(MobileRow.self,from:JSONSerialization.data(withJSONObject:mobileRaw));XCTAssertTrue(PlacementPolicy.shelfAllowed(row:row,mobile:mobile,reportedPlacement:false,pending:false));XCTAssertFalse(row.assignable);XCTAssertFalse(PlacementPolicy.shelfAllowed(row:row,mobile:mobile,reportedPlacement:true,pending:false));XCTAssertFalse(PlacementPolicy.shelfAllowed(row:row,mobile:mobile,reportedPlacement:false,pending:true))
         let proposed=MobileFields(location:"Regal",comment:nil,lotNumber:nil);let shelf=try XCTUnwrap(MobileEditOperation.make(serverID:"11111111-2222-4333-8444-555555555555",row:mobile,proposed:proposed));XCTAssertEqual(Set(shelf.changes.keys),Set(["location"]))
-        var disk=OfflineData();disk.carrierEdits=[PendingCarrierEdit(origin:ep.origin.absoluteString,serverID:"11111111-2222-4333-8444-555555555555",operation:mark,status:.uncertain,message:nil)];let restored=try JSONDecoder().decode(OfflineData.self,from:JSONEncoder().encode(disk));XCTAssertEqual(restored.carrierEdits?.first?.operation,mark)
+        var disk=OfflineData();disk.carrierEdits=[PendingCarrierEdit(origin:ep.origin.absoluteString,serverID:"11111111-2222-4333-8444-555555555555",operation:mark,status:.uncertain,message:nil,matchedReceipt:receipt)];let restored=try JSONDecoder().decode(OfflineData.self,from:JSONEncoder().encode(disk));XCTAssertEqual(restored.carrierEdits?.first?.operation,mark);XCTAssertEqual(restored.carrierEdits?.first?.matchedReceipt,receipt);let oldJob=PendingCarrierEdit(origin:ep.origin.absoluteString,serverID:"11111111-2222-4333-8444-555555555555",operation:mark,status:.uncertain,message:nil)
+        let legacyJob=try JSONDecoder().decode(PendingCarrierEdit.self,from:JSONEncoder().encode(oldJob));XCTAssertNil(legacyJob.matchedReceipt);XCTAssertEqual(legacyJob.id,mark.operationID)
     }
 }
 
@@ -911,3 +917,57 @@ extension CoreTests {
     }
 }
 
+
+final class IntakeConfirmationDecisionTests:XCTestCase {
+    func testOneTapAndDelayedSuccess() {
+        XCTAssertEqual(IntakeSubmitDecision.choose(busy:false,handedOff:false,active:true,remainingValid:true,enrollment:nil,v5:nil),.newOperation)
+        XCTAssertEqual(IntakeSubmitDecision.choose(busy:true,handedOff:false,active:true,remainingValid:true,enrollment:nil,v5:nil),.blocked)
+        XCTAssertEqual(IntakeSubmitDecision.choose(busy:false,handedOff:true,active:true,remainingValid:true,enrollment:nil,v5:nil),.blocked)
+    }
+    func testTimeoutAndRetryNeverSelectNewOperation() {
+        XCTAssertEqual(IntakeSubmitDecision.choose(busy:false,handedOff:false,active:true,remainingValid:false,enrollment:.uncertain,v5:nil),.retryEnrollment)
+        XCTAssertEqual(IntakeSubmitDecision.choose(busy:false,handedOff:false,active:true,remainingValid:true,enrollment:nil,v5:.uncertain),.retryV5)
+        XCTAssertEqual(IntakeSubmitDecision.choose(busy:false,handedOff:false,active:true,remainingValid:true,enrollment:.uncertain,v5:.uncertain),.blocked)
+    }
+    func testConflictAndBackgroundDoNotSend() {
+        XCTAssertEqual(IntakeSubmitDecision.choose(busy:false,handedOff:false,active:true,remainingValid:true,enrollment:.conflict,v5:nil),.blocked)
+        XCTAssertEqual(IntakeSubmitDecision.choose(busy:false,handedOff:false,active:false,remainingValid:true,enrollment:nil,v5:.uncertain),.blocked)
+        XCTAssertEqual(IntakeSubmitDecision.choose(busy:false,handedOff:false,active:true,remainingValid:true,enrollment:nil,v5:.queued),.blocked)
+        XCTAssertEqual(IntakeSubmitDecision.choose(busy:false,handedOff:false,active:true,remainingValid:false,enrollment:nil,v5:nil),.blocked)
+    }
+}
+
+final class AutomaticIntakeDensityTests:XCTestCase {
+    func testStandardEstimateRequiresOnlyFinalConfirmation() {
+        var d=EnrollmentDraft(origin:"local",serverID:nil,name:"Sunny Orange",material:"PLA")
+        XCTAssertTrue(IntakeDraftPolicy.prepareAutomaticDensity(&d))
+        XCTAssertEqual(IntakeDraftPolicy.number(d.densityText),1.24)
+        XCTAssertEqual(d.densityProvenance,.userApprovedMaterialEstimate)
+        XCTAssertFalse(IntakeDraftPolicy.densityValid(d))
+        XCTAssertTrue(IntakeDraftPolicy.confirmAutomaticDensity(&d))
+        XCTAssertTrue(IntakeDraftPolicy.densityValid(d))
+    }
+    func testCatalogHintAndExactLabelHavePriority() {
+        var d=EnrollmentDraft(origin:"local",serverID:nil,name:"Plain Red",material:"PETG")
+        d.catalogDensityHint=1.29;d.densityText="1.29"
+        XCTAssertEqual(IntakeDraftPolicy.automaticDensity(d)?.source,.catalogEstimate)
+        var facts=LabelFacts();facts.density=1.33
+        var label=EnrollmentDraft(origin:"local",serverID:nil,name:"Plain Red",material:"PETG")
+        label.absorbLabel(facts);label.confirmedLabelEvidence=true
+        XCTAssertTrue(IntakeDraftPolicy.prepareAutomaticDensity(&label))
+        XCTAssertEqual(label.densityProvenance,.manufacturerValue)
+        XCTAssertTrue(IntakeDraftPolicy.densityValid(label))
+        XCTAssertEqual(IntakeDraftPolicy.number(label.densityText),1.33)
+    }
+    func testUnmodifiedOnlyAndNoExistingProductOverride() {
+        for (mat,name) in [("TPU","Flexible Black"),("Unknown","Unknown"),("PLA","PLA+ Blue"),("PETG","PETG-CF"),("PLA","Silk Gold"),("ABS","ABS-GF")] {
+            var d=EnrollmentDraft(origin:"local",serverID:nil,name:name,material:mat)
+            XCTAssertFalse(IntakeDraftPolicy.prepareAutomaticDensity(&d))
+            XCTAssertNil(d.densityText)
+        }
+        var d=EnrollmentDraft(origin:"local",serverID:nil,name:"Plain",material:"ABS",productID:42)
+        XCTAssertFalse(IntakeDraftPolicy.prepareAutomaticDensity(&d))
+        d.productID=nil;d.densityText="1.09"
+        XCTAssertFalse(IntakeDraftPolicy.prepareAutomaticDensity(&d))
+    }
+}

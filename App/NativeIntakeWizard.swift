@@ -25,6 +25,17 @@ private enum IntakePage:Equatable {
     @State private var camera=false
     @State private var photoBytes:Data?
     @State private var busy=false
+    @State private var progressText=""
+    @State private var handedOff=false
+    @Environment(\.scenePhase) private var scenePhase
+    private var pendingEnrollment:PendingEnrollment?{model.onlineEnrollments.first{$0.draftID==draft.draftID}}
+    private var pendingV5:PendingV5?{model.onlineV5Edits.first{$0.draftID==draft.draftID}}
+    private var hasPending:Bool{pendingEnrollment != nil || pendingV5 != nil}
+    private var hasConflict:Bool{(pendingEnrollment != nil && pendingV5 != nil) || (pendingEnrollment.map{$0.status != .uncertain} ?? false) || (pendingV5.map{$0.status != .uncertain} ?? false)}
+    private var pendingRetry:Bool{hasPending && !hasConflict}
+    private func submissionDecision(inFlight:Bool)->IntakeSubmitDecision{
+        IntakeSubmitDecision.choose(busy:inFlight,handedOff:handedOff,active:scenePhase == .active && input.origin==model.origin,remainingValid:IntakeDraftPolicy.remainingValid(draft),enrollment:pendingEnrollment?.status,v5:pendingV5?.status)
+    }
     @State private var note=""
     @State private var known:EnrollmentProduct?
     @State private var knownEvidence:ProductLabelEvidence?
@@ -47,18 +58,21 @@ private enum IntakePage:Equatable {
                 Text("Schritt \(history.count+1)").font(.caption.bold()).foregroundStyle(.secondary)
                 Text(title).font(.largeTitle.bold()).fixedSize(horizontal:false,vertical:true)
                 if input.origin != model.origin{Text("Server gewechselt. Entwurf nicht auf einen anderen Server übertragen.").foregroundStyle(.orange)}
-                else{question}
-                if busy{ProgressView().frame(maxWidth:.infinity)}
+                else{question.disabled(busy || hasPending)}
+                if busy{ProgressView(progressText.isEmpty ? "Daten werden geprüft …":progressText).frame(maxWidth:.infinity).accessibilityLabel(progressText.isEmpty ? "Daten werden geprüft":progressText)}
+                if hasPending && !busy{Text(hasConflict ? "Der Server hat den Originalvorgang abgelehnt. Bitte unter Menü → Verbindung & Vorgänge prüfen.":"Die Aufnahme wurde bereits gesendet oder vorgemerkt. Nur derselbe Vorgang darf erneut geprüft werden.").font(.caption).foregroundStyle(.orange)}
                 if !note.isEmpty{Text(note).font(.caption).foregroundStyle(.secondary)}
                 Spacer(minLength:12)
                 footer
             }.padding(20).navigationTitle("Rolle erfassen").navigationBarTitleDisplayMode(.inline)
                 .toolbar{
                     ToolbarItem(placement:.cancellationAction){Button("Entwurf sichern"){saveAndClose()}.disabled(busy)}
-                    ToolbarItem(placement:.primaryAction){if !history.isEmpty{Button("Zurück"){back()}.disabled(busy)}}
+                    ToolbarItem(placement:.primaryAction){if !history.isEmpty{Button("Zurück"){back()}.disabled(busy || hasPending)}}
                 }
         }
         .task{begin()}
+        .onChange(of:model.verifiedServerID){_ in if !busy{finishVerified()}}
+        .onChange(of:scenePhase){phase in if phase == .active,!busy{finishVerified()}}
         .sheet(isPresented:$camera,onDismiss:{if let bytes=photoBytes{photoBytes=nil;readPhoto(bytes)}}){ManufacturerPhotoCamera{data in photoBytes=data;camera=false}}
         .onChange(of:photo){item in if let item=item{Task{if let data=try? await item.loadTransferable(type:Data.self){readPhoto(data)}}}}
         .confirmationDialog("Vorhandenen Entwurf ersetzen?",isPresented:$replaceDraft,titleVisibility:.visible){
@@ -166,6 +180,7 @@ private enum IntakePage:Equatable {
                 }
                 if let min=facts.bedMin,let max=facts.bedMax{Text("Bett: \(min)–\(max) °C").font(.caption)}
                 if let heat=facts.spoolHeatBelow{Text("Spule: <\(heat) °C (keine Düsentemperatur)").font(.caption)}
+                if let density=facts.density{Text("Dichte laut Etikett: \(density) g/cm³").font(.caption)}
             }
             Text("Bestätigte Etikettwerte werden nach erfolgreicher Aufnahme zentral gespeichert. Kein automatisch eingestelltes Druckprofil.").font(.caption).foregroundStyle(.secondary)
             big("Angaben prüfen und weiter"){
@@ -275,7 +290,7 @@ private enum IntakePage:Equatable {
     private var densitySourceQuestion:some View {
         VStack(spacing:12){
             if let old=draft.densityText,!old.isEmpty{Text("Bisheriger Wert: \(old) g/cm³ · Herkunft bitte bestätigen.").font(.caption)}
-            big("Belegter Herstellerwert"){if draft.catalogDensityHint != nil && draft.labelFacts?.density==nil{draft.densityText=nil};draft.densityProvenance = .manufacturerValue;draft.confirmedDensityEstimate=false;go(.densityValue)}
+            big("Belegter Herstellerwert"){if draft.densityProvenance == .userApprovedMaterialEstimate || draft.catalogDensityHint != nil{draft.densityText=draft.confirmedLabelEvidence==true ? draft.labelFacts?.density.map{String($0)}:nil};draft.densityProvenance = .manufacturerValue;draft.confirmedDensityEstimate=false;go(.densityValue)}
             if let hint=draft.catalogDensityHint {
                 big("Katalogdichte \(hint) als Schätzung bestätigen"){draft.densityText=String(hint);draft.densityProvenance = .userApprovedMaterialEstimate;draft.confirmedDensityEstimate=true;afterDensity()}
             }
@@ -311,7 +326,15 @@ private enum IntakePage:Equatable {
                 Text("Etikettwerte werden nach der Aufnahme getrennt vom Druckprofil synchronisiert.").font(.caption)
                 if let evidence=ProductLabelEvidence.from(draft){ForEach(evidence.lines,id:\.self){Text($0).font(.caption)}}else{Text("Etikettwerte nicht vollständig oder nicht plausibel – Foto erneut prüfen.").font(.caption).foregroundStyle(.orange)}
             }
-            if known==nil{Text("Dichte: \(draft.densityText ?? "offen") g/cm³ · \(draft.densityProvenance == .manufacturerValue ? "Herstellerwert":"Schätzung")")}
+            if known==nil{
+                let automaticSource=IntakeDraftPolicy.automaticDensity(draft)?.source
+                let source=automaticSource?.provenance == draft.densityProvenance ? (automaticSource?.display ?? "Dichte") : (draft.densityProvenance == .manufacturerValue ? "Herstellerwert":"Schätzung")
+                Text("Dichte: \(draft.densityText ?? "offen") g/cm³ · \(source)")
+                if draft.densityProvenance == .userApprovedMaterialEstimate {
+                    Text("Mit dem abschließenden Speichern bestätigst du auch den geschätzten Dichtewert. Automatische Verbrauchsberechnung bleibt dafür gesperrt.").font(.caption)
+                }
+                Button("Dichte ändern"){go(.densitySource)}.buttonStyle(.borderless)
+            }
             if known != nil && draft.condition == .used{Text("Gebrauchte Rolle zu bereits vorhandenem Produkt: serverseitig noch nicht freigegeben. Entwurf kann gespeichert werden.").font(.caption).foregroundStyle(.orange)}
             else{Text("Mit Speichern bestätigst du die Produktdaten und genau eine bisher nicht registrierte physische Rolle. Keine Druckerzuordnung in diesem Schritt.").font(.caption)}
         }
@@ -319,8 +342,11 @@ private enum IntakePage:Equatable {
     private var footer:some View {
         Group {
             if page == .review {
-                if known != nil && draft.condition == .used{big("Entwurf sichern",action:saveAndClose)}
-                else{big("Daten bestätigen und Rolle speichern",action:submit).disabled(busy)}
+                if busy{big("Wird gespeichert …",action:{}).disabled(true)}
+                else if hasConflict{big("Entwurf sichern",action:saveAndClose)}
+                else if pendingRetry{big("Denselben Aufnahmevorgang prüfen",action:submit)}
+                else if known != nil && draft.condition == .used{big("Entwurf sichern",action:saveAndClose)}
+                else{big("Daten bestätigen und Rolle speichern",action:submit)}
             }else if [.vendor,.material,.name,.diameter,.nominal,.remainingValue,.densityValue].contains(page){
                 big(page == .densityValue && draft.densityProvenance == .userApprovedMaterialEstimate ? "Schätzung ausdrücklich bestätigen":"Weiter",action:advance).disabled(!canAdvance || busy)
             }
@@ -340,7 +366,12 @@ private enum IntakePage:Equatable {
     }
     private var remainingName:String {switch draft.remainingProvenance{case .labelNominal:return "Etikett-Netto";case .measuredNet:return "netto gemessen";case .userEstimate:return "geschätzt";case nil:return "unbekannt"}}
     private func big(_ title:String,action:@escaping()->Void)->some View {Button(action:action){Text(title).frame(maxWidth:.infinity,minHeight:44)}.buttonStyle(.borderedProminent).controlSize(.large)}
-    private func begin(){guard !started else{return};started=true;if input.forceSpool{draft.form = .spool};if input.draft==nil && model.savedEnrollmentDraft != nil{page = .resume}else{page = .condition}}
+    private func begin(){
+        guard !started else{return};started=true
+        if let saved=model.savedEnrollmentDraft,model.onlineEnrollments.contains(where:{$0.draftID==saved.draftID}) || model.onlineV5Edits.contains(where:{$0.draftID==saved.draftID}){draft=saved;page = .review;return}
+        if input.forceSpool{draft.form = .spool}
+        if input.draft==nil && model.savedEnrollmentDraft != nil{page = .resume}else{page = .condition}
+    }
     private func go(_ next:IntakePage){if page != next{history.append(page);page=next};note="";persistDraft()}
     private func back(){if let previous=history.popLast(){page=previous;note=""}}
     private func persistDraft(){_ = model.saveEnrollmentDraft(draft)}
@@ -352,7 +383,7 @@ private enum IntakePage:Equatable {
         if input.photoAlreadyCaptured{afterPhoto()}else{go(.photo)}
     }
     private func readPhoto(_ bytes:Data){
-        guard !busy,input.origin==model.origin else{return};busy=true
+        guard !busy,input.origin==model.origin else{return};busy=true;progressText="Etikett wird erkannt …";note=""
         Task{
             do{let result=try await LabelOCR.recognize(bytes);guard input.origin==model.origin else{busy=false;return}
                 draft.absorbLabel(result.facts);catalogSearched=false;catalogOptions=[];known=nil;knownRejected=false
@@ -364,18 +395,25 @@ private enum IntakePage:Equatable {
     private func afterForm(){
         guard !busy else{return}
         if !draft.code.isEmpty && !knownRejected {
-            busy=true;Task{
+            busy=true;progressText="Artikelcode und Produkt werden geprüft …";note=""
+            Task{
+                guard await waitForServer(),input.origin==model.origin else{busy=false;note="Server noch nicht verfügbar. Angaben bleiben gespeichert; bitte erneut prüfen.";return}
                 let found=await model.enrollmentMatches(code:draft.code)
-                guard input.origin==model.origin else{busy=false;return}
+                guard input.origin==model.origin,scenePhase == .active else{busy=false;note="Prüfung unterbrochen. Angaben bleiben erhalten.";return}
                 if found.count==1{known=await model.loadEnrollmentProduct(found[0].id)}
-                guard input.origin==model.origin else{busy=false;return}
-                busy=false;if let product=known{if let spoolID=product.existingSpoolIDs.first{knownEvidence=await model.readLabelEvidence(spoolID:spoolID)?.evidence};guard input.origin==model.origin else{return};go(.known)}else if found.count>0 || !model.enrollmentLookupVerified{note="Artikelcode nicht eindeutig oder Produkt derzeit nicht aufnahmefähig. Bitte prüfen; kein neues Produkt anlegen."}else{findCatalog()}
+                guard input.origin==model.origin,scenePhase == .active else{busy=false;note="Prüfung unterbrochen. Angaben bleiben erhalten.";return}
+                if let product=known{
+                    if let spoolID=product.existingSpoolIDs.first{progressText="Bekannte Etikettwerte werden gelesen …";knownEvidence=await model.readLabelEvidence(spoolID:spoolID)?.evidence}
+                    guard input.origin==model.origin,scenePhase == .active else{busy=false;note="Prüfung unterbrochen. Angaben bleiben erhalten.";return}
+                    busy=false;go(.known)
+                }else if found.count>0 || !model.enrollmentLookupVerified{busy=false;note="Artikelcode nicht eindeutig oder Produkt derzeit nicht aufnahmefähig. Bitte prüfen; kein neues Produkt anlegen."}
+                else{busy=false;findCatalog()}
             }
         }else{findCatalog()}
     }
     private func findCatalog(){
         guard !catalogSearched,draft.catalogFacts.catalogKey != nil,let endpoint=model.endpoint else{nextFact();return}
-        catalogSearched=true;busy=true
+        catalogSearched=true;busy=true;progressText="Passende Katalogprodukte werden gesucht …";note=""
         let facts=draft.catalogFacts
         Task{
             do{let results=try await LANClient(endpoint).catalog(facts)
@@ -405,7 +443,12 @@ private enum IntakePage:Equatable {
             if !knownRejected && known==nil {
                 let matches=model.enrollmentDraftChoices(draft)
                 if matches.count==1 {
-                    busy=true;Task{known=await model.loadEnrollmentProduct(matches[0].id);busy=false;if known != nil{go(.known)}else{note="Vorhandenes Produkt derzeit nicht aufnehmbar. Entwurf bleibt gespeichert."}};return
+                    busy=true;progressText="Vorhandenes Produkt wird geprüft …";Task{
+                        guard await waitForServer(),scenePhase == .active else{busy=false;note="Server noch nicht bereit. Entwurf bleibt gespeichert.";return}
+                        known=await model.loadEnrollmentProduct(matches[0].id)
+                        busy=false;guard input.origin==model.origin,scenePhase == .active else{return}
+                        if known != nil{go(.known)}else{note="Vorhandenes Produkt derzeit nicht aufnehmbar. Entwurf bleibt gespeichert."}
+                    };return
                 }
             }
             if IntakeDraftPolicy.remainingValid(draft){afterRemaining()}else{go(.remainingSource)}
@@ -414,6 +457,7 @@ private enum IntakePage:Equatable {
     private func afterRemaining(){
         if known != nil{go(.review)}
         else if IntakeDraftPolicy.densityValid(draft){afterDensity()}
+        else if IntakeDraftPolicy.prepareAutomaticDensity(&draft){afterDensity()}
         else{go(.densitySource)}
     }
     private func afterDensity(){
@@ -431,15 +475,49 @@ private enum IntakePage:Equatable {
     private func colorFor(_ hex:String)->Color {guard let c=FilamentColor.parse(hex) else{return .gray};return Color(red:Double(c.red)/255,green:Double(c.green)/255,blue:Double(c.blue)/255)}
     private func hexFromColor()->String? {var r:CGFloat=0,g:CGFloat=0,b:CGFloat=0,a:CGFloat=0;guard UIColor(customColor).getRed(&r,green:&g,blue:&b,alpha:&a) else{return nil};func c(_ v:CGFloat)->Int{Int((max(0,min(1,v))*255).rounded())};return String(format:"%02X%02X%02X",c(r),c(g),c(b))}
     private func applyColor(){guard let color=EnrollmentDraftColor.custom(name:customColorName.isEmpty ? "Eigener Farbton":customColorName,hex:customHex,exact:exactHex) else{note="Bitte gültigen 6-stelligen HEX-Wert eingeben.";return};draft.color=color;nextFact()}
+    private func waitForServer() async->Bool {
+        var requested=false
+        for _ in 0..<120 {
+            guard input.origin==model.origin,scenePhase == .active,!Task.isCancelled else{return false}
+            if !model.busy && !model.mutationBusy && !model.dataMutationBusy {
+                if model.verifiedServerID != nil{return true}
+                if requested{return false}
+                requested=true;await model.refresh(allowReplay:false)
+            }else{try? await Task.sleep(nanoseconds:100_000_000)}
+        }
+        return false
+    }
+    private func finishVerified(){
+        guard !handedOff,scenePhase == .active,input.origin==model.origin,
+              let result=model.verifiedEnrollmentResult,result.draftID==draft.draftID,result.origin==model.origin,result.serverID==model.verifiedServerID else{return}
+        handedOff=true;onVerified(result.spoolID)
+    }
     private func submit(){
-        guard !busy,input.origin==model.origin,IntakeDraftPolicy.remainingValid(draft) else{note="Restmenge nicht vollständig bestätigt. Entwurf bleibt erhalten.";return}
-        busy=true;persistDraft()
+        guard !busy,!handedOff,input.origin==model.origin,!hasConflict else{return}
+        finishVerified();guard !handedOff else{return}
+        guard submissionDecision(inFlight:busy) != .blocked else{note="Aufnahme derzeit nicht eindeutig freigegeben. Entwurf bleibt erhalten.";return}
+        if !hasPending,known==nil,!IntakeDraftPolicy.confirmAutomaticDensity(&draft){
+            note="Dichte fehlt oder wurde geändert. Bitte korrigieren.";go(.densitySource);return
+        }
+        busy=true;note="";progressText=hasPending ? "Originalvorgang wird geprüft …":"Rolle wird gespeichert und serverseitig geprüft …"
+        if !hasPending && !model.saveEnrollmentDraft(draft){busy=false;note="Entwurf konnte nicht sicher gespeichert werden. Es wurde nichts gesendet.";return}
         Task {
-            if let product=known,draft.condition == .sealed{await model.saveEnrollment(product:product,draft:draft,confirmed:true)}
-            else if known==nil,IntakeDraftPolicy.densityValid(draft),let preflight=await model.loadV5Preflight(){await model.saveV5(preflight:preflight,draft:draft,productConfirmed:true,physicalConfirmed:true,createVendor:createVendor)}
-            busy=false
-            if let result=model.verifiedEnrollmentResult,result.draftID==draft.draftID,result.origin==model.origin,result.serverID==model.verifiedServerID{onVerified(result.spoolID)}
-            else{note=model.mobileStatus.isEmpty ? "Noch keine bestätigte Aufnahme. Entwurf bleibt gespeichert.":model.mobileStatus}
+            guard await waitForServer() else{busy=false;note="Server gerade nicht erreichbar. Entwurf und ggf. Originalvorgang bleiben erhalten.";return}
+            finishVerified();if handedOff{busy=false;return}
+            let decision=submissionDecision(inFlight:false)
+            if decision == .retryEnrollment,let job=pendingEnrollment {
+                guard job.status == .uncertain else{busy=false;note="Originalvorgang abgelehnt. Bitte Konflikt prüfen.";return}
+                await model.retryEnrollment(job,deferEvidence:true)
+            }else if decision == .retryV5,let job=pendingV5 {
+                guard job.status == .uncertain else{busy=false;note="Originalvorgang abgelehnt. Bitte Konflikt prüfen.";return}
+                await model.retryV5(job,deferEvidence:true)
+            }else if decision == .newOperation,let product=known,draft.condition == .sealed{
+                await model.saveEnrollment(product:product,draft:draft,confirmed:true,deferEvidence:true)
+            }else if decision == .newOperation,known==nil,IntakeDraftPolicy.densityValid(draft),let preflight=await model.loadV5Preflight(){
+                await model.saveV5(preflight:preflight,draft:draft,productConfirmed:true,physicalConfirmed:true,createVendor:createVendor,deferEvidence:true)
+            }else{busy=false;note="Aufnahme derzeit nicht freigegeben. Entwurf bleibt gespeichert.";return}
+            busy=false;finishVerified()
+            if !handedOff{note=model.mobileStatus.isEmpty ? "Noch keine bestätigte Aufnahme. Entwurf bleibt gespeichert.":model.mobileStatus}
         }
     }
 }
