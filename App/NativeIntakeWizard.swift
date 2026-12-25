@@ -1,0 +1,445 @@
+import SwiftUI
+import PhotosUI
+import UIKit
+
+struct IntakeWizardInput:Identifiable {
+    let id=UUID()
+    let origin:String
+    var draft:EnrollmentDraft?=nil
+    var photoAlreadyCaptured=false
+    var forceSpool=false
+}
+private enum IntakePage:Equatable {
+    case resume,condition,photo,photoReview,form,known,catalog,vendor,material,name,color,customColor,diameter,nominal,remainingSource,remainingValue,densitySource,densityValue,vendorPermission,review
+}
+@MainActor struct NativeIntakeWizard:View {
+    @ObservedObject var model:Lager
+    let input:IntakeWizardInput
+    let onVerified:(Int)->Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var draft:EnrollmentDraft
+    @State private var page:IntakePage = .condition
+    @State private var history:[IntakePage]=[]
+    @State private var started=false
+    @State private var photo:PhotosPickerItem?
+    @State private var camera=false
+    @State private var photoBytes:Data?
+    @State private var busy=false
+    @State private var note=""
+    @State private var known:EnrollmentProduct?
+    @State private var knownEvidence:ProductLabelEvidence?
+    @State private var knownRejected=false
+    @State private var catalogSearched=false
+    @State private var catalogOptions:[CatalogSuggestion]=[]
+    @State private var createVendor=false
+    @State private var customColor=Color.gray
+    @State private var customColorName=""
+    @State private var customHex=""
+    @State private var exactHex=false
+    @State private var replaceDraft=false
+    init(model:Lager,input:IntakeWizardInput,onVerified:@escaping(Int)->Void){
+        self.model=model;self.input=input;self.onVerified=onVerified
+        _draft=State(initialValue:input.draft ?? model.makeEnrollmentDraft())
+    }
+    var body:some View {
+        NavigationStack {
+            VStack(alignment:.leading,spacing:18){
+                Text("Schritt \(history.count+1)").font(.caption.bold()).foregroundStyle(.secondary)
+                Text(title).font(.largeTitle.bold()).fixedSize(horizontal:false,vertical:true)
+                if input.origin != model.origin{Text("Server gewechselt. Entwurf nicht auf einen anderen Server übertragen.").foregroundStyle(.orange)}
+                else{question}
+                if busy{ProgressView().frame(maxWidth:.infinity)}
+                if !note.isEmpty{Text(note).font(.caption).foregroundStyle(.secondary)}
+                Spacer(minLength:12)
+                footer
+            }.padding(20).navigationTitle("Rolle erfassen").navigationBarTitleDisplayMode(.inline)
+                .toolbar{
+                    ToolbarItem(placement:.cancellationAction){Button("Entwurf sichern"){saveAndClose()}.disabled(busy)}
+                    ToolbarItem(placement:.primaryAction){if !history.isEmpty{Button("Zurück"){back()}.disabled(busy)}}
+                }
+        }
+        .task{begin()}
+        .sheet(isPresented:$camera,onDismiss:{if let bytes=photoBytes{photoBytes=nil;readPhoto(bytes)}}){ManufacturerPhotoCamera{data in photoBytes=data;camera=false}}
+        .onChange(of:photo){item in if let item=item{Task{if let data=try? await item.loadTransferable(type:Data.self){readPhoto(data)}}}}
+        .confirmationDialog("Vorhandenen Entwurf ersetzen?",isPresented:$replaceDraft,titleVisibility:.visible){
+            Button("Neue Aufnahme beginnen",role:.destructive){page = .condition;history=[];persistDraft()}
+            Button("Abbrechen",role:.cancel){}
+        }message:{Text("Es gibt bereits einen lokalen Entwurf. Du kannst ihn stattdessen fortsetzen.")}
+        .interactiveDismissDisabled(busy)
+    }
+    private var title:String {
+        switch page {
+        case .resume:return "Entwurf fortsetzen?"
+        case .condition:return "Ist die Rolle neu oder gebraucht?"
+        case .photo:return "Herstelleretikett fotografieren"
+        case .photoReview:return "Etikett erkannt – bitte prüfen"
+        case .catalog:return "Passender Katalogartikel?"
+        case .form:return "Komplettrolle oder Refill?"
+        case .known:return "Stimmt dieses Produkt?"
+        case .vendor:return "Welcher Hersteller?"
+        case .material:return "Welches Material?"
+        case .name:return "Wie heißt das Produkt?"
+        case .color:return "Welche Farbe hat die Rolle?"
+        case .customColor:return "Eigene Farbe auswählen"
+        case .diameter:return "Welcher Durchmesser?"
+        case .nominal:return "Nettogewicht laut Etikett?"
+        case .remainingSource:return "Wie viel ist noch da?"
+        case .remainingValue:return "Restgewicht netto in Gramm?"
+        case .densitySource:return "Woher stammt die Dichte?"
+        case .densityValue:return "Dichte bestätigen"
+        case .vendorPermission:return "Hersteller bei Bedarf anlegen?"
+        case .review:return "Alles korrekt?"
+        }
+    }
+    @ViewBuilder private var question:some View {
+        switch page {
+        case .resume:resumeQuestion
+        case .condition:conditionQuestion
+        case .photo:photoQuestion
+        case .photoReview:photoReviewQuestion
+        case .catalog:catalogQuestion
+        case .form:formQuestion
+        case .known:knownQuestion
+        case .vendor:vendorQuestion
+        case .material:materialQuestion
+        case .name:TextField("Produktname auf Etikett",text:$draft.name).textFieldStyle(.roundedBorder)
+        case .color:colorQuestion
+        case .customColor:customColorQuestion
+        case .diameter:TextField("z. B. 1,75 mm",text:Binding(get:{draft.diameterText ?? ""},set:{draft.diameterText=$0})).keyboardType(.decimalPad).textFieldStyle(.roundedBorder)
+        case .nominal:TextField("Nettogewicht in g",text:$draft.labelNet).keyboardType(.decimalPad).textFieldStyle(.roundedBorder)
+        case .remainingSource:remainingSourceQuestion
+        case .remainingValue:remainingValueQuestion
+        case .densitySource:densitySourceQuestion
+        case .densityValue:densityValueQuestion
+        case .vendorPermission:vendorPermissionQuestion
+        case .review:reviewQuestion
+        }
+    }
+    private var resumeQuestion:some View {
+        VStack(alignment:.leading,spacing:12){
+            if let saved=model.savedEnrollmentDraft {
+                Text("\(saved.vendor ?? "") · \(saved.name)").font(.headline)
+                Text("Vorhandene Angaben bleiben erhalten. Nicht belegte Dichte wird erneut eingeordnet.").font(.caption)
+                big("Entwurf fortsetzen"){draft=saved;page = .condition;history=[];note=""}
+            }
+            big("Neue Rolle beginnen"){replaceDraft=true}
+        }
+    }
+    private var conditionQuestion:some View {
+        VStack(spacing:12){
+            big("Neu · original versiegelt"){chooseCondition(.sealed)}
+            big("Gebraucht / bereits geöffnet"){chooseCondition(.used)}
+            Button("Zustand unbekannt – Entwurf speichern"){draft.condition = .unknown;saveAndClose()}.buttonStyle(.borderless)
+            if let state=draft.condition{Text("Bisher: \(state == .sealed ? "Neu":"Gebraucht")").font(.caption)}
+        }
+    }
+    private var photoQuestion:some View {
+        VStack(spacing:12){
+            if UIImagePickerController.isSourceTypeAvailable(.camera){big("Foto aufnehmen"){camera=true}}
+            PhotosPicker(selection:$photo,matching:.images){Label("Foto auswählen",systemImage:"photo.on.rectangle").frame(maxWidth:.infinity)}.buttonStyle(.bordered).controlSize(.large)
+            Button("Ohne Foto weiter"){afterPhoto()}.buttonStyle(.borderless)
+            Text("Texterkennung läuft auf diesem iPhone. Nur erkannte Angaben werden übernommen.").font(.caption)
+        }
+    }
+    @ViewBuilder private var photoReviewQuestion:some View {
+        ScrollView{VStack(alignment:.leading,spacing:9){
+            Text([draft.material,draft.name].filter{!$0.isEmpty}.joined(separator:" / ")).font(.headline)
+            if let facts=draft.labelFacts {
+                if let name=facts.name,!draft.name.isEmpty,LabelFacts.norm(name) != LabelFacts.norm(draft.name) {Text("Foto nennt \(name), Entwurf \(draft.name) - bitte korrigieren.").font(.caption).foregroundStyle(.orange)}
+                if let mat=facts.material,!draft.material.isEmpty,LabelFacts.norm(mat) != LabelFacts.norm(draft.material) {Text("Material erkannt: \(mat) - bitte prüfen.").font(.caption).foregroundStyle(.orange)}
+                if let dia=facts.diameter,let old=IntakeDraftPolicy.number(draft.diameterText),dia != old {Text("Durchmesser erkannt: \(dia) mm - bitte prüfen.").font(.caption).foregroundStyle(.orange)}
+                if let net=facts.netGrams,let old=IntakeDraftPolicy.number(draft.labelNet),net != old {Text("Netto erkannt: \(net) g - bitte prüfen.").font(.caption).foregroundStyle(.orange)}
+            }
+            TextField("Material",text:$draft.material).textFieldStyle(.roundedBorder)
+            TextField("Name / Farbname",text:$draft.name).textFieldStyle(.roundedBorder)
+            if let vendor=draft.vendor{Text("Hersteller: "+vendor)}
+            TextField("Durchmesser (mm)",text:Binding(get:{draft.diameterText ?? ""},set:{draft.diameterText=$0})).keyboardType(.decimalPad).textFieldStyle(.roundedBorder)
+            TextField("Etikett-Netto (g)",text:$draft.labelNet).keyboardType(.decimalPad).textFieldStyle(.roundedBorder)
+            TextField("Artikelcode (falls vorhanden)",text:$draft.code).textFieldStyle(.roundedBorder).textInputAutocapitalization(.characters)
+            if let facts=draft.labelFacts {
+                if facts.articleConflict {
+                    Text("Mehrere Codes erkannt – richtigen Artikelcode wählen oder korrigieren.").font(.caption).foregroundStyle(.orange)
+                    ForEach(facts.articleCandidates,id:\.self){code in Button(code){draft.code=code}.buttonStyle(.bordered)}
+                }
+                ForEach(facts.nozzleBands,id:\.self){band in
+                    Text(temperatureBandText(band)).font(.caption)
+                }
+                if let min=facts.bedMin,let max=facts.bedMax{Text("Bett: \(min)–\(max) °C").font(.caption)}
+                if let heat=facts.spoolHeatBelow{Text("Spule: <\(heat) °C (keine Düsentemperatur)").font(.caption)}
+            }
+            Text("Bestätigte Etikettwerte werden nach erfolgreicher Aufnahme zentral gespeichert. Kein automatisch eingestelltes Druckprofil.").font(.caption).foregroundStyle(.secondary)
+            big("Angaben prüfen und weiter"){
+                if draft.code.isEmpty || EnrollmentOperation.validCode(draft.code){draft.confirmedLabelEvidence=true;if draft.form==nil{go(.form)}else{afterForm()}}
+                else{note="Artikelcode ungültig. Bitte korrigieren."}
+            }
+            Button("Foto erneut aufnehmen"){go(.photo)}.buttonStyle(.borderless)
+        }}
+    }
+    private func temperatureBandText(_ band:LabelTemperatureBand)->String {
+        let temperature="Düse: \(band.min)–\(band.max) °C"
+        if let lo=band.speedMin,let hi=band.speedMax{return temperature+" bei \(lo)–\(hi) mm/s"};return temperature
+    }
+    private var catalogQuestion:some View {
+        ScrollView{
+            VStack(alignment:.leading,spacing:10){
+                Text("Exakter Vergleich von Name, Material, Durchmesser und Nettogewicht. Katalogdaten sind Vorschläge, keine Herstellerbestätigung.").font(.caption)
+                ForEach(catalogOptions){item in
+                    Button{acceptCatalog(item)}label:{
+                        HStack{
+                            if let hex=item.row.colorHex,let swatch=EnrollmentDraftColor.custom(name:draft.name,hex:hex,exact:false){RoundedRectangle(cornerRadius:5).fill(colorFor(swatch.hex)).frame(width:30,height:30)}
+                            VStack(alignment:.leading){Text(item.maker+" · "+(item.row.name ?? "")).font(.headline)
+                                Text(item.row.density.map{"Katalogdichte \($0) g/cm³"} ?? "Dichte offen").font(.caption)
+                            };Spacer();Image(systemName:"checkmark.circle")
+                        }.frame(maxWidth:.infinity,alignment:.leading)
+                    }.buttonStyle(.bordered)
+                }
+                Button("Keiner passt – fehlende Angaben ergänzen"){catalogOptions=[];nextFact()}.buttonStyle(.borderless)
+            }
+        }
+    }
+    private func acceptCatalog(_ item:CatalogSuggestion){
+        guard draft.applyCatalog(item) else{note="Katalogdaten passen nicht exakt zur Aufnahme.";return}
+        catalogOptions=[];nextFact()
+    }
+    private var formQuestion:some View {
+        VStack(spacing:12){big("Komplettrolle"){draft.form = .spool;afterForm()};big("Nachfüllpackung (Refill)"){draft.form = .refillPack;afterForm()}}
+    }
+    private var knownQuestion:some View {
+        VStack(alignment:.leading,spacing:12){
+            if let product=known {
+                Text(product.product.vendor+" · "+product.product.name).font(.headline)
+                Text("\(product.product.material) · \(product.product.diameter) mm · \(product.product.netGrams) g")
+                if let spool=model.stock.first(where:{$0.filament?.id==product.productID}){MaterialColorSwatches(colors:spool.filament?.colors ?? [],vendor:spool.filament?.vendor?.name)}
+                if let evidence=knownEvidence{ForEach(evidence.lines,id:\.self){Text($0).font(.caption)}}
+                if !product.eligible{Text(product.reason ?? "Dieses Produkt kann derzeit nicht aufgenommen werden.").font(.caption).foregroundStyle(.orange)}
+                big("Ja, genau dieses Produkt"){acceptKnown(product)}.disabled(!product.eligible)
+                Button("Code oder Etikett korrigieren"){known=nil;knownEvidence=nil;knownRejected=false;go(.photoReview)}.buttonStyle(.borderless)
+            }
+        }
+    }
+    private var vendorQuestion:some View {
+        VStack(alignment:.leading,spacing:12){
+            TextField("Hersteller / Marke",text:Binding(get:{draft.vendor ?? ""},set:{draft.vendor=$0})).textFieldStyle(.roundedBorder)
+            Menu("Vorhandene Hersteller"){
+                ForEach(Array(Set(model.stock.compactMap{$0.filament?.vendor?.name})).sorted(),id:\.self){name in Button(name){draft.vendor=name}}
+            }
+        }
+    }
+    private var materialQuestion:some View {
+        VStack(alignment:.leading,spacing:12){
+            TextField("Material",text:$draft.material).textFieldStyle(.roundedBorder)
+            LazyVGrid(columns:[GridItem(.adaptive(minimum:80))]){ForEach(["PLA","PLA+","PETG","ABS","ASA","TPU","HIPS","PC","PA"],id:\.self){mat in Button(mat){draft.material=mat;nextFact()}.buttonStyle(.bordered)}}
+        }
+    }
+    private var colorQuestion:some View {
+        VStack(spacing:12){
+            LazyVGrid(columns:[GridItem(.adaptive(minimum:75))],spacing:10){ForEach(EnrollmentDraftColor.swatches){entry in swatchButton(entry)}}
+            big("Eigene Farbe / HEX"){go(.customColor)}
+            Text("Farbton ausdrücklich auswählen; kein Herstellerfarbcode wird geraten.").font(.caption)
+        }
+    }
+    private func swatchButton(_ entry:EnrollmentDraftColor)->some View {
+        Button{draft.color=entry;nextFact()}label:{
+            VStack{SpoolGlyph(colors:FilamentColor.read(single:entry.hex,multi:nil),vendor:draft.vendor);Text(entry.name).font(.caption)}
+        }.buttonStyle(.plain)
+    }
+    private var customColorQuestion:some View {
+        VStack(spacing:10){
+            TextField("Farbname",text:$customColorName).textFieldStyle(.roundedBorder)
+            ColorPicker("Farbton",selection:$customColor,supportsOpacity:false)
+            Button("Ausgewählten Farbton übernehmen"){if let hex=hexFromColor(){customHex=hex;exactHex=false;applyColor()}}.buttonStyle(.bordered)
+            TextField("6-stelliger RGB-HEX",text:$customHex).textInputAutocapitalization(.characters).textFieldStyle(.roundedBorder)
+            Toggle("Belegter Herstellerfarbcode",isOn:$exactHex)
+            big("HEX übernehmen"){applyColor()}
+        }
+    }
+    private var remainingSourceQuestion:some View {
+        VStack(spacing:12){
+            if draft.condition == .sealed {
+                Text("Versiegelt · Netto laut Etikett: \(draft.labelNet) g").font(.headline)
+                big("Nettogewicht übernehmen"){draft.remainingText=draft.labelNet;draft.remainingProvenance = .labelNominal;draft.confirmedRemaining=true;afterRemaining()}
+            }else{
+                big("Netto gewogen (ohne Spule)"){draft.remainingProvenance = .measuredNet;draft.confirmedRemaining=false;go(.remainingValue)}
+                big("Restmenge selbst geschätzt"){draft.remainingProvenance = .userEstimate;draft.confirmedRemaining=false;go(.remainingValue)}
+                Button("Unbekannt – Entwurf speichern"){draft.remainingText=nil;draft.remainingProvenance=nil;draft.confirmedRemaining=false;saveAndClose()}.buttonStyle(.borderless)
+            }
+        }
+    }
+    private var remainingValueQuestion:some View {
+        VStack(alignment:.leading,spacing:12){
+            Text(draft.remainingProvenance == .measuredNet ? "Nur Filament, nicht Gesamtgewicht mit Spule.":"Deine Schätzung bleibt ausdrücklich als Schätzung gespeichert.").font(.caption)
+            TextField("Restmenge in g",text:Binding(get:{draft.remainingText ?? ""},set:{draft.remainingText=$0;draft.confirmedRemaining=false})).keyboardType(.decimalPad).textFieldStyle(.roundedBorder)
+            Text("0 bis \(draft.labelNet) g; kein automatisches Übernehmen der Nennmenge bei gebraucht.").font(.caption)
+        }
+    }
+    private var densitySourceQuestion:some View {
+        VStack(spacing:12){
+            if let old=draft.densityText,!old.isEmpty{Text("Bisheriger Wert: \(old) g/cm³ · Herkunft bitte bestätigen.").font(.caption)}
+            big("Belegter Herstellerwert"){if draft.catalogDensityHint != nil && draft.labelFacts?.density==nil{draft.densityText=nil};draft.densityProvenance = .manufacturerValue;draft.confirmedDensityEstimate=false;go(.densityValue)}
+            if let hint=draft.catalogDensityHint {
+                big("Katalogdichte \(hint) als Schätzung bestätigen"){draft.densityText=String(hint);draft.densityProvenance = .userApprovedMaterialEstimate;draft.confirmedDensityEstimate=true;afterDensity()}
+            }
+            big("Materialwert schätzen"){draft.densityProvenance = .userApprovedMaterialEstimate;draft.confirmedDensityEstimate=false;go(.densityValue)}
+            Button("Dichte unbekannt – Entwurf speichern"){draft.densityProvenance=nil;draft.confirmedDensityEstimate=nil;saveAndClose()}.buttonStyle(.borderless)
+        }
+    }
+    private var densityValueQuestion:some View {
+        VStack(alignment:.leading,spacing:12){
+            TextField("g/cm³",text:Binding(get:{draft.densityText ?? ""},set:{draft.densityText=$0;draft.confirmedDensityEstimate=false})).keyboardType(.decimalPad).textFieldStyle(.roundedBorder)
+            if draft.densityProvenance == .userApprovedMaterialEstimate,let estimate=IntakeDraftPolicy.materialDensityReference(draft.material){
+                Button("Vorschlag \(String(format:"%.2f",estimate)) g/cm³ übernehmen"){draft.densityText=String(estimate)}.buttonStyle(.bordered)
+                Text("Richtwert, kein Herstellerwert. Automatische Verbrauchsberechnung bleibt für geschätzte Angaben gesperrt.").font(.caption)
+            }else{Text("Nur einen tatsächlich belegten Herstellerwert bestätigen.").font(.caption)}
+        }
+    }
+    private var vendorPermissionQuestion:some View {
+        VStack(spacing:12){
+            Text(draft.vendor ?? "Hersteller unbekannt").font(.headline)
+            big("Ja, falls noch nicht vorhanden"){createVendor=true;go(.review)}
+            big("Nein, nur vorhandenen Hersteller verwenden"){createVendor=false;go(.review)}
+        }
+    }
+    private var reviewQuestion:some View {
+        VStack(alignment:.leading,spacing:8){
+            Text("\(draft.vendor ?? "") · \(draft.name)").font(.headline)
+            Text("\(draft.material) · \(draft.diameterText ?? "–") mm")
+            if let color=draft.color {HStack{RoundedRectangle(cornerRadius:5).fill(colorFor(color.hex)).frame(width:28,height:23);Text(color.name+" · #"+color.hex)}}
+            Text("Neu / gebraucht: \(draft.condition == .sealed ? "Neu, versiegelt":"Gebraucht")")
+            Text("Netto laut Etikett: \(draft.labelNet) g")
+            Text("Rest: \(draft.remainingText ?? "offen") g · \(remainingName)")
+            if let facts=draft.labelFacts,!facts.nozzleBands.isEmpty || facts.bedMin != nil || facts.spoolHeatBelow != nil{
+                Text("Etikettwerte werden nach der Aufnahme getrennt vom Druckprofil synchronisiert.").font(.caption)
+                if let evidence=ProductLabelEvidence.from(draft){ForEach(evidence.lines,id:\.self){Text($0).font(.caption)}}else{Text("Etikettwerte nicht vollständig oder nicht plausibel – Foto erneut prüfen.").font(.caption).foregroundStyle(.orange)}
+            }
+            if known==nil{Text("Dichte: \(draft.densityText ?? "offen") g/cm³ · \(draft.densityProvenance == .manufacturerValue ? "Herstellerwert":"Schätzung")")}
+            if known != nil && draft.condition == .used{Text("Gebrauchte Rolle zu bereits vorhandenem Produkt: serverseitig noch nicht freigegeben. Entwurf kann gespeichert werden.").font(.caption).foregroundStyle(.orange)}
+            else{Text("Mit Speichern bestätigst du die Produktdaten und genau eine bisher nicht registrierte physische Rolle. Keine Druckerzuordnung in diesem Schritt.").font(.caption)}
+        }
+    }
+    private var footer:some View {
+        Group {
+            if page == .review {
+                if known != nil && draft.condition == .used{big("Entwurf sichern",action:saveAndClose)}
+                else{big("Daten bestätigen und Rolle speichern",action:submit).disabled(busy)}
+            }else if [.vendor,.material,.name,.diameter,.nominal,.remainingValue,.densityValue].contains(page){
+                big(page == .densityValue && draft.densityProvenance == .userApprovedMaterialEstimate ? "Schätzung ausdrücklich bestätigen":"Weiter",action:advance).disabled(!canAdvance || busy)
+            }
+        }.disabled(input.origin != model.origin)
+    }
+    private var canAdvance:Bool {
+        switch page {
+        case .vendor:return !(draft.vendor ?? "").trimmingCharacters(in:.whitespacesAndNewlines).isEmpty
+        case .material:return !draft.material.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty
+        case .name:return !draft.name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty
+        case .diameter:return IntakeDraftPolicy.number(draft.diameterText).map{(1...4).contains($0)}==true
+        case .nominal:return IntakeDraftPolicy.number(draft.labelNet).map{$0>0 && $0<=50000}==true
+        case .remainingValue:guard let value=IntakeDraftPolicy.number(draft.remainingText),let nominal=IntakeDraftPolicy.number(draft.labelNet) else{return false};return value>=0 && value<=nominal
+        case .densityValue:return IntakeDraftPolicy.number(draft.densityText).map{(0.1...30).contains($0)}==true
+        default:return false
+        }
+    }
+    private var remainingName:String {switch draft.remainingProvenance{case .labelNominal:return "Etikett-Netto";case .measuredNet:return "netto gemessen";case .userEstimate:return "geschätzt";case nil:return "unbekannt"}}
+    private func big(_ title:String,action:@escaping()->Void)->some View {Button(action:action){Text(title).frame(maxWidth:.infinity,minHeight:44)}.buttonStyle(.borderedProminent).controlSize(.large)}
+    private func begin(){guard !started else{return};started=true;if input.forceSpool{draft.form = .spool};if input.draft==nil && model.savedEnrollmentDraft != nil{page = .resume}else{page = .condition}}
+    private func go(_ next:IntakePage){if page != next{history.append(page);page=next};note="";persistDraft()}
+    private func back(){if let previous=history.popLast(){page=previous;note=""}}
+    private func persistDraft(){_ = model.saveEnrollmentDraft(draft)}
+    private func saveAndClose(){if model.saveEnrollmentDraft(draft){dismiss()}else{note="Entwurf konnte nicht sicher gespeichert werden."}}
+    private func chooseCondition(_ condition:IntakeCondition){
+        if draft.condition != condition{draft.remainingText=nil;draft.remainingProvenance=nil;draft.confirmedRemaining=false}
+        draft.condition=condition
+        if condition == .used || input.forceSpool{draft.form = .spool}
+        if input.photoAlreadyCaptured{afterPhoto()}else{go(.photo)}
+    }
+    private func readPhoto(_ bytes:Data){
+        guard !busy,input.origin==model.origin else{return};busy=true
+        Task{
+            do{let result=try await LabelOCR.recognize(bytes);guard input.origin==model.origin else{busy=false;return}
+                draft.absorbLabel(result.facts);catalogSearched=false;catalogOptions=[];known=nil;knownRejected=false
+                busy=false;afterPhoto()
+            }catch{busy=false;note="Etikett konnte nicht gelesen werden; nochmals fotografieren oder manuell weiter."}
+        }
+    }
+    private func afterPhoto(){if draft.labelFacts != nil{go(.photoReview)}else if draft.form==nil{go(.form)}else{afterForm()}}
+    private func afterForm(){
+        guard !busy else{return}
+        if !draft.code.isEmpty && !knownRejected {
+            busy=true;Task{
+                let found=await model.enrollmentMatches(code:draft.code)
+                guard input.origin==model.origin else{busy=false;return}
+                if found.count==1{known=await model.loadEnrollmentProduct(found[0].id)}
+                guard input.origin==model.origin else{busy=false;return}
+                busy=false;if let product=known{if let spoolID=product.existingSpoolIDs.first{knownEvidence=await model.readLabelEvidence(spoolID:spoolID)?.evidence};guard input.origin==model.origin else{return};go(.known)}else if found.count>0 || !model.enrollmentLookupVerified{note="Artikelcode nicht eindeutig oder Produkt derzeit nicht aufnahmefähig. Bitte prüfen; kein neues Produkt anlegen."}else{findCatalog()}
+            }
+        }else{findCatalog()}
+    }
+    private func findCatalog(){
+        guard !catalogSearched,draft.catalogFacts.catalogKey != nil,let endpoint=model.endpoint else{nextFact();return}
+        catalogSearched=true;busy=true
+        let facts=draft.catalogFacts
+        Task{
+            do{let results=try await LANClient(endpoint).catalog(facts)
+                guard input.origin==model.origin else{busy=false;return}
+                catalogOptions=draft.matchingCatalog(results)
+                busy=false;if catalogOptions.isEmpty{nextFact()}else{go(.catalog)}
+            }catch{busy=false;nextFact();note="Katalog nicht erreichbar. Erkanntes bleibt erhalten; offene Daten bitte ergänzen."}
+        }
+    }
+    private func acceptKnown(_ product:EnrollmentProduct){
+        guard product.eligible,product.serverID==model.verifiedServerID else{note="Produkt nicht zur Aufnahme freigegeben.";return}
+        if (!draft.material.isEmpty && LabelFacts.norm(draft.material) != LabelFacts.norm(product.product.material)) ||
+            (IntakeDraftPolicy.number(draft.diameterText).map{$0 != product.product.diameter}==true) ||
+            (draft.vendor.map{LabelFacts.norm($0) != LabelFacts.norm(product.product.vendor)}==true) {note="Etikett und Artikelcode widersprechen sich. Bitte anderes Produkt wählen.";return}
+        if let key=draft.catalogFacts.catalogKey,let knownKey=LabelFacts.key(name:product.product.name,material:product.product.material,diameter:product.product.diameter,net:product.product.netGrams),key != knownKey{note="Produktname / Farbe weicht vom Etikett ab.";return}
+        if let net=IntakeDraftPolicy.number(draft.labelNet),net != product.product.netGrams {note="Nenngewicht weicht ab. Bitte andere Variante wählen.";return}
+        if let package=product.product.packageForm,package != draft.form{note="Kaufart weicht ab. Bitte andere Variante wählen.";return}
+        if let f=model.stock.first(where:{$0.filament?.id==product.productID})?.filament, f.colors.count==1,let color=f.colors.first,color.alpha==255{draft.color=EnrollmentDraftColor.custom(name:product.product.name,hex:String(color.hex.prefix(6)),exact:true)}
+        draft.vendor=product.product.vendor;draft.name=product.product.name;draft.material=product.product.material;draft.diameterText=String(product.product.diameter);draft.labelNet=String(product.product.netGrams);draft.productID=product.productID
+        if IntakeDraftPolicy.remainingValid(draft){afterRemaining()}else{go(.remainingSource)}
+    }
+    private func nextFact(){
+        if draft.missingFacts.contains(.material){go(.material)}else if draft.missingFacts.contains(.name){go(.name)}else if draft.missingFacts.contains(.diameter){go(.diameter)}else if draft.missingFacts.contains(.weight){go(.nominal)}
+        else if !catalogSearched,draft.catalogFacts.catalogKey != nil,model.endpoint != nil{findCatalog()}
+        else if draft.missingFacts.contains(.vendor){go(.vendor)}else if draft.missingFacts.contains(.color){go(.color)}
+        else{
+            if !knownRejected && known==nil {
+                let matches=model.enrollmentDraftChoices(draft)
+                if matches.count==1 {
+                    busy=true;Task{known=await model.loadEnrollmentProduct(matches[0].id);busy=false;if known != nil{go(.known)}else{note="Vorhandenes Produkt derzeit nicht aufnehmbar. Entwurf bleibt gespeichert."}};return
+                }
+            }
+            if IntakeDraftPolicy.remainingValid(draft){afterRemaining()}else{go(.remainingSource)}
+        }
+    }
+    private func afterRemaining(){
+        if known != nil{go(.review)}
+        else if IntakeDraftPolicy.densityValid(draft){afterDensity()}
+        else{go(.densitySource)}
+    }
+    private func afterDensity(){
+        if let vendor=draft.vendor,model.stock.contains(where:{$0.filament?.vendor?.name?.caseInsensitiveCompare(vendor) == .orderedSame}){createVendor=false;go(.review)}
+        else{go(.vendorPermission)}
+    }
+    private func advance(){
+        guard canAdvance else{return}
+        switch page {
+        case .remainingValue:draft.confirmedRemaining=true;afterRemaining()
+        case .densityValue:draft.confirmedDensityEstimate=(draft.densityProvenance == .userApprovedMaterialEstimate);afterDensity()
+        default:nextFact()
+        }
+    }
+    private func colorFor(_ hex:String)->Color {guard let c=FilamentColor.parse(hex) else{return .gray};return Color(red:Double(c.red)/255,green:Double(c.green)/255,blue:Double(c.blue)/255)}
+    private func hexFromColor()->String? {var r:CGFloat=0,g:CGFloat=0,b:CGFloat=0,a:CGFloat=0;guard UIColor(customColor).getRed(&r,green:&g,blue:&b,alpha:&a) else{return nil};func c(_ v:CGFloat)->Int{Int((max(0,min(1,v))*255).rounded())};return String(format:"%02X%02X%02X",c(r),c(g),c(b))}
+    private func applyColor(){guard let color=EnrollmentDraftColor.custom(name:customColorName.isEmpty ? "Eigener Farbton":customColorName,hex:customHex,exact:exactHex) else{note="Bitte gültigen 6-stelligen HEX-Wert eingeben.";return};draft.color=color;nextFact()}
+    private func submit(){
+        guard !busy,input.origin==model.origin,IntakeDraftPolicy.remainingValid(draft) else{note="Restmenge nicht vollständig bestätigt. Entwurf bleibt erhalten.";return}
+        busy=true;persistDraft()
+        Task {
+            if let product=known,draft.condition == .sealed{await model.saveEnrollment(product:product,draft:draft,confirmed:true)}
+            else if known==nil,IntakeDraftPolicy.densityValid(draft),let preflight=await model.loadV5Preflight(){await model.saveV5(preflight:preflight,draft:draft,productConfirmed:true,physicalConfirmed:true,createVendor:createVendor)}
+            busy=false
+            if let result=model.verifiedEnrollmentResult,result.draftID==draft.draftID,result.origin==model.origin,result.serverID==model.verifiedServerID{onVerified(result.spoolID)}
+            else{note=model.mobileStatus.isEmpty ? "Noch keine bestätigte Aufnahme. Entwurf bleibt gespeichert.":model.mobileStatus}
+        }
+    }
+}
