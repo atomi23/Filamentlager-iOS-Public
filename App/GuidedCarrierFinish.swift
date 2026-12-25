@@ -29,7 +29,8 @@ import Combine
     private var carrier:Carrier? {model.carriers?.carriers.first(where:{$0.currentFillID==input.spoolID})}
     private var url:URL? {guard input.origin==model.origin,let c=carrier else{return nil};return model.pilotURL(c)}
     private var packaged:Bool{carrier?.isPackagingFoil==true}
-    private var allowedTagRead:Bool{attached || (temporaryMode && packaged)}
+    private var allowedTagRead:Bool{attached && !temporaryMode}
+    private var allowedQRCodeRead:Bool{allowedTagRead || (temporaryMode && packaged && carrier?.active==false)}
     private var spool:Spool? {model.stock.first(where:{$0.id==input.spoolID})}
     var body:some View {
         NavigationStack {
@@ -61,7 +62,7 @@ import Combine
         }
         .onReceive(nfc.$verifiedWriteURL.compactMap{$0}){value in
             guard awaitingWrite,allowedTagRead,value==expected,value==url else{return}
-            awaitingWrite=false;proof=nil;page = .read;message=temporaryMode ? "NFC mit derselben HC-ID verifiziert. Träger bleibt auf Folie inaktiv.":"NFC mit derselben HC-ID verifiziert. Jetzt auf der Rolle erneut prüfen."
+            awaitingWrite=false;proof=nil;page = .read;message="NFC mit derselben HC-ID verifiziert. Jetzt auf der Rolle erneut prüfen."
         }
         .onReceive(nfc.$result.compactMap{$0}){raw in
             guard awaitingRead,allowedTagRead,let e=expected else{return};awaitingRead=false
@@ -86,7 +87,7 @@ import Combine
             big("Weiter: Etikett anbringen"){page = .attach}
         case .attach:
             Text("Klebt das Etikett auf der echten Rolle?").font(.largeTitle.bold())
-            Text("Dauerhaft auf die wiederverwendbare Rolle kleben; auf Verpackungsfolie bleibt dieselbe HC-ID inaktiv. Beschädigten alten Sticker entfernen.")
+            Text("Dauerhaft auf die echte Rolle kleben. Auf Verpackungsfolie bleibt dieselbe HC-ID inaktiv; vorerst nur der QR-Code. Beschädigten alten Sticker entfernen.")
             if packaged{
                 Text("Verpackungsfolie zentral gespeichert · noch nicht aktiviert.").font(.caption).foregroundStyle(.orange).fixedSize(horizontal:false,vertical:true)
                 Text("Beim Auspacken vorhandenen Sticker auf die echte Rolle übertragen, falls er unbeschädigt ist. Sonst einen Ersatz mit exakt derselben HC-ID drucken und anbringen. Alten QR auf der Folie entfernen oder die Folie entsorgen.").font(.callout).fixedSize(horizontal:false,vertical:true)
@@ -100,19 +101,30 @@ import Combine
             }
             Button("QR derselben ID nachdrucken / anzeigen"){page = .printLabel}.buttonStyle(.bordered).disabled(url==nil)
         case .write:
-            Text(temporaryMode ? "NFC auf Folie beschreiben?":"NFC beschreiben?").font(.largeTitle.bold())
-            Text("Nur eigener leerer oder bereits exakt passender HC-Tag. Fremde Inhalte werden nicht überschrieben.")
-            big("Eigenen NFC prüfen / schreiben"){startWrite(false)}.disabled(url==nil || !NFCController.available || working)
-            Button("Eigenen passenden Tag erneut beschreiben"){startWrite(true)}.buttonStyle(.bordered).disabled(url==nil || !NFCController.available || working)
-            Text(nfc.status).font(.caption)
-            Button("Nur QR verwenden"){nfc.cancel();awaitingWrite=false;page = .read}.buttonStyle(.bordered)
+            if temporaryMode{
+                Text("Verpackungsfolie: nur QR-Code").font(.largeTitle.bold())
+                big("QR mit Kamera prüfen"){page = .read}
+            }else{
+                Text("NFC beschreiben?").font(.largeTitle.bold())
+                Text("Nur eigener leerer oder bereits exakt passender HC-Tag. Fremde Inhalte werden nicht überschrieben.")
+                big("Eigenen NFC prüfen / schreiben"){startWrite(false)}.disabled(url==nil || !allowedTagRead || !NFCController.available || working)
+                Button("Eigenen passenden Tag erneut beschreiben"){startWrite(true)}.buttonStyle(.bordered).disabled(url==nil || !allowedTagRead || !NFCController.available || working)
+                Text(nfc.status).font(.caption)
+                Button("Nur QR verwenden"){nfc.cancel();awaitingWrite=false;page = .read}.buttonStyle(.bordered)
+            }
         case .read:
             Text(temporaryMode ? "Etikett auf Folie prüfen":"Aufgeklebtes Etikett prüfen").font(.largeTitle.bold())
-            Text(packaged && !temporaryMode ? "Scanne zuerst den dauerhaft angebrachten HC-QR. Danach kannst du denselben NFC separat prüfen.":"Scanne jetzt den tatsächlich angebrachten HC-QR oder lies dessen NFC. Nur exakt diese HC-ID gilt.")
-            big("QR mit Kamera prüfen"){nfc.cancel();awaitingRead=false;proof=nil;expected=url;cameraResult=nil;camera=true}.disabled(url==nil || !allowedTagRead)
-            if !packaged || temporaryMode{Button("NFC erneut lesen"){nfc.cancel();proof=nil;expected=url;awaitingRead=true;nfc.read(requireURI:true)}.buttonStyle(.bordered).disabled(url==nil || !allowedTagRead || !NFCController.available)}
-            Button("NFC erneut schreiben"){page = .write}.buttonStyle(.bordered)
-            Text(nfc.status).font(.caption)
+            if temporaryMode{
+                Text("Nur den QR-Code auf der Verpackungsfolie scannen. Kein NFC und keine Aktivierung vor dem Auspacken.")
+            }else{
+                Text(packaged ? "Scanne zuerst den dauerhaft angebrachten HC-QR. Danach kannst du denselben NFC separat prüfen.":"Scanne jetzt den tatsächlich angebrachten HC-QR oder lies dessen NFC. Nur exakt diese HC-ID gilt.")
+            }
+            big("QR mit Kamera prüfen"){nfc.cancel();awaitingRead=false;proof=nil;expected=url;cameraResult=nil;camera=true}.disabled(url==nil || !allowedQRCodeRead)
+            if !temporaryMode{
+                if !packaged{Button("NFC erneut lesen"){nfc.cancel();proof=nil;expected=url;awaitingRead=true;nfc.read(requireURI:true)}.buttonStyle(.bordered).disabled(url==nil || !allowedTagRead || !NFCController.available)}
+                Button("NFC erneut schreiben"){page = .write}.buttonStyle(.bordered).disabled(!allowedTagRead)
+                Text(nfc.status).font(.caption)
+            }
         case .nfcVerify:
             Text("Dauerhaften NFC prüfen?").font(.largeTitle.bold())
             Text("Der auf der Rolle angebrachte QR wurde exakt gelesen. Wenn ein NFC vorhanden ist, lies jetzt denselben NFC am endgültigen Ort. QR allein bleibt möglich.")
@@ -121,7 +133,7 @@ import Combine
             Button("Nur QR, ohne NFC bestätigen"){nfc.cancel();awaitingRead=false;nfcProof=nil;proof=qrProof;page = .activate}.buttonStyle(.bordered).disabled(qrProof==nil)
         case .packagingDone:
             Label("Verpackungsfolie gespeichert",systemImage:"checkmark.circle.fill").font(.title2.bold()).foregroundStyle(.green)
-            Text("Etikett wurde lokal exakt gelesen. Dieselbe HC-ID bleibt inaktiv. Beim Auspacken vorhandenen Sticker auf die echte Rolle übertragen oder einen Ersatz derselben HC-ID aus dem Ersatzetiketten-Bogen verwenden. Alte Folie entfernen, danach den dauerhaft angebrachten QR neu prüfen.").fixedSize(horizontal:false,vertical:true)
+            Text("QR-Code wurde lokal exakt gelesen. Dieselbe HC-ID bleibt inaktiv. NFC erst nach dem Auspacken optional hinzufügen. Beim Auspacken vorhandenen Sticker auf die echte Rolle übertragen oder einen Ersatz derselben HC-ID aus dem Ersatzetiketten-Bogen verwenden. Alte Folie entfernen, danach den dauerhaft angebrachten QR neu prüfen.").fixedSize(horizontal:false,vertical:true)
             Button("Ersatzetikett vorbereiten"){replacementSheet=true}.buttonStyle(.bordered).disabled(url==nil || working)
             big("Weiter zum Lagerort"){nfc.cancel();onPlacement(input.spoolID)}
         case .activate:
@@ -136,14 +148,30 @@ import Combine
         Task{await model.issueCarrier(spoolID:input.spoolID,confirmed:true);working=false
             if carrier != nil,model.onlineCarrierEdits.isEmpty,model.verifiedServerID != nil{page = .printLabel}else{message=model.mutationStatus}}
     }
-    private func startTemporary(){guard packaged,!hasOwnPending,url != nil else{return};temporaryMode=true;attached=false;proof=nil;qrProof=nil;nfcProof=nil;message="";page = .write}
-    private func mark(_ c:Carrier){guard !working,model.canMarkPackaging(c) else{return};working=true;progressText="Verpackungsfolie wird zentral bestätigt …";message=""
-        Task{await model.markPackaging(c,confirmed:true);working=false;if packaged,model.onlineCarrierEdits.isEmpty{startTemporary()}else{message=model.mutationStatus}}
+    private func startTemporary(){
+        guard packaged,carrier?.active==false,!hasOwnPending,url != nil else{return}
+        nfc.cancel();awaitingWrite=false;awaitingRead=false;expected=nil;autoResumeMark=nil
+        temporaryMode=true;attached=false;proof=nil;qrProof=nil;nfcProof=nil;message="";page = .read
+    }
+    private func mark(_ c:Carrier){
+        guard !working,input.origin==model.origin,let sid=model.verifiedServerID,model.canMarkPackaging(c) else{return}
+        working=true;progressText="Verpackungsfolie wird zentral bestätigt …";message=""
+        Task{
+            await model.markPackaging(c,confirmed:true);working=false
+            if input.origin==model.origin,model.verifiedServerID==sid,let current=carrier,current.id==c.id,
+               current.currentFillID==input.spoolID,current.epoch==c.epoch,current.isPackagingFoil,!current.active,
+               model.onlineCarrierEdits.isEmpty{startTemporary()}else{message=model.mutationStatus}
+        }
     }
     private func startWrite(_ rewrite:Bool){guard allowedTagRead,let e=url else{return};nfc.cancel();expected=e;proof=nil;qrProof=nil;nfcProof=nil;awaitingRead=false;awaitingWrite=true;nfc.write(e,rewriteOwnMatching:rewrite)}
     private func accept(_ raw:String,_ e:URL,cameraEvidence:Bool){
+        if temporaryMode{
+            guard GuidedFinishPolicy.temporaryFoilQRVerified(raw:raw,expected:e,current:url,packaged:packaged,active:carrier?.active != false,cameraEvidence:cameraEvidence) else{
+                proof=nil;message="Nur den exakten QR-Code auf der Folie mit der Kamera prüfen.";return
+            }
+            page = .packagingDone;message="Exakter QR auf Folie gelesen; Träger bleibt inaktiv.";return
+        }
         guard GuidedFinishPolicy.exactAttachment(raw:raw,expected:e,current:url,attached:allowedTagRead) else{proof=nil;message="Nicht die erwartete HC-ID. Bitte denselben Sticker prüfen.";return}
-        if temporaryMode{guard packaged else{return};page = .packagingDone;message="Exakte HC-ID auf Folie gelesen; inaktiv.";return}
         if packaged && attached {
             if cameraEvidence{qrProof=e;nfcProof=nil;page = .nfcVerify;message="Dauerhafter QR exakt gelesen."}
             else if qrProof==e{nfcProof=e;proof=e;page = .activate;message="Dauerhafter NFC exakt gelesen."}
@@ -167,7 +195,11 @@ import Combine
         guard input.origin==model.origin,!hasOwnPending,model.verifiedServerID != nil else{message=model.mutationStatus;return}
         message=""
         switch job.operation.action {
-        case .markPackaging:if packaged{startTemporary()}
+        case .markPackaging:
+            if model.verifiedServerID==job.serverID,let c=carrier,c.isPackagingFoil,!c.active,
+               c.id==job.operation.carrierRef,c.currentFillID==job.operation.fillID,c.epoch==job.operation.epoch,
+               c.packagingFoil?.operationID==job.id{startTemporary()}
+            else{message="Verpackungsstatus nicht exakt zurückgelesen. Denselben QR und dieselbe Rolle prüfen."}
         case .issue:if carrier != nil{page = .printLabel}
         case .activate,.activatePackaged:
             if let c=carrier,c.active,c.id==job.operation.carrierRef,c.epoch==job.operation.epoch{onPlacement(input.spoolID)}
