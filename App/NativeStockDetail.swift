@@ -1,0 +1,120 @@
+import SwiftUI
+
+struct StockDetailInput:Identifiable {
+    let id=UUID()
+    let origin:String
+    let spoolID:Int
+}
+private enum StockDetailAction:Identifiable {
+    case edit,placement,carrier,pack,qr(URL),nfc(URL),bambu(String),review
+    var id:String {
+        switch self{case .edit:return "edit";case .placement:return "placement";case .carrier:return "carrier";case .pack:return "pack";case .qr:return "qr";case .nfc:return "nfc";case .bambu:return "bambu";case .review:return "review"}
+    }
+}
+/// A stock tap only reads existing information. Changed data is handled by explicit contextual editors.
+@MainActor struct NativeStockDetail:View {
+    @ObservedObject var model:Lager
+    let input:StockDetailInput
+    @StateObject private var nfc=NFCController()
+    @Environment(\.dismiss) private var dismiss
+    @State private var action:StockDetailAction?
+    private var spool:Spool?{guard input.origin==model.origin else{return nil};return model.stock.first(where:{$0.id==input.spoolID && $0.archived != true})}
+    private var row:SlotRow?{model.slots?.rows?.first(where:{$0.id==input.spoolID})}
+    private var protectedOriginal:Bool{row?.rfidProtected==true || row?.nativeBambuTagged==true}
+    private var fresh:Bool{input.origin==model.origin && model.verifiedServerID != nil && !model.busy && !model.dataMutationBusy && !model.mutationBusy}
+    private var activeCarrier:Carrier?{let matches=(model.carriers?.carriers ?? []).filter{$0.currentFillID==input.spoolID && $0.active};return matches.count==1 ? matches.first:nil}
+    private var ownURL:URL?{guard fresh,!protectedOriginal,let carrier=activeCarrier else{return nil};return model.ownNFC(carrier)}
+    private var canEdit:Bool{guard input.origin==model.origin,row != nil,!protectedOriginal,let mobile=model.mobileRow(input.spoolID),mobile.valid,mobile.editable else{return false};return !mobile.allowedFields.isEmpty}
+    private var canPlace:Bool{guard fresh,!protectedOriginal,let row=row else{return false};return row.eligible || row.localManualSlot != nil || row.manualBambuSlot != nil}
+    private var originalAlias:BatchLabel?{guard fresh,let ep=model.endpoint else{return nil};return BambuAliasPolicy.label(endpoint:ep,stock:model.stock,state:model.slots,spoolID:input.spoolID,fresh:model.freshPhysical,reviewConfirmed:model.reviewFresh && model.reviewState?.confirmedIDs.contains(input.spoolID)==true)}
+    private var reviewRow:InventoryReviewRow?{model.reviewState?.rows.first(where:{$0.id==input.spoolID && !$0.archived})}
+    @State private var labelEvidence:ProductLabelEvidence?
+    private func refreshLabelEvidence() async {labelEvidence=await model.readLabelEvidence(spoolID:input.spoolID)?.evidence}
+    private var evidenceSection:some View{VStack(alignment:.leading,spacing:4){
+        Text("Etikettwerte · kein Druckprofil").font(.headline)
+        if let evidence=labelEvidence{ForEach(evidence.lines,id:\.self){Text($0).font(.caption)}}
+        else{Text("Keine bestätigten Etikettwerte geladen.").font(.caption).foregroundStyle(.secondary)}
+        if let pending=model.onlineLabelEvidence.first(where:{$0.spoolID==input.spoolID}){Text(pending.conflict ? "Abweichende Etikettwerte – lokal aufbewahrt, nichts überschrieben.":"Etikettwerte lokal gesichert, noch nicht serverbestätigt.").font(.caption).foregroundStyle(.orange);if !pending.conflict{Button("Etikettwerte abgleichen"){Task{await model.retryLabelEvidence(pending.id);await refreshLabelEvidence()}}.buttonStyle(.bordered)}}
+    }}
+    var body:some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment:.leading,spacing:14){
+                    if let s=spool{identity(s);location(s);labelStatus(s);evidenceSection;actions(s)}
+                    else{Label("Rolle nicht im geladenen Bestand",systemImage:"exclamationmark.triangle").font(.headline)}
+                    if !model.freshPhysical{Text(model.cachedAt.map{"Offline / letzter gespeicherter Stand: "+$0.formatted()} ?? "Noch kein bestätigter Serverbestand").font(.caption).foregroundStyle(.orange)}
+                    if model.busy{ProgressView("Bestand wird gelesen …")}
+                    if !model.mobileStatus.isEmpty{Text(model.mobileStatus).font(.caption)}
+                    Button("Serverstand aktualisieren"){Task{await model.refresh(allowReplay:false);await refreshLabelEvidence()}}.buttonStyle(.bordered).disabled(model.busy || input.origin != model.origin)
+                }.padding(18).frame(maxWidth:.infinity,alignment:.leading)
+            }.navigationTitle("Rollendetails").navigationBarTitleDisplayMode(.inline).toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){nfc.cancel();dismiss()}}}
+        }.sheet(item:$action,onDismiss:{nfc.cancel();Task{await model.refresh(allowReplay:false)}}){value in actionContent(value)}
+        .task{await model.refresh(allowReplay:false);await refreshLabelEvidence()}.onDisappear{nfc.cancel()}
+    }
+    private func identity(_ s:Spool)->some View {VStack(alignment:.leading,spacing:9){
+        HStack(alignment:.center,spacing:12){SpoolGlyph(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name).scaleEffect(1.3).frame(width:52,height:52);VStack(alignment:.leading,spacing:4){Text(s.filament?.name ?? "Produkt unbekannt").font(.title2.bold());Text(s.hl).font(.headline.monospaced());Text(s.filament?.vendor?.name ?? "Hersteller unbekannt").font(.caption).foregroundStyle(.secondary)}}
+        Text("Material: "+(s.filament?.material ?? "unbekannt")).font(.subheadline)
+        MaterialColorSwatches(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name)
+        Text(RollInfoPolicy.weightDescription(s)).font(.headline)
+        if let g=s.initialWeight,g.isFinite,g>=0{Text("Ausgangsnetto: "+String(format:"%.0f g",g)).font(.caption)}
+        if let d=s.filament?.diameter,d.isFinite{Text("Durchmesser: "+String(format:"%.2f mm",d)).font(.caption)}
+        if let d=s.filament?.density,d.isFinite{Text(densityDescription(s,density:d)).font(.caption)}
+    }.padding(14).frame(maxWidth:.infinity,alignment:.leading).background(Color.accentColor.opacity(0.08),in:RoundedRectangle(cornerRadius:15))}
+    private func densityDescription(_ s:Spool,density:Double)->String {
+        let source=s.filament?.extra?.decodedDensityProvenance=="user_approved_material_estimate" ? " · geschätzt":""
+        return "Dichte: "+String(format:"%.2f g/cm³",density)+source
+    }
+    private func location(_ s:Spool)->some View {VStack(alignment:.leading,spacing:6){
+        Text("Standort & Zuordnung").font(.headline)
+        let hits=(model.slots?.slots ?? []).filter{$0.spoolID==s.id && (!model.dynamicBambuProjection || $0.printerID==1)}
+        if let conflict=model.currentBambuManualConflict(s.id){Text(conflict.display+" · manuelle Rolle im Wechselkonflikt").foregroundStyle(.orange)}
+        else if let original=model.currentObservedOriginal(s.id){Text(original.display+" · "+(original.status=="CONFLICT_HOLD" ? "Original erkannt, Wechsel offen":original.statusText(fresh:model.bambuManualFresh)))}
+        else if let manual=model.currentBambuManual(s.id){Text(manual.display+" · manuell zentral, keine native AMS-Erkennung")}
+        else if hits.count==1,let slot=hits.first{Text(slot.display+(slot.status=="LOCAL_CONFIRMED" && model.slots?.errors==[] ? " · zentral bestätigt":" · gemeldet / beobachtet"))}
+        else if hits.count>1 || row?.manualBambuSlot != nil || row?.localManualSlot != nil{Text("Druckerplatz-Meldung nicht eindeutig; nicht als freie Lagerrolle behandeln.").foregroundStyle(.orange)}
+        else if model.dynamicBambuProjection && protectedOriginal{Text("Original derzeit in keinem AMS-Platz eindeutig erkannt.").foregroundStyle(.secondary)}
+        else{Text(s.location ?? "Standort unbekannt")}
+        if let row=row,row.localManualSlot != nil || row.manualBambuSlot != nil {Text("Vor dem Umsetzen den bisherigen Platz physisch freigeben.").font(.caption).foregroundStyle(.secondary)}
+        if protectedOriginal{Label("Geschützter Original-RFID",systemImage:"lock.fill").font(.caption)}
+        if let review=reviewRow {Text(review.reviewStatus=="CONFIRMED" ? "Bestand bestätigt":review.reviewStatus=="NEEDS_REVIEW" ? "Bestand noch zu prüfen":"Kein aktiver Prüfbereich").font(.caption).foregroundStyle(review.reviewStatus=="NEEDS_REVIEW" ? Color.orange:Color.secondary)}
+    }}
+    private func labelStatus(_ s:Spool)->some View {VStack(alignment:.leading,spacing:6){
+        Text("QR & NFC").font(.headline)
+        let holders=(model.carriers?.carriers ?? []).filter{$0.currentFillID==s.id}
+        if holders.count==1,let c=holders.first,let ep=model.endpoint,let link=ep.carrierURL(c.id),RollInfoPolicy.resolve(link.absoluteString,endpoint:ep,stock:model.stock,carriers:model.carriers) == .carrier(c.id,s.id,c.active){Text(c.id).font(.caption.monospaced());Text(c.attachmentText).font(.caption);Text("QR und NFC zeigen auf denselben HC-Träger; physischer Sticker nicht automatisch geprüft.").font(.caption).foregroundStyle(.secondary)}
+        else if let pack=model.carriers?.packs.first(where:{$0.fillID==s.id && $0.state=="ready"}),let ep=model.endpoint,let link=ep.packURL(pack.id),RollInfoPolicy.resolve(link.absoluteString,endpoint:ep,stock:model.stock,carriers:model.carriers) == .pack(pack.id,s.id,false){Text(pack.id).font(.caption.monospaced());Text("Refill-Packung bereit · nur QR").font(.caption)}
+        else if protectedOriginal{Text("Original-RFID bleibt geschützt. Eigener HL-QR/NFC nur als separate lokale Kennzeichnung.").font(.caption)}
+        else{Text("Kein eindeutiger HC-/RP-Träger registriert.").font(.caption)}
+    }}
+    private func actions(_ s:Spool)->some View {VStack(alignment:.leading,spacing:8){
+        Text("Aktionen").font(.headline)
+        if canEdit {actionButton("Daten bearbeiten",icon:"pencil"){action = .edit}}
+        if canPlace {actionButton("Rolle zuweisen / umsetzen",icon:"arrow.left.arrow.right"){action = .placement}}
+        if fresh,!protectedOriginal,model.canStartCarrier(spoolID:s.id){actionButton(model.carriers?.carriers.first(where:{$0.currentFillID==s.id})?.isPackagingFoil==true ? "Folie / dauerhaftes Etikett fortsetzen":"HC / NFC einrichten",icon:"qrcode"){action = .carrier}}
+        if let url=ownURL {
+            actionButton("QR-Sticker nachdrucken",icon:"printer"){action = .qr(url)}
+            actionButton("Eigenen NFC-Sticker erneuern",icon:"wave.3.right.circle"){action = .nfc(url)}.disabled(!NFCController.available)
+        }
+        if fresh,!protectedOriginal,model.canIssuePack(s.id) || model.carriers?.packs.contains(where:{$0.fillID==s.id && $0.state=="ready"})==true {actionButton("Refill-QR einrichten / anzeigen",icon:"qrcode"){action = .pack}}
+        if originalAlias != nil,let sid=model.verifiedServerID {actionButton("Bambu-Rolle kennzeichnen",icon:"tag"){action = .bambu(sid)}}
+        if model.reviewFresh,reviewRow?.reviewStatus=="NEEDS_REVIEW"{actionButton("Vorhandene Rolle bestätigen",icon:"checklist"){action = .review}}
+        if !canEdit{Text("Keine freigegebenen Spulendaten zum Ändern.").font(.caption).foregroundStyle(.secondary)}
+        Text("Restgewicht wird derzeit ausschließlich angezeigt; keine manuelle Änderung über diese App.").font(.caption).foregroundStyle(.secondary)
+        if let pending=model.queuedEdits.first(where:{$0.operation.spoolID==s.id}){Text("Änderung vorgemerkt: "+pending.status.rawValue+" · noch nicht als bestätigt anzeigen.").font(.caption).foregroundStyle(.orange)}
+    }}
+    private func actionButton(_ title:String,icon:String,action:@escaping()->Void)->some View {Button(action:action){HStack{Label(title,systemImage:icon);Spacer();Image(systemName:"chevron.right").font(.caption)}}.buttonStyle(.bordered).controlSize(.large)}
+    @ViewBuilder private func actionContent(_ value:StockDetailAction)->some View {
+        if let s=spool,input.origin==model.origin {
+            switch value {
+            case .edit:NativeMobileEditor(model:model,nfc:nfc,input:model.editInput(s))
+            case .placement:NativeAssignmentWizard(model:model,nfc:nfc,input:AssignmentInput(origin:input.origin,intent:.placement,preferredSpoolID:s.id))
+            case .carrier:NativeAssignmentWizard(model:model,nfc:nfc,input:AssignmentInput(origin:input.origin,intent:.placement,carrierSetup:CarrierSetupInput(origin:input.origin,spoolID:s.id)))
+            case .pack:NativePackSetup(model:model,input:PackSetupInput(origin:input.origin,spoolID:s.id))
+            case .qr(let url):DetailQRReprint(model:model,origin:input.origin,url:url)
+            case .nfc(let url):DetailNFCWriter(model:model,nfc:nfc,origin:input.origin,url:url)
+            case .bambu(let sid):NavigationStack {ScrollView{BambuAliasWizard(model:model,origin:input.origin,serverID:sid,spoolID:s.id,onDone:{action=nil}).padding(18)}.navigationTitle("Bambu-Rolle kennzeichnen").navigationBarTitleDisplayMode(.inline)}
+            case .review:NativeInventoryReview(model:model,origin:input.origin,initialSpoolID:s.id)
+            }
+        }else{Text("Server oder Rolle nicht mehr eindeutig.")}
+    }
+}
