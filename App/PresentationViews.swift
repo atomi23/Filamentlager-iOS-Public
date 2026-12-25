@@ -4,12 +4,17 @@ import SwiftUI
 struct SpoolGlyph:View {
     let colors:[FilamentColor]
     let vendor:String?
+    let spoolDesign:SpoolDesignVisual?
+    init(colors:[FilamentColor],vendor:String?,spoolDesign:SpoolDesignVisual?=nil){self.colors=colors;self.vendor=vendor;self.spoolDesign=spoolDesign}
     @AppStorage("filamentlager.spoolShape") private var shapePreference="automatic"
     @AppStorage("filamentlager.spoolBodyMode") private var spoolBodyMode=SpoolBodyAppearance.realisticMode
     @AppStorage("filamentlager.spoolBodyColors") private var spoolBodyColors=""
-    private var legacyTint:Bool{SpoolBodyAppearance.isFilamentTinted(spoolBodyMode)}
+    private var legacyTint:Bool{spoolDesign==nil && SpoolBodyAppearance.isFilamentTinted(spoolBodyMode)}
     private var bodyPreset:SpoolBodyPreset{legacyTint ? .automatic:SpoolBodyAppearance.preset(for:vendor,encoded:spoolBodyColors)}
     private var bodyFill:Color {
+        if let design=spoolDesign?.profile,let rgb=FilamentColor.parse(design.bodyHex) {
+            return Color(.sRGB,red:Double(rgb.red)/255,green:Double(rgb.green)/255,blue:Double(rgb.blue)/255,opacity:design.bodyStyle.opacity)
+        }
         switch bodyPreset {
         case .automatic:return Color(uiColor:.secondarySystemBackground)
         case .white:return Color(.sRGB,red:0.94,green:0.94,blue:0.92,opacity:1)
@@ -20,6 +25,11 @@ struct SpoolGlyph:View {
         }
     }
     private var bodyInk:Color {
+        if let design=spoolDesign?.profile,let rgb=FilamentColor.parse(design.bodyHex) {
+            if design.bodyStyle != .opaque{return .primary}
+            let luminance=0.299*Double(rgb.red)+0.587*Double(rgb.green)+0.114*Double(rgb.blue)
+            return luminance<135 ? .white:.black
+        }
         switch bodyPreset {
         case .black,.blue:return .white
         case .white,.gray:return .black
@@ -27,8 +37,9 @@ struct SpoolGlyph:View {
         }
     }
     private var style:Int {
-        if let n=Int(shapePreference),[3,4,5,6].contains(n){return n}
-        let v=vendor?.lowercased() ?? ""
+        if let n=spoolDesign?.profile.spokes{return n}
+        if spoolDesign==nil,let n=Int(shapePreference),[3,4,5,6].contains(n){return n}
+        let v=(spoolDesign?.vendorName ?? vendor)?.lowercased() ?? ""
         if v.contains("bambu"){return 3}
         if v.contains("sunlu"){return 5}
         if v.contains("eono"){return 6}
@@ -77,6 +88,7 @@ struct SpoolGlyph:View {
     }
     private var spokenLabel:String {
         let filament=colors.isEmpty ? "Spule, Farbe unbekannt":"Spule, Filamentfarbe "+colors.map{$0.hex}.joined(separator:", ")
+        if let design=spoolDesign{return filament+", gewähltes Spulendesign "+design.vendorName+" "+design.profile.name}
         return bodyPreset == .automatic ? filament:filament+", gewählte Körperfarbe "+bodyPreset.label
     }
     var body:some View {

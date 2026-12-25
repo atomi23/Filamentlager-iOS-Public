@@ -790,16 +790,27 @@ extension CoreTests {
         let label=["kind":"carrier","id":pending.id,"url":url.absoluteString,"nfc_url":url.absoluteString]
         var receiptRaw:[String:Any]=["status":"CARRIER_SAVED","action":"mark_packaging","fixture":false,"carrier_id":pending.id,"epoch":1,"current_fill_id":3,"active":false,"revision":2,"label":label,"native_sync":"OFF","usage_sync":"OFF","production_native_changed":false,"weight_changed":false,"rfid_changed":false,"attachment_status":"PACKAGING_FOIL","packaging_foil":foil]
         let receipt=try JSONDecoder().decode(CarrierReceipt.self,from:JSONSerialization.data(withJSONObject:receiptRaw));XCTAssertTrue(receipt.matches(mark,endpoint:ep));XCTAssertFalse(receipt.readback(before,endpoint:ep));XCTAssertFalse(before.confirmsPackagingOperation(mark,endpoint:ep))
-        entries[0]["attachment_status"]="PACKAGING_FOIL";entries[0]["packaging_foil"]=foil;raw["carriers"]=entries;raw["revision"]=2;let onFoil=try state(),carrier=try XCTUnwrap(onFoil.carriers.first);XCTAssertTrue(carrier.isPackagingFoil);XCTAssertTrue(onFoil.confirmsPackagingOperation(mark,endpoint:ep));XCTAssertEqual(try JSONDecoder().decode(CarrierReceipt.self,from:JSONEncoder().encode(receipt)),receipt);XCTAssertFalse(carrier.active);XCTAssertEqual(carrier.id,original.id);XCTAssertTrue(receipt.readback(onFoil,endpoint:ep));XCTAssertNil(CarrierOperation.makeMarkPackaging(state:onFoil,carrier:carrier,endpoint:ep,confirmed:true));XCTAssertNil(CarrierOperation.makeActivate(state:onFoil,carrier:carrier,endpoint:ep,verified:url,confirmed:true))
+        entries[0]["attachment_status"]="PACKAGING_FOIL";entries[0]["packaging_foil"]=foil;raw["carriers"]=entries;raw["revision"]=2;let onFoil=try state(),carrier=try XCTUnwrap(onFoil.carriers.first);XCTAssertTrue(carrier.isPackagingFoil);XCTAssertTrue(onFoil.confirmsPackagingOperation(mark,endpoint:ep));let replacement=try XCTUnwrap(FoilReplacementPolicy.replacements(state:onFoil,endpoint:ep).first)
+        XCTAssertEqual(replacement.label.id,carrier.id);XCTAssertEqual(replacement.label.url,url);XCTAssertEqual(replacement.label.spoolID,3)
+        XCTAssertEqual(replacement.operationID,mark.operationID);XCTAssertEqual(replacement.epoch,carrier.epoch);XCTAssertEqual(FoilReplacementPolicy.identity(carrier),replacement.id)
+        XCTAssertEqual(FoilReplacementPolicy.keys(for:[replacement.label],available:[replacement]),[replacement.id])
+        XCTAssertNil(FoilReplacementPolicy.keys(for:[replacement.label,replacement.label],available:[replacement]))
+        XCTAssertFalse(FoilReplacementPolicy.ordinaryIssued(state:onFoil,endpoint:ep).contains(where:{$0.id==carrier.id}))
+        XCTAssertTrue(FoilReplacementPolicy.replacements(state:before,endpoint:ep).isEmpty)
+        XCTAssertEqual(try JSONDecoder().decode(CarrierReceipt.self,from:JSONEncoder().encode(receipt)),receipt);XCTAssertFalse(carrier.active);XCTAssertEqual(carrier.id,original.id);XCTAssertTrue(receipt.readback(onFoil,endpoint:ep));XCTAssertNil(CarrierOperation.makeMarkPackaging(state:onFoil,carrier:carrier,endpoint:ep,confirmed:true));XCTAssertNil(CarrierOperation.makeActivate(state:onFoil,carrier:carrier,endpoint:ep,verified:url,confirmed:true))
         XCTAssertNil(CarrierOperation.makeActivatePackaged(state:onFoil,carrier:carrier,endpoint:ep,qr:nil,nfc:url,confirmed:true));XCTAssertNil(CarrierOperation.makeActivatePackaged(state:onFoil,carrier:carrier,endpoint:ep,qr:url,nfc:url,confirmed:false));XCTAssertNil(CarrierOperation.makeActivatePackaged(state:onFoil,carrier:carrier,endpoint:ep,qr:URL(string:"https://wrong.example.lan/"),nfc:nil,confirmed:true))
         let promote=try XCTUnwrap(CarrierOperation.makeActivatePackaged(state:onFoil,carrier:carrier,endpoint:ep,qr:url,nfc:nil,confirmed:true));let request=try promote.request(endpoint:ep),body=try XCTUnwrap(JSONSerialization.jsonObject(with:XCTUnwrap(request.httpBody)) as? [String:Any]);XCTAssertEqual(request.url?.path,"/slots/carriers/api/activate_packaged");XCTAssertEqual(Set(body.keys),Set(["operation_id","revision","snapshot_token","carrier_ref","expected_epoch","expected_fill","physical_label","physical_unpacked","qr_readback","nfc_readback"]));XCTAssertEqual(body["qr_readback"] as? String,url.absoluteString);XCTAssertTrue(body["nfc_readback"] is NSNull)
         let both=try XCTUnwrap(CarrierOperation.makeActivatePackaged(state:onFoil,carrier:carrier,endpoint:ep,qr:url,nfc:url,confirmed:true));let bothBody=try XCTUnwrap(JSONSerialization.jsonObject(with:XCTUnwrap(both.request(endpoint:ep).httpBody)) as? [String:Any]);XCTAssertEqual(bothBody["nfc_readback"] as? String,url.absoluteString)
-        receiptRaw["action"]="activate_packaged";receiptRaw["active"]=true;receiptRaw["revision"]=3;receiptRaw["attachment_status"]="PERMANENT";let finalReceipt=try JSONDecoder().decode(CarrierReceipt.self,from:JSONSerialization.data(withJSONObject:receiptRaw));XCTAssertTrue(finalReceipt.matches(promote,endpoint:ep));XCTAssertFalse(finalReceipt.readback(onFoil,endpoint:ep));entries[0]["active"]=true;entries[0]["attachment_status"]="PERMANENT";raw["carriers"]=entries;raw["revision"]=3;XCTAssertTrue(finalReceipt.readback(try state(),endpoint:ep))
+        receiptRaw["action"]="activate_packaged";receiptRaw["active"]=true;receiptRaw["revision"]=3;receiptRaw["attachment_status"]="PERMANENT";let finalReceipt=try JSONDecoder().decode(CarrierReceipt.self,from:JSONSerialization.data(withJSONObject:receiptRaw));XCTAssertTrue(finalReceipt.matches(promote,endpoint:ep));XCTAssertFalse(finalReceipt.readback(onFoil,endpoint:ep));entries[0]["active"]=true;entries[0]["attachment_status"]="PERMANENT";raw["carriers"]=entries;raw["revision"]=3;XCTAssertTrue(finalReceipt.readback(try state(),endpoint:ep));XCTAssertTrue(FoilReplacementPolicy.replacements(state:try state(),endpoint:ep).isEmpty)
         XCTAssertFalse((try state()).confirmsPackagingOperation(mark,endpoint:ep))
         entries[0]["active"]=false;entries[0]["attachment_status"]="PACKAGING_FOIL";var wrongFoil=foil;wrongFoil["operation_id"]="aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";entries[0]["packaging_foil"]=wrongFoil;raw["carriers"]=entries;XCTAssertFalse((try state()).confirmsPackagingOperation(mark,endpoint:ep))
-        entries[0]["packaging_foil"]=foil;raw["carriers"]=entries;raw["carrier_errors"]=["transient"];XCTAssertFalse((try state()).confirmsPackagingOperation(mark,endpoint:ep));XCTAssertFalse(receipt.readback(try state(),endpoint:ep))
+        entries[0]["packaging_foil"]=foil;raw["carriers"]=entries;raw["carrier_errors"]=["transient"];XCTAssertFalse((try state()).confirmsPackagingOperation(mark,endpoint:ep));XCTAssertTrue(FoilReplacementPolicy.replacements(state:try state(),endpoint:ep).isEmpty);XCTAssertFalse(receipt.readback(try state(),endpoint:ep))
         // Later foreground read-only refresh: exact same original foil proof, no activation or replacement ID.
-        raw["carrier_errors"]=[];let resumed=try state();XCTAssertTrue(receipt.readback(resumed,endpoint:ep));XCTAssertTrue(resumed.confirmsPackagingOperation(mark,endpoint:ep));XCTAssertFalse(try XCTUnwrap(resumed.carriers.first).active)
+        raw["carrier_errors"]=[];let resumed=try state();XCTAssertTrue(receipt.readback(resumed,endpoint:ep));XCTAssertTrue(resumed.confirmsPackagingOperation(mark,endpoint:ep));XCTAssertFalse(try XCTUnwrap(resumed.carriers.first).active);let recovered=FoilReplacementPolicy.replacements(state:resumed,endpoint:ep)
+        XCTAssertEqual(recovered,[replacement]);XCTAssertEqual(FoilReplacementPolicy.printedIDs(recovered,receipts:[replacement.id]),[carrier.id])
+        XCTAssertEqual(BatchLabelPolicy.automatic(available:recovered.map(\.label),printed:FoilReplacementPolicy.printedIDs(recovered,receipts:[replacement.id]),saved:[carrier.id]),[])
+        // Duplicate carrier records or bad proof cannot produce a PDF entry.
+        raw["carriers"]=[entries[0],entries[0]];XCTAssertTrue(FoilReplacementPolicy.replacements(state:try state(),endpoint:ep).isEmpty);raw["carriers"]=entries
         let row=try XCTUnwrap(onFoil.rows?.first),idHash=String(repeating:"a",count:64);let mobileRaw:[String:Any]=["spool_id":3,"row_identity":idHash,"editable":true,"fields":["location":NSNull(),"comment":NSNull(),"lot_nr":NSNull()],"allowed_fields":["location"],"revision":idHash];let mobile=try JSONDecoder().decode(MobileRow.self,from:JSONSerialization.data(withJSONObject:mobileRaw));XCTAssertTrue(PlacementPolicy.shelfAllowed(row:row,mobile:mobile,reportedPlacement:false,pending:false));XCTAssertFalse(row.assignable);XCTAssertFalse(PlacementPolicy.shelfAllowed(row:row,mobile:mobile,reportedPlacement:true,pending:false));XCTAssertFalse(PlacementPolicy.shelfAllowed(row:row,mobile:mobile,reportedPlacement:false,pending:true))
         let proposed=MobileFields(location:"Regal",comment:nil,lotNumber:nil);let shelf=try XCTUnwrap(MobileEditOperation.make(serverID:"11111111-2222-4333-8444-555555555555",row:mobile,proposed:proposed));XCTAssertEqual(Set(shelf.changes.keys),Set(["location"]))
         var disk=OfflineData();disk.carrierEdits=[PendingCarrierEdit(origin:ep.origin.absoluteString,serverID:"11111111-2222-4333-8444-555555555555",operation:mark,status:.uncertain,message:nil,matchedReceipt:receipt)];let restored=try JSONDecoder().decode(OfflineData.self,from:JSONEncoder().encode(disk));XCTAssertEqual(restored.carrierEdits?.first?.operation,mark);XCTAssertEqual(restored.carrierEdits?.first?.matchedReceipt,receipt);let oldJob=PendingCarrierEdit(origin:ep.origin.absoluteString,serverID:"11111111-2222-4333-8444-555555555555",operation:mark,status:.uncertain,message:nil)
@@ -969,5 +980,98 @@ final class AutomaticIntakeDensityTests:XCTestCase {
         XCTAssertFalse(IntakeDraftPolicy.prepareAutomaticDensity(&d))
         d.productID=nil;d.densityText="1.09"
         XCTAssertFalse(IntakeDraftPolicy.prepareAutomaticDensity(&d))
+    }
+}
+
+final class FoilReplacementBatchTests:XCTestCase {
+    func testPartialSheetsDeduplicateAndCarryPrintedReceiptOnlyForSameEpoch() throws {
+        let ep=try XCTUnwrap(ServerEndpoint("https://filament.example.lan"))
+        let rows:[FoilReplacement]=try (1...25).map { number in
+            let id="HC-"+String(format:"%016X",number)
+            let label=BatchLabel(id:id,url:try XCTUnwrap(ep.carrierURL(id)),spoolID:number,kind:"HC")
+            return FoilReplacement(label:label,epoch:1,operationID:"11111111-2222-4333-8444-555555555555")
+        }
+        let first=BatchLabelPolicy.automatic(available:rows.map(\.label),printed:[],saved:[rows[0].label.id,rows[0].label.id])
+        XCTAssertEqual(first.count,24);XCTAssertEqual(Set(first).count,24)
+        let firstLabels=try XCTUnwrap(BatchLabelPolicy.selected(first,available:rows.map(\.label)))
+        let printed=try XCTUnwrap(FoilReplacementPolicy.keys(for:firstLabels,available:rows))
+        XCTAssertEqual(printed.count,24)
+        let next=BatchLabelPolicy.automatic(available:rows.map(\.label),printed:FoilReplacementPolicy.printedIDs(rows,receipts:printed),saved:first)
+        XCTAssertEqual(next,[rows[24].label.id])
+        let renewed=FoilReplacement(label:rows[0].label,epoch:2,operationID:"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
+        XCTAssertTrue(FoilReplacementPolicy.printedIDs([renewed],receipts:printed).isEmpty)
+        XCTAssertNotEqual(renewed.id,rows[0].id)
+        XCTAssertNil(FoilReplacementPolicy.keys(for:rows.map(\.label),available:rows))
+    }
+}
+
+final class SharedSpoolAppearanceTests:XCTestCase {
+    let sid="11111111-2222-4333-8444-555555555555"
+    let purple="aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+    let gray="aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeef"
+    let hc="HC-0000000000001234"
+    let vendorIdentity=String(repeating:"a",count:64)
+    let otherIdentity=String(repeating:"b",count:64)
+    let rowHash=String(repeating:"c",count:64)
+    func fixture() throws ->SpoolDesignState {
+        let v1:[String:Any]=["vendor_id":1,"vendor_identity":vendorIdentity,"name":"Example A"]
+        let v2:[String:Any]=["vendor_id":2,"vendor_identity":otherIdentity,"name":"Example B"]
+        let p:[String:Any]=["profile_id":purple,"vendor_id":1,"vendor_identity":vendorIdentity,"name":"Dark violet","body_hex":"42305D","body_style":"opaque","spokes":5]
+        let q:[String:Any]=["profile_id":gray,"vendor_id":2,"vendor_identity":otherIdentity,"name":"Light gray","body_hex":"D3D3D3","body_style":"translucent","spokes":NSNull()]
+        let d:[String:Any]=["vendor_id":2,"vendor_identity":otherIdentity,"profile_id":gray]
+        let carrier:[String:Any]=["target_kind":"carrier","carrier_id":hc,"spool_id":NSNull(),"row_identity":NSNull(),"profile_id":purple]
+        let loose:[String:Any]=["target_kind":"spool","carrier_id":NSNull(),"spool_id":42,"row_identity":rowHash,"profile_id":purple]
+        let caps:[String:Any]=["max_profiles":64,"max_profiles_per_vendor":16,"max_overrides":128,"max_name_chars":48,"body_styles":["opaque","translucent","clear"],"spokes":[3,4,5,6],"body_hex_format":"RRGGBB"]
+        let data:[String:Any]=["schema":"mobile-spool-appearance-v1","server_id":sid,"revision":7,"vendors":[v1,v2],"profiles":[p,q],"defaults":[d],"overrides":[carrier,loose],"capability":caps]
+        return try JSONDecoder().decode(SpoolDesignState.self,from:JSONSerialization.data(withJSONObject:data))
+    }
+    func testPhysicalCarrierOverrideSurvivesCrossVendorRefillAndLooseIdentity() throws {
+        let s=try fixture();XCTAssertTrue(s.valid)
+        XCTAssertEqual(s.resolve(vendorID:2,carrierID:hc,spoolID:88,rowIdentity:nil)?.profileID,purple)
+        XCTAssertEqual(s.resolve(vendorID:2,carrierID:hc,spoolID:89,rowIdentity:nil)?.profileID,purple)
+        XCTAssertEqual(s.resolve(vendorID:2,carrierID:nil,spoolID:42,rowIdentity:rowHash)?.profileID,purple)
+        XCTAssertEqual(s.resolve(vendorID:2,carrierID:nil,spoolID:42,rowIdentity:otherIdentity)?.profileID,gray)
+        XCTAssertEqual(s.resolve(vendorID:2,carrierID:"HC-invalid",spoolID:42,rowIdentity:rowHash)?.profileID,gray)
+        XCTAssertEqual(s.defaultProfile(vendorID:2)?.bodyStyle.opacity,0.55)
+        XCTAssertNil(s.defaultProfile(vendorID:1))
+    }
+    func testWireExactActionsAndNullClear() throws {
+        let s=try fixture(),ep=try XCTUnwrap(ServerEndpoint("https://example.invalid"))
+        let profile=try XCTUnwrap(s.liveProfile(gray))
+        let upsert=try XCTUnwrap(SpoolDesignOperation.make(state:s,action:.upsertProfile,profile:profile))
+        func body(_ op:SpoolDesignOperation)throws->[String:Any]{
+            let req=try op.request(endpoint:ep)
+            XCTAssertEqual(req.url?.path,"/mobile/api/v1/spool-appearance");XCTAssertEqual(req.httpMethod,"POST")
+            return try XCTUnwrap(JSONSerialization.jsonObject(with:XCTUnwrap(req.httpBody)) as? [String:Any])
+        }
+        let a=try body(upsert)
+        XCTAssertEqual(Set(a.keys),Set(["operation_id","server_id","expected_revision","action","profile"]))
+        XCTAssertTrue((a["profile"] as? [String:Any])?["spokes"] is NSNull)
+        let vendor=try XCTUnwrap(s.vendors.last)
+        let clear=try XCTUnwrap(SpoolDesignOperation.make(state:s,action:.setDefault,vendor:vendor,profileID:nil))
+        let b=try body(clear);XCTAssertTrue(b["profile_id"] is NSNull);XCTAssertEqual(b["vendor_identity"] as? String,otherIdentity)
+        let target=try XCTUnwrap(SpoolDesignTarget.carrier(id:hc,epoch:2,fillID:89))
+        let assign=try XCTUnwrap(SpoolDesignOperation.make(state:s,action:.setOverride,profileID:purple,target:target))
+        let c=try XCTUnwrap((try body(assign))["target"] as? [String:Any])
+        XCTAssertEqual(Set(c.keys),Set(["kind","carrier_id","expected_epoch","expected_fill_id"]));XCTAssertEqual(c["expected_fill_id"] as? Int,89)
+        XCTAssertTrue(s.matches(assign))
+        let loose=try XCTUnwrap(SpoolDesignTarget.spool(id:42,rowIdentity:rowHash))
+        let clearLoose=try XCTUnwrap(SpoolDesignOperation.make(state:s,action:.setOverride,profileID:nil,target:loose))
+        let d=try body(clearLoose);XCTAssertTrue(d["profile_id"] is NSNull);XCTAssertEqual((d["target"] as? [String:Any])?["row_identity"] as? String,rowHash)
+        XCTAssertFalse(s.matches(clearLoose))
+    }
+    func testDurableReceiptAndCASAndOldVendorFallback() throws {
+        let s=try fixture(),p=try XCTUnwrap(s.liveProfile(purple))
+        let op=try XCTUnwrap(SpoolDesignOperation.make(state:s,action:.upsertProfile,profile:p))
+        let raw:[String:Any]=["status":"APPLIED","operation_id":op.operationID,"server_id":sid,"revision":7,"changed":false,"replayed":false]
+        let receipt=try JSONDecoder().decode(SpoolDesignReceipt.self,from:JSONSerialization.data(withJSONObject:raw))
+        XCTAssertTrue(receipt.matches(op));XCTAssertTrue(s.matches(op))
+        var pending=PendingSpoolDesign(operation:op);pending.receipt=receipt
+        let restored=try JSONDecoder().decode(PendingSpoolDesign.self,from:JSONEncoder().encode(pending));XCTAssertEqual(restored,pending);XCTAssertEqual(restored.operation.operationID,op.operationID)
+        var wrong=raw;wrong["revision"]=8;XCTAssertFalse(try JSONDecoder().decode(SpoolDesignReceipt.self,from:JSONSerialization.data(withJSONObject:wrong)).matches(op))
+        var doc=try XCTUnwrap(JSONSerialization.jsonObject(with:JSONEncoder().encode(s)) as? [String:Any])
+        var vendors=try XCTUnwrap(doc["vendors"] as? [[String:Any]]);vendors[0]["vendor_identity"]=rowHash;doc["vendors"]=vendors
+        let changed=try JSONDecoder().decode(SpoolDesignState.self,from:JSONSerialization.data(withJSONObject:doc))
+        XCTAssertTrue(changed.valid);XCTAssertNil(changed.liveProfile(purple));XCTAssertEqual(changed.resolve(vendorID:2,carrierID:hc,spoolID:nil,rowIdentity:nil)?.profileID,gray)
     }
 }

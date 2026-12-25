@@ -22,6 +22,7 @@ import Combine
     @State private var working=false
     @State private var message=""
     @State private var progressText=""
+    @State private var replacementSheet=false
     @State private var autoResumeMark:PendingCarrierEdit?
     private var ownJobs:[PendingCarrierEdit]{model.onlineCarrierEdits.filter{$0.operation.fillID==input.spoolID}}
     private var hasOwnPending:Bool{!ownJobs.isEmpty}
@@ -33,7 +34,7 @@ import Combine
     var body:some View {
         NavigationStack {
             ScrollView{VStack(alignment:.leading,spacing:16){
-                if let s=spool{Text(s.hl+" · "+s.title).font(.headline);MaterialColorSwatches(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name)}
+                if let s=spool{Text(s.hl+" · "+s.title).font(.headline);MaterialColorSwatches(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name,spoolDesign:model.spoolDesign(for:s))}
                 if let c=carrier{Text(c.id).font(.caption.monospaced())}
                 if input.origin != model.origin {Text("Server gewechselt. Vorgang neu starten.")}
                 else if hasOwnPending {recovery}
@@ -67,6 +68,9 @@ import Combine
             accept(raw,e,cameraEvidence:false)
         }
         .sheet(isPresented:$camera,onDismiss:{if let raw=cameraResult,let e=expected{cameraResult=nil;accept(raw,e,cameraEvidence:true)}}){CodeScanner{raw in cameraResult=raw;camera=false}}
+        .sheet(isPresented:$replacementSheet){
+            if let c=carrier,let identity=FoilReplacementPolicy.identity(c){NativeBatchLabels(model:model,replacementMode:true,replacementSeed:identity)}
+        }
         .interactiveDismissDisabled(working)
         .onDisappear{nfc.cancel()}
     }
@@ -83,7 +87,12 @@ import Combine
         case .attach:
             Text("Klebt das Etikett auf der echten Rolle?").font(.largeTitle.bold())
             Text("Dauerhaft auf die wiederverwendbare Rolle kleben; auf Verpackungsfolie bleibt dieselbe HC-ID inaktiv. Beschädigten alten Sticker entfernen.")
-            if packaged{Text("Verpackungsfolie zentral gespeichert · noch nicht aktiviert.").font(.caption).foregroundStyle(.orange).fixedSize(horizontal:false,vertical:true)}
+            if packaged{
+                Text("Verpackungsfolie zentral gespeichert · noch nicht aktiviert.").font(.caption).foregroundStyle(.orange).fixedSize(horizontal:false,vertical:true)
+                Text("Beim Auspacken vorhandenen Sticker auf die echte Rolle übertragen, falls er unbeschädigt ist. Sonst einen Ersatz mit exakt derselben HC-ID drucken und anbringen. Alten QR auf der Folie entfernen oder die Folie entsorgen.").font(.callout).fixedSize(horizontal:false,vertical:true)
+                Button("Ersatzetikett derselben HC-ID drucken"){replacementSheet=true}.buttonStyle(.bordered).disabled(url==nil || working)
+                Text("Diese Rolle ist automatisch im separaten Ersatzetiketten-Bogen vorgemerkt. Ein Ausdruck allein aktiviert nichts.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+            }
             big(packaged ? "Ausgepackt – dauerhaft angebracht":"Ja, dauerhaft angebracht"){attached=true;temporaryMode=false;proof=nil;qrProof=nil;nfcProof=nil;page = .write}.disabled(url==nil || working)
             if let c=carrier {
                 big(packaged ? "Noch auf Folie – Etikett prüfen":"Noch auf der Verpackungsfolie"){if packaged{startTemporary()}else{mark(c)}}.disabled(url==nil || working || (!packaged && !model.canMarkPackaging(c)))
@@ -112,7 +121,8 @@ import Combine
             Button("Nur QR, ohne NFC bestätigen"){nfc.cancel();awaitingRead=false;nfcProof=nil;proof=qrProof;page = .activate}.buttonStyle(.bordered).disabled(qrProof==nil)
         case .packagingDone:
             Label("Verpackungsfolie gespeichert",systemImage:"checkmark.circle.fill").font(.title2.bold()).foregroundStyle(.green)
-            Text("Etikett wurde lokal exakt gelesen. Dieselbe HC-ID bleibt inaktiv. Beim Auspacken vorhandenen Sticker auf die echte Rolle übertragen oder beschädigten ersetzen und anschließend neu prüfen.")
+            Text("Etikett wurde lokal exakt gelesen. Dieselbe HC-ID bleibt inaktiv. Beim Auspacken vorhandenen Sticker auf die echte Rolle übertragen oder einen Ersatz derselben HC-ID aus dem Ersatzetiketten-Bogen verwenden. Alte Folie entfernen, danach den dauerhaft angebrachten QR neu prüfen.").fixedSize(horizontal:false,vertical:true)
+            Button("Ersatzetikett vorbereiten"){replacementSheet=true}.buttonStyle(.bordered).disabled(url==nil || working)
             big("Weiter zum Lagerort"){nfc.cancel();onPlacement(input.spoolID)}
         case .activate:
             Text("Träger aktivieren?").font(.largeTitle.bold())

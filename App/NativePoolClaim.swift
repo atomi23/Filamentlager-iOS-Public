@@ -107,7 +107,7 @@ struct NativePoolClaim:View {
         Section("Welche Rolle ist es?"){
             if let spool=selected {
                 Text("Ausgewählt: "+spool.hl+" · "+spool.title).font(.headline)
-                MaterialColorSwatches(colors:spool.filament?.colors ?? [],vendor:spool.filament?.vendor?.name)
+                MaterialColorSwatches(colors:spool.filament?.colors ?? [],vendor:spool.filament?.vendor?.name,spoolDesign:model.spoolDesign(for:spool))
                 Button("Diese Rolle mit HC verbinden"){confirming=true}.buttonStyle(.borderedProminent).disabled(busy || input.origin != model.origin)
                 Button("Andere Rolle auswählen"){chosenID=nil;search="";chooseExisting=true}.buttonStyle(.borderless).disabled(busy)
             }else{

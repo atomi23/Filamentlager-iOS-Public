@@ -107,7 +107,7 @@ import SwiftUI
     private func confirmReplacement(_ slot:BambuManualSlot)->some View {VStack(alignment:.leading,spacing:14){
         Text("Ist genau dieses Original eingelegt?").font(.title2.bold())
         if let id=replacementOriginalID,let original=model.stock.first(where:{$0.id==id}) {
-            Text(original.hl+" · "+original.title).font(.headline);MaterialColorSwatches(colors:original.filament?.colors ?? [],vendor:original.filament?.vendor?.name)
+            Text(original.hl+" · "+original.title).font(.headline);MaterialColorSwatches(colors:original.filament?.colors ?? [],vendor:original.filament?.vendor?.name,spoolDesign:model.spoolDesign(for:original))
             Text("Die eigene Rolle ist entfernt. Dieses echte, vom Server aktuell eindeutig erkannte Original befindet sich jetzt physisch in "+slot.display+". Keine RFID-Daten ändern.")
             big("Ja, dieses erkannte Original bestätigt"){replacementConfirmed=true}.disabled(!fresh || !model.canReplaceBambuOriginal(spoolID,slot:slot.slot,originalID:id) || revision != model.bambuManual?.revision || token != model.bambuManual?.snapshotToken)
         }else{Text("Originalrolle nicht eindeutig im Bestand.").font(.caption).foregroundStyle(.orange)}

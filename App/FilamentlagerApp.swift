@@ -55,6 +55,138 @@ import UIKit
     @Published private(set) var dataMutationBusy=false
     @Published private(set) var mobileStatus=""
     @Published private(set) var cachedAt:Date?
+    @Published private(set) var appearanceState:SpoolDesignState?
+    @Published private(set) var appearanceStatus="Lokale Darstellung – Server noch nicht geprüft"
+    @Published private(set) var appearanceReadBusy=false
+    @Published private(set) var appearanceMutationBusy=false
+    private var appearanceOrigin:String?
+    private var appearanceUnsupportedOrigin:String?
+    private var appearanceReadID:UUID?
+    private var appearanceReadOrigin:String?
+    private var appearanceFetched:Date?
+    private func appearanceKey(host:String,serverID:String)->String{"\(host)|\(serverID)"}
+    var appearanceDisplayStatus:String {
+        if !appearanceMutationBusy,let job=appearancePending,job.conflicted,let message=job.conflictMessage{return message}
+        if appearanceReadBusy && appearanceReadOrigin==origin{return "Zentrale Designs werden geprüft …"}
+        if appearanceOrigin==origin || appearanceUnsupportedOrigin==origin || appearanceReadOrigin==origin{return appearanceStatus}
+        return "Lokale Darstellung – zentraler Serverstand noch nicht geprüft"
+    }
+    var spoolAppearance:SpoolDesignState? {
+        guard appearanceOrigin==origin,let state=appearanceState,state.serverID==verifiedServerID else{return nil}
+        return state
+    }
+    var appearancePending:PendingSpoolDesign? {
+        guard let sid=verifiedServerID ?? baseline?.inventory.serverID else{return nil}
+        return offline.spoolDesignPending?[appearanceKey(host:origin,serverID:sid)]
+    }
+    var spoolAppearanceReady:Bool {
+        guard spoolAppearance != nil,let date=appearanceFetched else{return false}
+        return foreground && !appearanceReadBusy && !appearanceMutationBusy && Date().timeIntervalSince(date)<=45 && appearancePending==nil
+    }
+    private func persistAppearancePending(_ value:PendingSpoolDesign?,host:String,serverID:String)->Bool {
+        var next=offline;var jobs=next.spoolDesignPending ?? [:];let key=appearanceKey(host:host,serverID:serverID)
+        jobs[key]=value;next.spoolDesignPending=jobs
+        return persist(next)
+    }
+    func spoolDesignTarget(_ spool:Spool)->SpoolDesignTarget? {
+        guard spoolAppearance != nil,stock.contains(where:{$0.id==spool.id && $0.archived != true}),
+              let state=carriers,state.errors==[],state.carrierErrors==[],let ep=endpoint else{return nil}
+        let current=state.carriers.filter{$0.currentFillID==spool.id}
+        if current.count==1,let c=current.first,let u=ep.carrierURL(c.id),state.carriers.filter({$0.id==c.id}).count==1,
+           c.label?.kind=="carrier",c.label?.labelID==c.id,c.label?.url==u.absoluteString,c.label?.nfcURL==u.absoluteString {
+            return SpoolDesignTarget.carrier(id:c.id,epoch:c.epoch,fillID:c.currentFillID)
+        }
+        guard current.isEmpty,!state.packs.contains(where:{$0.fillID==spool.id}),
+              !state.carriers.contains(where:{$0.history?.contains(where:{$0.fillID==spool.id})==true}),
+              let row=mobileRow(spool.id),row.valid else{return nil}
+        return SpoolDesignTarget.spool(id:spool.id,rowIdentity:row.rowIdentity)
+    }
+    private func spoolDesignVisual(_ profile:SpoolDesignProfile?,state:SpoolDesignState)->SpoolDesignVisual? {
+        guard let profile=profile,let v=state.vendors.first(where:{$0.vendorID==profile.vendorID && $0.vendorIdentity==profile.vendorIdentity}) else{return nil}
+        return SpoolDesignVisual(profile:profile,vendorName:v.name)
+    }
+    func spoolDesign(for spool:Spool)->SpoolDesignVisual? {
+        guard let state=spoolAppearance else{return nil}
+        let t=spoolDesignTarget(spool)
+        return spoolDesignVisual(state.resolve(vendorID:spool.filament?.vendor?.id,carrierID:t?.carrierID,spoolID:t?.spoolID,rowIdentity:t?.rowIdentity),state:state)
+    }
+    func spoolDesignDefault(vendorID:Int?)->SpoolDesignVisual? {
+        guard let state=spoolAppearance else{return nil}
+        return spoolDesignVisual(state.defaultProfile(vendorID:vendorID),state:state)
+    }
+    func loadSpoolAppearance(force:Bool=false) async {
+        guard foreground,let sid=verifiedServerID,let ep=endpoint else{return}
+        if !force && appearanceUnsupportedOrigin==origin{return}
+        if !force && appearanceReadBusy && appearanceReadOrigin==origin{return}
+        if force && appearanceReadBusy && appearanceReadOrigin==origin{return}
+        let host=origin,g=generation,epoch=lifecycle.epoch,ticket=UUID()
+        appearanceReadID=ticket;appearanceReadOrigin=host;appearanceReadBusy=true
+        defer{if appearanceReadID==ticket{appearanceReadID=nil;appearanceReadBusy=false}}
+        func current()->Bool{appearanceReadID==ticket && origin==host && verifiedServerID==sid && auxReadCurrent(g:g,epoch:epoch)}
+        do {
+            let state=try await LANClient(ep).spoolAppearance()
+            guard current(),state.serverID==sid else{return}
+            appearanceOrigin=host;appearanceState=state;appearanceFetched=Date();appearanceUnsupportedOrigin=nil
+            appearanceStatus="Zentrale Spulendesigns verbunden"
+            if var job=appearancePending {
+                if job.conflicted{appearanceStatus=job.conflictMessage ?? "Designkonflikt offen. Bewusst neu prüfen."}
+                else if let receipt=job.receipt {
+                    if receipt.matches(job.operation),let revision=receipt.revision,state.revision>=revision,state.matches(job.operation){
+                        if persistAppearancePending(nil,host:host,serverID:sid){appearanceStatus="Design zentral bestätigt"}
+                    }else if receipt.matches(job.operation),let revision=receipt.revision,state.revision>revision {
+                        job.conflicted=true;job.conflictMessage="Der ursprüngliche Designvorgang wurde bestätigt, aber der zentrale Stand ist inzwischen neuer. Nur lokal abschließen; keinen anderen Stand überschreiben."
+                        if persistAppearancePending(job,host:host,serverID:sid){appearanceStatus=job.conflictMessage ?? ""}
+                    }else{appearanceStatus="Serverantwort erhalten, exakte Designbestätigung noch offen"}
+                }else{appearanceStatus="Designvorgang noch offen. Nur denselben Originalvorgang prüfen."}
+            }
+        }catch SpoolDesignAPIError.unsupported {
+            guard current() else{return}
+            appearanceState=nil;appearanceFetched=nil;appearanceUnsupportedOrigin=host
+            appearanceStatus="Dieser Server unterstützt zentrale Spulendesigns noch nicht – lokale Darstellung bleibt verfügbar"
+        }catch{
+            guard current(),!InventoryReadLifecycle.isCancellation(error) else{return}
+            appearanceState=nil;appearanceFetched=nil;appearanceStatus="Zentrale Designs derzeit nicht bestätigt – lokale Darstellung"
+        }
+    }
+    func saveSpoolAppearance(_ op:SpoolDesignOperation) async {
+        guard storageReady,spoolAppearanceReady,let state=spoolAppearance,op.valid,op.serverID==state.serverID,op.expectedRevision==state.revision else{appearanceStatus="Designstand hat sich geändert. Neu laden und bewusst bestätigen.";return}
+        let job=PendingSpoolDesign(operation:op)
+        guard persistAppearancePending(job,host:origin,serverID:op.serverID) else{return}
+        await submitSpoolAppearance(job)
+    }
+    func retrySpoolAppearance() async {
+        guard let job=appearancePending,!job.conflicted,!appearanceMutationBusy else{return}
+        if job.receipt != nil{await loadSpoolAppearance(force:true);return}
+        await submitSpoolAppearance(job)
+    }
+    func discardSpoolAppearanceConflict() {
+        guard let job=appearancePending,job.conflicted,!appearanceMutationBusy else{return}
+        if persistAppearancePending(nil,host:origin,serverID:job.operation.serverID){appearanceStatus="Designvorgang lokal abgeschlossen. Neu laden und bewusst wählen."}
+    }
+    private func submitSpoolAppearance(_ job:PendingSpoolDesign) async {
+        guard foreground,storageReady,!appearanceMutationBusy,job.receipt==nil,!job.conflicted,
+              appearancePending?.operation==job.operation,verifiedServerID==job.operation.serverID,let ep=endpoint else{return}
+        let op=job.operation,host=origin,g=generation,epoch=lifecycle.epoch
+        appearanceMutationBusy=true;appearanceStatus="Design wird zentral gespeichert …"
+        defer{appearanceMutationBusy=false}
+        do {
+            let receipt=try await LANClient(ep).editSpoolAppearance(op)
+            guard generation==g,origin==host else{return}
+            var updated=job
+            if receipt.matches(op){
+                updated.receipt=receipt
+                guard persistAppearancePending(updated,host:host,serverID:op.serverID) else{return}
+                if auxReadCurrent(g:g,epoch:epoch){await loadSpoolAppearance(force:true)}
+                if appearancePending != nil{appearanceStatus="Designantwort erhalten; exakte Rückbestätigung offen."}
+            }else{
+                updated.conflicted=true;updated.conflictMessage=receipt.conflictDescription
+                if persistAppearancePending(updated,host:host,serverID:op.serverID){appearanceStatus=receipt.conflictDescription}
+            }
+        }catch{
+            if generation==g,origin==host{appearanceStatus="Designantwort offen. Nur denselben Originalvorgang erneut prüfen."}
+        }
+    }
+
     private let disk=OfflineDisk(file:FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0].appendingPathComponent("FilamentlagerOffline/v1.json"))
     private var storageReady=true
     private var lifecycle=InventoryReadLifecycle()
@@ -977,6 +1109,9 @@ import UIKit
         guard readCurrent(g:g,host:host,epoch:epoch,id:readID) else{return}
         if readOK {lastSync=Date();status="Bestand synchronisiert"}
         finishRead(g:g,id:readID)
+        if readOK,verifiedServerID != nil,lifecycle.accepts(epoch,cancelled:Task.isCancelled){
+            Task{await loadSpoolAppearance()}
+        }
         // Reconcile legacy foil marks or durable matching receipts with this exact fresh read only.
         // Never replay a carrier POST from lifecycle/background, and do not interfere with in-flight verification.
         if readOK,!dataMutationBusy,!mutationBusy,lifecycle.accepts(epoch,cancelled:Task.isCancelled) {
@@ -1043,6 +1178,7 @@ struct MainView: View {
     @State private var inventoryReview=false
     @State private var cameraPoolProof:PoolClaimInput?
     @State private var batchLabels=false
+    @State private var batchReplacement=false
     @State private var carrierSetup:CarrierSetupInput?
     @State private var packSetup:PackSetupInput?
     @State private var refillSetup:RefillSetupInput?
@@ -1153,7 +1289,7 @@ struct MainView: View {
         AnyView(
         AnyView(refillSheetView)
             .sheet(isPresented:$labelChooser){LabelInventoryChooser(model:model,nfc:nfc)}
-            .sheet(isPresented:$batchLabels){NativeBatchLabels(model:model)}
+            .sheet(isPresented:$batchLabels){NativeBatchLabels(model:model,replacementMode:batchReplacement)}
         )
     }
     private var assignmentSheetView:AnyView {
@@ -1283,7 +1419,7 @@ struct MainView: View {
                     homeAction("Rolle zuweisen / umsetzen",detail:"QR oder NFC lesen, dann Ort wählen",icon:"arrow.left.arrow.right.circle.fill"){
                         assignmentInput=AssignmentInput(origin:model.origin,intent:.placement)
                     }
-                    homeAction("Etiketten drucken",detail:"A4-Bogen mit permanenten HC/RP-QRs",icon:"printer.fill"){batchLabels=true}
+                    homeAction("Etiketten drucken",detail:"A4-Bogen mit permanenten HC/RP-QRs",icon:"printer.fill"){batchReplacement=false;batchLabels=true}
                     homeAction("Bestand durchsuchen",detail:"Rollen, Farben und Restbestand",icon:"shippingbox"){selectedTab=0}
                     homeAction("Rollen-Info",detail:"NFC oder QR lesen · nur anzeigen",icon:"info.circle.fill"){nfc.cancel();rollInfo=true}
                     homeAction("Bestand prüfen",detail:"Vorhandene Rollen bestätigen",icon:"checklist"){inventoryReview=true}
@@ -1563,9 +1699,14 @@ struct MainView: View {
         NavigationStack {
             List {
                 Section("Etikettenbögen"){
-                    Button{batchLabels=true}label:{Label("A4-Bogen (24 × 40 mm)",systemImage:"printer.fill").font(.headline)}
+                    Button{batchReplacement=false;batchLabels=true}label:{Label("A4-Bogen (24 × 40 mm)",systemImage:"printer.fill").font(.headline)}
                         .disabled(model.endpoint==nil)
                     Text("QR-Etiketten vorbereiten, als PDF sichern oder per AirPrint drucken.").font(.caption).foregroundStyle(.secondary)
+                }
+                Section("Ersatz für Verpackungsfolie"){
+                    Button{batchReplacement=true;batchLabels=true}label:{Label("Ersatzetiketten (gleiche HC-ID)",systemImage:"rectangle.on.rectangle").font(.headline)}
+                        .disabled(model.endpoint==nil)
+                    Text("Bestätigte Folienrollen werden automatisch gesammelt. Separater A4-Bogen, keine neuen IDs.").font(.caption).foregroundStyle(.secondary)
                 }
             }.navigationTitle("Etiketten").toolbar{ToolbarItem(placement:.navigationBarTrailing){statusButton}}
         }
@@ -1614,7 +1755,7 @@ struct MainView: View {
             if let id = slot.spoolID {
                 if let spool=model.stock.first(where:{$0.id==id}) {
                     Text(spool.title)
-                    MaterialColorSwatches(colors:spool.filament?.colors ?? [],vendor:spool.filament?.vendor?.name)
+                    MaterialColorSwatches(colors:spool.filament?.colors ?? [],vendor:spool.filament?.vendor?.name,spoolDesign:model.spoolDesign(for:spool))
                 } else {Text("#\(id)");MaterialColorSwatches(colors:[])}
                 if let projection=slot.nativeDBProjectionStatus ?? model.slots?.rows?.first(where:{$0.id==id})?.nativeDBProjectionStatus {
                     if projection=="VERIFIED"{Text("Spoolman-Datenbank: Zuordnung verifiziert").font(.caption)}
@@ -1647,7 +1788,7 @@ struct MainView: View {
             if let observed=slot.observedOriginalSpoolID,slot.status=="CONFLICT_HOLD",let original=model.stock.first(where:{$0.id==observed}){Text("Aktuell erkannt: "+original.hl+" · "+original.title).font(.caption).foregroundStyle(.orange)}
             if let id=slot.spoolID,let s=model.stock.first(where:{$0.id==id}) {
                 Text(s.hl+" · "+s.title).font(.caption)
-                MaterialColorSwatches(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name)
+                MaterialColorSwatches(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name,spoolDesign:model.spoolDesign(for:s))
                 if slot.status=="MANUALLY_CONFIRMED" || slot.status=="CONFLICT_HOLD"{Button("Rolle umsetzen / freigeben"){assignmentInput=AssignmentInput(origin:model.origin,intent:.placement,preferredSpoolID:id)}.buttonStyle(.borderless)}
             }
         }
@@ -1670,7 +1811,7 @@ struct MainView: View {
             Text(pack.id)
             Text(pack.state).font(.caption)
             if let spool=model.stock.first(where:{$0.id==pack.fillID}) {
-                MaterialColorSwatches(colors:spool.filament?.colors ?? [],vendor:spool.filament?.vendor?.name)
+                MaterialColorSwatches(colors:spool.filament?.colors ?? [],vendor:spool.filament?.vendor?.name,spoolDesign:model.spoolDesign(for:spool))
             }
             if pack.state=="ready"{Button("Refill-QR anzeigen"){packSetup=PackSetupInput(origin:model.origin,spoolID:pack.fillID)}}
         }
@@ -1702,6 +1843,8 @@ struct MainView: View {
                     Button{menuStatusActive=true}label:{Label("Verbindung & Vorgänge",systemImage:statusSymbol.0)}
                 }
                 Section("Darstellung") {
+                    NavigationLink{NativeSpoolAppearanceManager(model:model)}label:{Label("Spulendesigns (zentral)",systemImage:"paintpalette")}
+                    Text("Zentral gespeicherte Designs haben Vorrang. Die folgenden Vorgaben bleiben lokal auf diesem Gerät und greifen ohne zentrales Design.").font(.caption).foregroundStyle(.secondary)
                     Picker("Design",selection:$appearance){Text("System").tag("system");Text("Hell").tag("light");Text("Dunkel").tag("dark")}.pickerStyle(.segmented)
                     Picker("Spulensymbol",selection:$spoolShape){Text("Automatisch nach Hersteller").tag("automatic");Text("3 Speichen").tag("3");Text("4 Speichen").tag("4");Text("5 Speichen").tag("5");Text("6 Speichen").tag("6")}
                     Picker("Spulenfarbe",selection:$spoolBodyMode){Text("Filamentwicklung (realistisch)").tag(SpoolBodyAppearance.realisticMode);Text("Farbrand wie bisher").tag(SpoolBodyAppearance.filamentTintedMode)}
@@ -1893,7 +2036,7 @@ struct MainView: View {
     private func spoolRow(_ s:Spool)->some View {
         Button {stockDetail=StockDetailInput(origin:model.origin,spoolID:s.id)} label:{
             HStack(alignment:.center,spacing:12){
-                SpoolGlyph(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name)
+                SpoolGlyph(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name,spoolDesign:model.spoolDesign(for:s))
                 VStack(alignment:.leading,spacing:5){
                     Text(s.title.isEmpty ? s.hl:s.title).font(.headline).foregroundStyle(.primary)
                     Text(s.hl+" · "+(s.filament?.material ?? "Material unbekannt")).font(.caption).foregroundStyle(.secondary)
@@ -1908,7 +2051,7 @@ struct MainView: View {
         VStack(alignment:.leading,spacing:6){Text(c.id).font(.headline);Text("Füllung #\(c.currentFillID) · Generation \(c.epoch)").font(.caption)
             if let spool=model.stock.first(where:{$0.id==c.currentFillID}) {
                 Text(spool.title)
-                MaterialColorSwatches(colors:spool.filament?.colors ?? [],vendor:spool.filament?.vendor?.name)
+                MaterialColorSwatches(colors:spool.filament?.colors ?? [],vendor:spool.filament?.vendor?.name,spoolDesign:model.spoolDesign(for:spool))
             } else {MaterialColorSwatches(colors:[])}
             if c.active {
                 Button("Rolle zuweisen / umsetzen"){assignmentInput=AssignmentInput(origin:model.origin,intent:.placement,preferredSpoolID:c.currentFillID)}.buttonStyle(.borderless)
@@ -2019,8 +2162,9 @@ struct NativeSlotEditor:View {
 struct MaterialColorSwatches:View {
     let colors:[FilamentColor]
     var vendor:String?=nil
+    var spoolDesign:SpoolDesignVisual?=nil
     var body:some View {
-        HStack(spacing:8){SpoolGlyph(colors:colors,vendor:vendor);swatchContent}
+        HStack(spacing:8){SpoolGlyph(colors:colors,vendor:vendor,spoolDesign:spoolDesign);swatchContent}
     }
     @ViewBuilder private var swatchContent:some View {
         if colors.isEmpty {

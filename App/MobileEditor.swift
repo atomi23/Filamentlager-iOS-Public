@@ -64,7 +64,7 @@ struct NativeMobileEditor:View {
                     Text(input.spool.title).font(.headline)
                     Text(input.spool.hl)
                     Text(input.spool.filament?.material ?? "Material unbekannt")
-                    MaterialColorSwatches(colors:input.spool.filament?.colors ?? [])
+                    MaterialColorSwatches(colors:input.spool.filament?.colors ?? [],vendor:input.spool.filament?.vendor?.name,spoolDesign:model.spoolDesign(for:input.spool))
                     Text(input.spool.remainingWeight.map{String(format:"%.0f g Restbestand",$0)} ?? "Restbestand unbekannt")
                     Text(input.spool.location ?? "Lagerort unbekannt")
                     if let date=input.baselineAt{Text("Bearbeitungsstand: "+date.formatted()).font(.caption)}

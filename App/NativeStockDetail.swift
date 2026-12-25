@@ -6,9 +6,9 @@ struct StockDetailInput:Identifiable {
     let spoolID:Int
 }
 private enum StockDetailAction:Identifiable {
-    case edit,placement,carrier,pack,qr(URL),nfc(URL),bambu(String),review
+    case edit,placement,carrier,pack,qr(URL),nfc(URL),bambu(String),review,spoolDesign
     var id:String {
-        switch self{case .edit:return "edit";case .placement:return "placement";case .carrier:return "carrier";case .pack:return "pack";case .qr:return "qr";case .nfc:return "nfc";case .bambu:return "bambu";case .review:return "review"}
+        switch self{case .edit:return "edit";case .placement:return "placement";case .carrier:return "carrier";case .pack:return "pack";case .qr:return "qr";case .nfc:return "nfc";case .bambu:return "bambu";case .review:return "review";case .spoolDesign:return "spool-design"}
     }
 }
 /// A stock tap only reads existing information. Changed data is handled by explicit contextual editors.
@@ -52,9 +52,9 @@ private enum StockDetailAction:Identifiable {
         .task{await model.refresh(allowReplay:false);await refreshLabelEvidence()}.onDisappear{nfc.cancel()}
     }
     private func identity(_ s:Spool)->some View {VStack(alignment:.leading,spacing:9){
-        HStack(alignment:.center,spacing:12){SpoolGlyph(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name).scaleEffect(1.3).frame(width:52,height:52);VStack(alignment:.leading,spacing:4){Text(s.filament?.name ?? "Produkt unbekannt").font(.title2.bold());Text(s.hl).font(.headline.monospaced());Text(s.filament?.vendor?.name ?? "Hersteller unbekannt").font(.caption).foregroundStyle(.secondary)}}
+        HStack(alignment:.center,spacing:12){SpoolGlyph(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name,spoolDesign:model.spoolDesign(for:s)).scaleEffect(1.3).frame(width:52,height:52);VStack(alignment:.leading,spacing:4){Text(s.filament?.name ?? "Produkt unbekannt").font(.title2.bold());Text(s.hl).font(.headline.monospaced());Text(s.filament?.vendor?.name ?? "Hersteller unbekannt").font(.caption).foregroundStyle(.secondary)}}
         Text("Material: "+(s.filament?.material ?? "unbekannt")).font(.subheadline)
-        MaterialColorSwatches(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name)
+        MaterialColorSwatches(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name,spoolDesign:model.spoolDesign(for:s))
         Text(RollInfoPolicy.weightDescription(s)).font(.headline)
         if let g=s.initialWeight,g.isFinite,g>=0{Text("Ausgangsnetto: "+String(format:"%.0f g",g)).font(.caption)}
         if let d=s.filament?.diameter,d.isFinite{Text("Durchmesser: "+String(format:"%.2f mm",d)).font(.caption)}
@@ -89,6 +89,7 @@ private enum StockDetailAction:Identifiable {
     private func actions(_ s:Spool)->some View {VStack(alignment:.leading,spacing:8){
         Text("Aktionen").font(.headline)
         if canEdit {actionButton("Daten bearbeiten",icon:"pencil"){action = .edit}}
+        actionButton("Spulendesign auswählen",icon:"paintpalette"){action = .spoolDesign}
         if canPlace {actionButton("Rolle zuweisen / umsetzen",icon:"arrow.left.arrow.right"){action = .placement}}
         if fresh,!protectedOriginal,model.canStartCarrier(spoolID:s.id){actionButton(model.carriers?.carriers.first(where:{$0.currentFillID==s.id})?.isPackagingFoil==true ? "Folie / dauerhaftes Etikett fortsetzen":"HC / NFC einrichten",icon:"qrcode"){action = .carrier}}
         if let url=ownURL {
@@ -114,6 +115,7 @@ private enum StockDetailAction:Identifiable {
             case .nfc(let url):DetailNFCWriter(model:model,nfc:nfc,origin:input.origin,url:url)
             case .bambu(let sid):NavigationStack {ScrollView{BambuAliasWizard(model:model,origin:input.origin,serverID:sid,spoolID:s.id,onDone:{action=nil}).padding(18)}.navigationTitle("Bambu-Rolle kennzeichnen").navigationBarTitleDisplayMode(.inline)}
             case .review:NativeInventoryReview(model:model,origin:input.origin,initialSpoolID:s.id)
+            case .spoolDesign:NativeSpoolDesignChoice(model:model,origin:input.origin,spoolID:s.id)
             }
         }else{Text("Server oder Rolle nicht mehr eindeutig.")}
     }

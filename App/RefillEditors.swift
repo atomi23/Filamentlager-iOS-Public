@@ -33,7 +33,7 @@ struct NativePackSetup:View {
     var body:some View {
         NavigationStack {
             VStack(alignment:.leading,spacing:16){
-                if let s=model.stock.first(where:{$0.id==input.spoolID}){Text(s.hl+" · "+s.title).font(.headline); MaterialColorSwatches(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name)}
+                if let s=model.stock.first(where:{$0.id==input.spoolID}){Text(s.hl+" · "+s.title).font(.headline); MaterialColorSwatches(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name,spoolDesign:model.spoolDesign(for:s))}
                 if let p=pack{Text(p.id).font(.caption.monospaced())}
                 if pack==nil {
                     Text("Nachfüllpackung kennzeichnen?").font(.largeTitle.bold())
@@ -146,7 +146,7 @@ struct NativeRefillWorkflow:View {
             Text(c.id).font(.headline)
             Text("Füllung #\(c.currentFillID) · Generation \(c.epoch)")
             if let s=model.stock.first(where:{$0.id==c.currentFillID}){
-                Text(s.title);MaterialColorSwatches(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name)
+                Text(s.title);MaterialColorSwatches(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name,spoolDesign:model.spoolDesign(for:s))
                 Text(RollInfoPolicy.weightDescription(s))
             }
             if let row=model.carriers?.rows?.first(where:{$0.id==c.currentFillID}),row.localManualSlot != nil || row.nativePrinterID != nil {Text("Träger erst physisch aus dem Drucker entnehmen und im Druckerplatz freigeben.").font(.caption).foregroundStyle(.orange)}
@@ -182,7 +182,7 @@ struct NativeRefillWorkflow:View {
             if let pack=readyPack{
                 Text("Packung: "+pack.id).font(.caption)
                 if let s=model.stock.first(where:{$0.id==pack.fillID}){
-                    Text(s.title);MaterialColorSwatches(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name)
+                    Text(s.title);MaterialColorSwatches(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name,spoolDesign:model.spoolDesign(for:s))
                     Text(s.remainingWeight.map{String(format:"%.2f g", $0)} ?? "Gewicht unbekannt")
                 }
                 Button("Andere Packung prüfen"){packScan="";physicallySwapped=false}.buttonStyle(.borderless)

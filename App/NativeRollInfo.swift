@@ -66,7 +66,7 @@ import Combine
             Text(s.filament?.name ?? "Produkt unbekannt").font(.title.bold())
             Text("Hersteller: "+(s.filament?.vendor?.name ?? "unbekannt"))
             Text("Material: "+(s.filament?.material ?? "unbekannt"))
-            MaterialColorSwatches(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name)
+            MaterialColorSwatches(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name,spoolDesign:model.spoolDesign(for:s))
             Text(RollInfoPolicy.weightDescription(s)).font(.headline)
             location(s)
             if let label=label {Text(label).font(.caption.monospaced())}
@@ -92,7 +92,7 @@ import Combine
             Text("Nur bestehende eindeutig geschützte Rollen. Die HL-ID bleibt unverändert.").font(.caption)
             ScrollView{VStack(alignment:.leading){
                 ForEach(model.stock.filter{originalLabel($0.id) != nil}){s in
-                    Button{openOriginal(s.id)}label:{HStack{VStack(alignment:.leading){Text(s.hl).font(.headline);Text(s.title).font(.caption);MaterialColorSwatches(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name)};Spacer();Image(systemName:"chevron.right")}}.buttonStyle(.bordered)
+                    Button{openOriginal(s.id)}label:{HStack{VStack(alignment:.leading){Text(s.hl).font(.headline);Text(s.title).font(.caption);MaterialColorSwatches(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name,spoolDesign:model.spoolDesign(for:s))};Spacer();Image(systemName:"chevron.right")}}.buttonStyle(.bordered)
                 }
             }}.frame(maxHeight:280)
             Button("Serverstand aktualisieren"){Task{await model.refresh(allowReplay:false)}}.buttonStyle(.bordered).disabled(model.busy)

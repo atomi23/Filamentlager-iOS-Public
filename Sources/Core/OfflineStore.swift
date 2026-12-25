@@ -169,6 +169,7 @@ public struct OfflineData:Codable {
     public var reviewEdits:[PendingReview]?
     public var bambuManualEdits:[PendingBambuManual]?
     public var labelEvidenceEdits:[PendingLabelEvidence]?
+    public var spoolDesignPending:[String:PendingSpoolDesign]?
     public init(){}
     public func queued(origin:String)->[MobileQueuedEdit] {edits.filter{$0.origin==origin}}
     public func replayable(origin:String,serverID:String)->[MobileQueuedEdit] {

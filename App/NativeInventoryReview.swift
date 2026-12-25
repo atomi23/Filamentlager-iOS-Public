@@ -48,11 +48,11 @@ import Combine
     }}
     private var listPage:some View {VStack(alignment:.leading,spacing:10){
         Text("Welche vorhandene Rolle?").font(.title2.bold());TextField("HL-ID, Material oder Farbe",text:$query).textFieldStyle(.roundedBorder)
-        ScrollView{VStack(alignment:.leading){ForEach(needs){s in Button{selectedID=s.id;list=false}label:{HStack{VStack(alignment:.leading){Text(s.hl).font(.headline);Text(s.title).font(.caption);MaterialColorSwatches(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name)};Spacer();Image(systemName:"chevron.right")}}.buttonStyle(.bordered)}}}.frame(maxHeight:320)
+        ScrollView{VStack(alignment:.leading){ForEach(needs){s in Button{selectedID=s.id;list=false}label:{HStack{VStack(alignment:.leading){Text(s.hl).font(.headline);Text(s.title).font(.caption);MaterialColorSwatches(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name,spoolDesign:model.spoolDesign(for:s))};Spacer();Image(systemName:"chevron.right")}}.buttonStyle(.bordered)}}}.frame(maxHeight:320)
         Button("Zurück"){list=false}.buttonStyle(.bordered)
     }}
     private func confirmation(_ row:InventoryReviewRow)->some View {VStack(alignment:.leading,spacing:12){
-        if let s=model.stock.first(where:{$0.id==row.id}){Text(s.hl+" · "+s.title).font(.headline);MaterialColorSwatches(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name);Text(RollInfoPolicy.weightDescription(s)).font(.caption)}
+        if let s=model.stock.first(where:{$0.id==row.id}){Text(s.hl+" · "+s.title).font(.headline);MaterialColorSwatches(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name,spoolDesign:model.spoolDesign(for:s));Text(RollInfoPolicy.weightDescription(s)).font(.caption)}
         if row.reviewStatus=="CONFIRMED"{Label("Bestehende Rolle bestätigt",systemImage:"checkmark.circle.fill").font(.title2.bold()).foregroundStyle(.green);big("Nächste Rolle prüfen"){selectedID=nil;notice=""}}
         else {Text("Ist genau diese vorhandene Rolle tatsächlich da?").font(.largeTitle.bold());Text("Die vorhandene HL-ID, Gewicht und Druckerzuordnung bleiben gleich.")
             big("Ja, diese vorhandene Rolle bestätigen"){sending=true;Task{await model.confirmReview(row,confirmed:true);sending=false}}.disabled(!model.reviewFresh || row.reviewStatus != "NEEDS_REVIEW" || sending)

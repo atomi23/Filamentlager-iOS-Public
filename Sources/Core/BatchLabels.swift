@@ -62,3 +62,44 @@ public enum BatchLabelPolicy {
         return labels.count==ids.count ? labels:nil
     }
 }
+
+/// One replacement request per physically issued carrier, fill, epoch and exact foil mark.
+/// Printed receipts are device-local; the central PACKAGING_FOIL state is the durable queue.
+public struct FoilReplacement:Identifiable,Equatable {
+    public let label:BatchLabel
+    public let epoch:Int
+    public let operationID:String
+    public var id:String{"\(label.id)|\(label.spoolID)|\(epoch)|\(operationID)"}
+}
+public enum FoilReplacementPolicy {
+    public static func identity(_ carrier:Carrier)->String? {
+        guard carrier.isPackagingFoil,let proof=carrier.packagingFoil,proof.matches(carrier) else{return nil}
+        return "\(carrier.id)|\(carrier.currentFillID)|\(carrier.epoch)|\(proof.operationID)"
+    }
+    public static func replacements(state:CarrierState,endpoint:ServerEndpoint)->[FoilReplacement] {
+        guard state.canPilot else{return []}
+        var seen=Set<String>()
+        return state.carriers.sorted{$0.id<$1.id}.compactMap{c in
+            guard c.isPackagingFoil,!c.active,let proof=c.packagingFoil,proof.matches(c),
+                  let url=endpoint.carrierURL(c.id),state.pilotURL(endpoint:endpoint,carrier:c)==url,
+                  c.label?.kind=="carrier",c.label?.labelID==c.id,c.label?.url==url.absoluteString,c.label?.nfcURL==url.absoluteString,
+                  c.currentFillID>0,c.epoch>0,state.carriers.filter({$0.id==c.id}).count==1,
+                  state.carriers.filter({$0.currentFillID==c.currentFillID}).count==1,
+                  seen.insert(c.id).inserted else{return nil}
+            return FoilReplacement(label:BatchLabel(id:c.id,url:url,spoolID:c.currentFillID,kind:"HC"),epoch:c.epoch,operationID:proof.operationID)
+        }
+    }
+    public static func printedIDs(_ replacements:[FoilReplacement],receipts:[String])->[String] {
+        let confirmed=Set(receipts)
+        return replacements.filter{confirmed.contains($0.id)}.map{$0.label.id}
+    }
+    public static func keys(for labels:[BatchLabel],available:[FoilReplacement])->[String]? {
+        guard !labels.isEmpty,labels.count<=BatchLabelPolicy.capacity,Set(labels.map(\.id)).count==labels.count else{return nil}
+        let result=labels.compactMap{label in available.first(where:{$0.label==label})?.id}
+        return result.count==labels.count ? result:nil
+    }
+    public static func ordinaryIssued(state:CarrierState,endpoint:ServerEndpoint)->[BatchLabel] {
+        let foilIDs=Set(state.carriers.filter{$0.isPackagingFoil}.map(\.id))
+        return BatchLabelPolicy.issued(state:state,endpoint:endpoint).filter{!foilIDs.contains($0.id)}
+    }
+}

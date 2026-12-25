@@ -29,7 +29,7 @@ import Combine
     var body:some View {
         VStack(alignment:.leading,spacing:16){
             Text(pinned?.id ?? current?.id ?? "Original-Bambu-Rolle").font(.headline.monospaced())
-            if let s=model.stock.first(where:{$0.id==spoolID}){Text(s.title).font(.headline);MaterialColorSwatches(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name)}
+            if let s=model.stock.first(where:{$0.id==spoolID}){Text(s.title).font(.headline);MaterialColorSwatches(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name,spoolDesign:model.spoolDesign(for:s))}
             if current==nil || (pinned != nil && !ready){Text("Identität oder aktueller Serverstand nicht eindeutig. Nichts beschreiben oder zuordnen.").font(.caption).foregroundStyle(.orange);Button("Serverstand aktualisieren"){Task{await model.refresh(allowReplay:false)}}.buttonStyle(.bordered).disabled(model.busy)}
             question
             if !note.isEmpty{Text(note).font(.caption)}

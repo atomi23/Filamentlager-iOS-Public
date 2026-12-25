@@ -224,7 +224,7 @@ private enum IntakePage:Equatable {
             if let product=known {
                 Text(product.product.vendor+" · "+product.product.name).font(.headline)
                 Text("\(product.product.material) · \(product.product.diameter) mm · \(product.product.netGrams) g")
-                if let spool=model.stock.first(where:{$0.filament?.id==product.productID}){MaterialColorSwatches(colors:spool.filament?.colors ?? [],vendor:spool.filament?.vendor?.name)}
+                if let spool=model.stock.first(where:{$0.filament?.id==product.productID}){MaterialColorSwatches(colors:spool.filament?.colors ?? [],vendor:spool.filament?.vendor?.name,spoolDesign:model.spoolDesignDefault(vendorID:spool.filament?.vendor?.id))}
                 if let evidence=knownEvidence{ForEach(evidence.lines,id:\.self){Text($0).font(.caption)}}
                 if !product.eligible{Text(product.reason ?? "Dieses Produkt kann derzeit nicht aufgenommen werden.").font(.caption).foregroundStyle(.orange)}
                 big("Ja, genau dieses Produkt"){acceptKnown(product)}.disabled(!product.eligible)
