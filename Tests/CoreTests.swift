@@ -863,3 +863,14 @@ extension CoreTests {
         XCTAssertFalse(LabelEvidenceBand(minC:200,maxC:210,speedMin:50,speedMax:nil).valid)
     }
 }
+
+extension CoreTests {
+    func testUnicodeLabelUnitsGermanAndASCII() {
+        let facts=LabelFacts.parse("PETG Amber Example \u{2300}1,75 mm\n1kg\nDichte: 1,27 g/cm\u{00B3}\nD\u{00FC}se: 210\u{2014}240 \u{00B0}C @100\u{2013}200mm/s\nBett: 50-60 C\nSpule Hitzebest\u{00E4}ndigkeit: <70 \u{00B0}C")
+        XCTAssertEqual(facts.name,"Amber Example");XCTAssertEqual(facts.density,1.27);XCTAssertEqual(facts.diameter,1.75)
+        XCTAssertEqual(facts.nozzleBands.first?.min,210);XCTAssertEqual(facts.nozzleBands.first?.max,240);XCTAssertEqual(facts.nozzleBands.first?.speedMax,200)
+        XCTAssertEqual(facts.bedMin,50);XCTAssertEqual(facts.bedMax,60);XCTAssertEqual(facts.spoolHeatBelow,70)
+        XCTAssertEqual(LabelFacts.parse("Density: 1.27 g/cm3").density,1.27)
+        XCTAssertNil(LabelFacts.parse("Dichte: 1.27 g/cm\u{00B3}\nDensity: 1.25 g/cm3").density)
+    }
+}

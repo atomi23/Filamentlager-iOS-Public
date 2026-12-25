@@ -131,7 +131,7 @@ public struct Spool: Codable, Identifiable {
     public let location: String?
     public let archived: Bool?
     public var hl: String { "HL-" + String(repeating: "0", count: max(0, 6 - String(id).count)) + String(id) }
-    public var title: String { [filament?.vendor?.name,filament?.name].compactMap{$0}.joined(separator:" Â· ") }
+    public var title: String { [filament?.vendor?.name,filament?.name].compactMap{$0}.joined(separator:" · ") }
     enum CodingKeys: String, CodingKey { case id, filament, location, archived; case remainingWeight = "remaining_weight",initialWeight="initial_weight",usedWeight="used_weight",articleNumber="article_number",extra }
 }
 public struct Slot: Codable, Identifiable {
@@ -144,8 +144,8 @@ public struct Slot: Codable, Identifiable {
     public let nativeDBProjectionStatus:String?
     public var id: String { "\(printerID)-\(slot)" }
     public var display: String {
-        if printerID == 1, let tool = Int(slot.dropFirst()), slot.hasPrefix("T") { return "WonderMaker Â· Kopf \(tool + 1)" }
-        return "Drucker \(printerID) Â· \(slot)"
+        if printerID == 1, let tool = Int(slot.dropFirst()), slot.hasPrefix("T") { return "WonderMaker · Kopf \(tool + 1)" }
+        return "Drucker \(printerID) · \(slot)"
     }
     enum CodingKeys: String,CodingKey {
         case slot,status,protected
@@ -265,7 +265,7 @@ public struct LabelFacts: Codable, Equatable, Sendable {
             let value=match[1].trimmingCharacters(in:.whitespacesAndNewlines);return value.isEmpty ? nil:value
         }
         if Set(vendors).count==1{facts.vendor=vendors.first}
-        let densities=captures(#"(?:Dichte|Density)\s*[:=]\s*(\d+(?:[.,]\d+)?)\s*g\s*/\s*cm(?:3|Â³)"#,in:text).compactMap{match->Double? in
+        let densities=captures(#"(?:Dichte|Density)\s*[:=]\s*(\d+(?:[.,]\d+)?)\s*g\s*/\s*cm(?:3|³)"#,in:text).compactMap{match->Double? in
             guard match.count>1,let value=number(match[1]),(0.1...30).contains(value) else{return nil};return value
         }
         if Set(densities).count==1{facts.density=densities.first}
@@ -285,7 +285,7 @@ public struct LabelFacts: Codable, Equatable, Sendable {
             let cleanLines=lines.map{$0.trimmingCharacters(in:.whitespacesAndNewlines)}.filter{!$0.isEmpty}
             func candidate(_ raw:String)->String? {
                 var value=raw.trimmingCharacters(in:.whitespacesAndNewlines)
-                if let range=value.range(of:#"(?:[Ã˜âŒ€]?\s*)?(?:1[.,]75|2[.,]85|3[.,]0)\s*mm\b"#,options:[.regularExpression,.caseInsensitive]) {value=String(value[..<range.lowerBound]).trimmingCharacters(in:.whitespacesAndNewlines)}
+                if let range=value.range(of:#"(?:[Ø⌀]?\s*)?(?:1[.,]75|2[.,]85|3[.,]0)\s*mm\b"#,options:[.regularExpression,.caseInsensitive]) {value=String(value[..<range.lowerBound]).trimmingCharacters(in:.whitespacesAndNewlines)}
                 if let range=value.range(of:#"\s+\d+(?:[.,]\d+)?\s*(?:kg|g)\b"#,options:[.regularExpression,.caseInsensitive]) {value=String(value[..<range.lowerBound]).trimmingCharacters(in:.whitespacesAndNewlines)}
                 guard !value.isEmpty,value.count<=64,value.range(of:#"^[\p{L}][\p{L}0-9 +._-]*$"#,options:.regularExpression) != nil,
                     value.range(of:#"\b(?:TEMP(?:ERATURE)?|PRINT|SPOOL|SPEED|NOZZLE|BED|DENSITY|DICHTE|MADE|MANUFACTURER|BRAND|HERSTELLER|MARK[E]?|BARCODE|LOT|BATCH|NET|WEIGHT|FILAMENT|DIAMETER)\b"#,options:[.regularExpression,.caseInsensitive])==nil,
@@ -314,7 +314,7 @@ public struct LabelFacts: Codable, Equatable, Sendable {
         facts.articleCandidates=uniqueCodes
         if uniqueCodes.count==1 {facts.articleCode=uniqueCodes[0]}
         // Preserve separate speed-specific nozzle rows. Legacy min/max remain first band for compatibility.
-        for t in captures(#"(?:Print\s*Temp(?:erature)?|Nozzle(?:\s*Temp(?:erature)?)?|DÃ¼se)\s*[:=]?\s*(\d{2,3})\s*[-â€“â€”]\s*(\d{2,3})\s*(?:Â°\s*)?C?\s*(?:[@:]?\s*(\d{1,4})\s*[-â€“â€”]\s*(\d{1,4})\s*mm\s*/\s*s)?"#,in:text) {
+        for t in captures(#"(?:Print\s*Temp(?:erature)?|Nozzle(?:\s*Temp(?:erature)?)?|Düse)\s*[:=]?\s*(\d{2,3})\s*[-–—]\s*(\d{2,3})\s*(?:°\s*)?C?\s*(?:[@:]?\s*(\d{1,4})\s*[-–—]\s*(\d{1,4})\s*mm\s*/\s*s)?"#,in:text) {
             guard t.count>4,let a=Int(t[1]),let b=Int(t[2]),a>=100,b<=450,a<=b else{continue}
             var low=Int(t[3]),high=Int(t[4])
             if let lo=low,let hi=high,lo>0,lo<=hi,hi<=2000{}else{low=nil;high=nil}
@@ -322,11 +322,11 @@ public struct LabelFacts: Codable, Equatable, Sendable {
             if !facts.nozzleBands.contains(band){facts.nozzleBands.append(band)}
         }
         facts.nozzleMin=facts.nozzleBands.first?.min;facts.nozzleMax=facts.nozzleBands.first?.max
-        let beds=captures(#"(?:Bed\s*Temp(?:erature)?|Bett)\s*[:=]?\s*(\d{2,3})\s*[-â€“â€”]\s*(\d{2,3})"#,in:text).compactMap{t->[Int]? in
+        let beds=captures(#"(?:Bed\s*Temp(?:erature)?|Bett)\s*[:=]?\s*(\d{2,3})\s*[-–—]\s*(\d{2,3})"#,in:text).compactMap{t->[Int]? in
             guard t.count>2,let a=Int(t[1]),let b=Int(t[2]),a>=0,b<=150,a<=b else{return nil};return [a,b]
         }
         if Set(beds).count==1{facts.bedMin=beds.first?[0];facts.bedMax=beds.first?[1]}
-        let heats=captures(#"(?:Spool\s*(?:Heat\s*Resistance|Temp(?:erature)?(?:\s*Limit)?)|Spule\s*(?:HitzebestÃ¤ndigkeit|Temperatur))\s*[:=]?\s*<\s*(\d{2,3})\s*(?:Â°\s*)?C"#,in:text).compactMap{t->Int? in
+        let heats=captures(#"(?:Spool\s*(?:Heat\s*Resistance|Temp(?:erature)?(?:\s*Limit)?)|Spule\s*(?:Hitzebeständigkeit|Temperatur))\s*[:=]?\s*<\s*(\d{2,3})\s*(?:°\s*)?C"#,in:text).compactMap{t->Int? in
             guard t.count>1,let a=Int(t[1]),(20...250).contains(a) else{return nil};return a
         }
         if Set(heats).count==1{facts.spoolHeatBelow=heats.first}
@@ -387,9 +387,9 @@ public struct CatalogSuggestion:Identifiable {
 public enum APIError:Error,LocalizedError {
     case badResponse, invalidData, tooMany, staleCatalog
     public var errorDescription:String? {
-        switch self{case .badResponse:return "Server antwortet nicht wie erwartet. WLAN, HTTPS-Adresse und Zugriff prÃ¼fen."
+        switch self{case .badResponse:return "Server antwortet nicht wie erwartet. WLAN, HTTPS-Adresse und Zugriff prüfen."
         case .invalidData:return "Serverdaten konnten nicht verifiziert werden."
-        case .tooMany:return "Zu viele gleichnamige Artikel. Hersteller im Web prÃ¼fen."
+        case .tooMany:return "Zu viele gleichnamige Artikel. Hersteller im Web prüfen."
         case .staleCatalog:return "Katalogindex ist veraltet. Keine automatische Zuordnung."}
     }
 }
@@ -613,7 +613,7 @@ public enum NativeWriterDisplay:Equatable {
         switch self {
         case .active:return "Spoolman-Datenbank-Synchronisierung AKTIV"
         case .pending(let assign,let release):if assign==0 && release==0{return "Spoolman-Datenbank: Revisionsabgleich ausstehend"};return "Spoolman-Datenbank: \(assign) Zuordnung(en), \(release) Freigabe(n) ausstehend"
-        case .hold:return "Spoolman-Datenbank: HOLD â€“ keine verifizierte Synchronisierung"
+        case .hold:return "Spoolman-Datenbank: HOLD – keine verifizierte Synchronisierung"
         case .off:return "Native Spoolman-Synchronisierung AUS"
         case .unknown:return "Spoolman-Datenbank: Status unbekannt"
         }
@@ -742,11 +742,11 @@ public struct UsageEstimate:Decodable {
     }
     public var text:String {
         switch status {
-        case "WAIT_FOR_NEW_IDLE_START":return "Wartet auf neuen, vollstÃ¤ndig beobachteten Ein-Kopf-Druck"
-        case "TRACKING_ESTIMATE":return "VerbrauchsschÃ¤tzung lÃ¤uft (ein Kopf)"
-        case "BOOKED_ESTIMATE":return "GeschÃ¤tzt gebucht: "+(grams.map{String(format:"%.2f g",$0)} ?? "Menge unbekannt")
-        case "HOLD":return "VerbrauchsschÃ¤tzung HOLD â€“ keine weitere automatische Buchung"
-        default:return "VerbrauchsschÃ¤tzung offline"
+        case "WAIT_FOR_NEW_IDLE_START":return "Wartet auf neuen, vollständig beobachteten Ein-Kopf-Druck"
+        case "TRACKING_ESTIMATE":return "Verbrauchsschätzung läuft (ein Kopf)"
+        case "BOOKED_ESTIMATE":return "Geschätzt gebucht: "+(grams.map{String(format:"%.2f g",$0)} ?? "Menge unbekannt")
+        case "HOLD":return "Verbrauchsschätzung HOLD – keine weitere automatische Buchung"
+        default:return "Verbrauchsschätzung offline"
         }
     }
 }

@@ -126,10 +126,10 @@ public struct EnrollmentDraftColor:Codable,Equatable,Identifiable {
     public let exactHex:Bool
     public static let swatches:[EnrollmentDraftColor]=[
         .init(name:"Rot",hex:"D32F2F",exactHex:false),.init(name:"Orange",hex:"F57C00",exactHex:false),
-        .init(name:"Gelb",hex:"FBC02D",exactHex:false),.init(name:"GrÃ¼n",hex:"388E3C",exactHex:false),
+        .init(name:"Gelb",hex:"FBC02D",exactHex:false),.init(name:"Grün",hex:"388E3C",exactHex:false),
         .init(name:"Blau",hex:"1976D2",exactHex:false),.init(name:"Violett",hex:"7B1FA2",exactHex:false),
         .init(name:"Rosa",hex:"E91E63",exactHex:false),.init(name:"Schwarz",hex:"000000",exactHex:false),
-        .init(name:"WeiÃŸ",hex:"FFFFFF",exactHex:false),.init(name:"Grau",hex:"808080",exactHex:false),
+        .init(name:"Weiß",hex:"FFFFFF",exactHex:false),.init(name:"Grau",hex:"808080",exactHex:false),
         .init(name:"Braun",hex:"795548",exactHex:false),.init(name:"Beige",hex:"D7C2A3",exactHex:false)
     ]
     public static func custom(name:String,hex:String,exact:Bool)->EnrollmentDraftColor? {

@@ -214,3 +214,24 @@ check('LabelOCR.recognize(bytes)' in intake and 'draft.confirmedLabelEvidence=tr
 check('Etikettwerte · kein Druckprofil' in (ROOT/"App/NativeStockDetail.swift").read_text(encoding="utf8"),"label evidence visible without claiming tuned settings")
 check('testConfirmedLabelEvidenceCASAndDurablePending' in (ROOT/"Tests/CoreTests.swift").read_text(encoding="utf8"),"synthetic label evidence tests")
 print("LABEL_EVIDENCE_AND_OCR_STATIC_PASS")
+
+# Guard the Swift raw regex literals themselves against a UTF-8/Windows codepage roundtrip.
+def label_pattern(anchor):
+    line=next(l for l in (ROOT/"Sources/Core/FilamentCore.swift").read_text(encoding="utf8").splitlines() if anchor in l)
+    return re.search(r'#"(.*?)"#',line).group(1)
+label_patterns={k:label_pattern(a) for k,a in [('density','let densities=captures'),('diameter_marker','if let range=value.range(of:#"(?:['),('nozzle','for t in captures(#"(?:Print'),('bed','let beds=captures'),('heat','let heats=captures')]}
+for pattern in label_patterns.values():
+    check(not re.search(r'[\u00c2\u00c3]|\u00e2\u20ac|\u00e2\u0152',pattern),"label OCR encoding corruption")
+for separator in ('-','\u2013','\u2014'):
+    specimen=f"Print Temp:200{separator}210\u00b0C @50{separator}100mm/s\nPrint Temp:210{separator}240\u00b0C @100{separator}200mm/s\nBed temp:50{separator}60\u00b0C\nSpool Heat Resistance: <70\u00b0C"
+    check(re.findall(label_patterns['nozzle'],specimen,re.I)==[('200','210','50','100'),('210','240','100','200')],"literal nozzle/speed regex capture")
+    check(re.findall(label_patterns['bed'],specimen,re.I)==[('50','60')],"literal bed regex capture")
+    check(re.findall(label_patterns['heat'],specimen,re.I)==['70'],"literal spool heat regex capture")
+for sign in ('\u00d8','\u2300'):
+    sample=f"Amber Example {sign}1.75mm"
+    match=re.search(label_patterns['diameter_marker'],sample,re.I)
+    check(match is not None and sample[:match.start()].strip()=='Amber Example',"diameter marker excluded from color/product")
+for unit in ('3','\u00b3'):
+    check(re.findall(label_patterns['density'],f'Density: 1.27 g/cm{unit}',re.I)==['1.27'],"literal density unit capture")
+check(re.findall(label_patterns['nozzle'],'D\u00fcse:200\u2013210\u00b0C @50\u2013100mm/s',re.I)==[('200','210','50','100')],"German nozzle literal")
+print("OCR_UNICODE_REGEX_STATIC_PASS")
