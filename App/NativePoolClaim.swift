@@ -31,21 +31,35 @@ struct NativePoolClaim:View {
     @State private var linkedDraftID:UUID?
     @State private var wizardVerifiedID:Int?
     private var bound:Carrier? {model.carriers?.carriers.first(where:{$0.id==input.hc})}
-    private var available:[Spool] {model.stock.filter{model.eligiblePoolSpool($0.id) && (search.isEmpty || $0.hl.localizedCaseInsensitiveContains(search) || $0.title.localizedCaseInsensitiveContains(search))}}
+    private var boundConflict:Bool {
+        guard let carrier=bound else{return false}
+        return !PlacementPolicy.boundMatchesSelection(boundFillID:carrier.currentFillID,preferredSpoolID:input.preferredSpoolID,selectedSpoolID:chosenID)
+    }
+    private var pendingClaim:PendingPool? {
+        guard let job=PlacementPolicy.exactPendingClaim(model.onlinePoolEdits,origin:input.origin,serverID:model.verifiedServerID,carrierID:input.hc,spoolID:input.preferredSpoolID ?? chosenID),
+              let fill=job.operation.fillID,PlacementPolicy.boundMatchesSelection(boundFillID:fill,preferredSpoolID:input.preferredSpoolID,selectedSpoolID:chosenID) else{return nil}
+        return job
+    }
+    private var available:[Spool] {model.stock.filter{(input.preferredSpoolID==nil || input.preferredSpoolID==$0.id) && model.eligiblePoolSpool($0.id) && (search.isEmpty || $0.hl.localizedCaseInsensitiveContains(search) || $0.title.localizedCaseInsensitiveContains(search))}}
     private var selected:Spool? {available.first(where:{$0.id==chosenID}) ?? model.stock.first(where:{$0.id==chosenID && model.eligiblePoolSpool($0.id)})}
     var body:some View {
         NavigationStack {
             Form {
                 Section("Gelesener vorgedruckter HC-QR") {Text(input.hc).font(.headline);Text("Noch keine Zuordnung durch den Scan allein.").font(.caption)}
-                if let carrier=bound{boundSection(carrier)}
+                if input.origin != model.origin{Text("Server gewechselt. Vorgang neu starten.")}
+                else if boundConflict{conflictSection}
+                else if let job=pendingClaim{pendingSection(job)}
+                else if !model.onlinePoolEdits.isEmpty{Text("Anderer Etikettvorgang offen. Kein neuer QR und keine zweite Zuordnung.")}
+                else if let carrier=bound{boundSection(carrier)}
                 else if selected != nil {stockSection}
+                else if let id=input.preferredSpoolID{waitingSection(id)}
                 else if chooseExisting{stockSection;Section{Button("Neue Rolle aufnehmen"){chooseExisting=false}.buttonStyle(.borderless)}}
                 else{newRollSection;Section{Button("Rolle bereits im Bestand – auswählen"){chooseExisting=true}.buttonStyle(.borderedProminent)}}
                 if !model.mutationStatus.isEmpty{Text(model.mutationStatus).font(.caption)}
             }.navigationTitle("Rolle zuordnen")
                 .toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){dismiss()}.disabled(busy)}}
         }
-        .onAppear{if let id=input.preferredSpoolID,model.eligiblePoolSpool(id){chosenID=id}}
+        .onAppear{if let id=input.preferredSpoolID{chosenID=id}}
         .sheet(item:$setup){value in NativeAssignmentWizard(model:model,nfc:nfc,input:AssignmentInput(origin:value.origin,intent:.placement,carrierSetup:value))}
         .sheet(item:$locationEditor){value in NativeMobileEditor(model:model,nfc:nfc,input:value)}
         .sheet(isPresented:$camera,onDismiss:{if let bytes=photoBytes{photoBytes=nil;processPhoto(bytes)}}){ManufacturerPhotoCamera{data in photoBytes=data;camera=false}}
@@ -53,13 +67,61 @@ struct NativePoolClaim:View {
         .onChange(of:photo){item in if let item=item{Task{if let data=try? await item.loadTransferable(type:Data.self){processPhoto(data)}}}}
         .confirmationDialog("Genau diese Rolle mit diesem QR verbinden?",isPresented:$confirming,titleVisibility:.visible){
             Button("Physische Zuordnung bestätigen"){
-                guard let id=selected?.id,input.origin==model.origin else{return}
-                busy=true;Task{await model.claimPool(hc:input.hc,spoolID:id,scan:input.scannedURL,confirmed:true);busy=false
-                    if let onContinueCarrier=onContinueCarrier,model.onlinePoolEdits.isEmpty,model.verifiedServerID != nil,bound?.currentFillID==id{onContinueCarrier(CarrierSetupInput(origin:input.origin,spoolID:id))}}
+                guard let id=selected?.id,input.origin==model.origin,let sid=model.verifiedServerID,!boundConflict,
+                      PlacementPolicy.boundMatchesSelection(boundFillID:id,preferredSpoolID:input.preferredSpoolID,selectedSpoolID:chosenID) else{return}
+                busy=true
+                Task{
+                    await model.refresh(allowReplay:false)
+                    guard input.origin==model.origin,model.verifiedServerID==sid,model.freshPhysical,!boundConflict,model.onlinePoolEdits.isEmpty else{
+                        busy=false;photoStatus="Serverstand oder Rolle geändert. Derselbe QR bleibt erhalten.";return
+                    }
+                    if bound==nil{await model.claimPool(hc:input.hc,spoolID:id,scan:input.scannedURL,confirmed:true)}
+                    busy=false;continueExactClaim(id,serverID:sid)
+                }
             }
             Button("Abbrechen",role:.cancel){}
         }message:{Text("Ich habe genau diese eigene physische Rolle und diesen HC-Aufkleber vor mir. Keine geschützte Originalrolle oder Refill-Packung. Die Zuordnung bleibt bis zur Aktivierung inaktiv.")}
         .interactiveDismissDisabled(busy)
+    }
+    private func continueExactClaim(_ id:Int,serverID:String){
+        guard input.origin==model.origin,model.verifiedServerID==serverID,model.onlinePoolEdits.isEmpty,
+              !boundConflict,bound?.currentFillID==id else{return}
+        if let onContinueCarrier{onContinueCarrier(CarrierSetupInput(origin:input.origin,spoolID:id))}
+    }
+    private var conflictSection:some View {
+        Section("QR-Konflikt"){
+            Text("Dieser QR ist mit einer anderen Rolle verbunden. Keine Zuordnung oder Ortsänderung vorgenommen. Bitte denselben Aufkleber und die gewählte Rolle prüfen.").foregroundStyle(.orange)
+            Button("Vorgang schließen"){dismiss()}.buttonStyle(.bordered)
+        }
+    }
+    private func waitingSection(_ id:Int)->some View {
+        Section("Vorhandene Rolle"){
+            if let spool=model.stock.first(where:{$0.id==id}){Text(spool.hl+" "+spool.title).font(.headline)}
+            Text("Rolle oder QR noch nicht freigegeben. Der Aufkleber bleibt derselbe; keine neue Rolle anlegen.")
+            Button("Diesen QR und diese Rolle prüfen"){busy=true;Task{await model.refresh(allowReplay:false);busy=false}}.buttonStyle(.borderedProminent).disabled(model.busy || busy)
+        }
+    }
+    private func pendingSection(_ job:PendingPool)->some View {
+        Section("Zuordnung noch nicht abgeschlossen"){
+            Text("Derselbe QR und dieselbe Rolle bleiben vorgemerkt. Keine neue Zuordnung starten.")
+            if let message=job.message{Text(message).font(.caption)}
+            if job.status == .uncertain {
+                Button("Denselben Vorgang online prüfen"){
+                    guard input.origin==model.origin,model.verifiedServerID==job.serverID,!boundConflict else{return}
+                    busy=true;Task{
+                        await model.refresh(allowReplay:false)
+                        if input.origin==model.origin,model.verifiedServerID==job.serverID,!boundConflict{await model.retryPool(job)}
+                        busy=false
+                        if let id=job.operation.fillID{continueExactClaim(id,serverID:job.serverID)}
+                    }
+                }.buttonStyle(.borderedProminent).disabled(busy || model.busy)
+            }else{
+                Button("Abgelehnten Vorgang abschließen"){
+                    guard input.origin==model.origin,model.verifiedServerID==job.serverID,!boundConflict else{return}
+                    model.discardPoolConflict(job);busy=true;Task{await model.refresh(allowReplay:false);busy=false}
+                }.buttonStyle(.bordered).disabled(busy || model.busy)
+            }
+        }
     }
     private var draftLinkKey:String? {
         guard let sid=model.verifiedServerID,input.origin==model.origin else{return nil}
@@ -121,7 +183,7 @@ struct NativePoolClaim:View {
                 Text("Ausgewählt: "+spool.hl+" · "+spool.title).font(.headline)
                 MaterialColorSwatches(colors:spool.filament?.colors ?? [],vendor:spool.filament?.vendor?.name,spoolDesign:model.spoolDesign(for:spool))
                 Button("Diese Rolle mit HC verbinden"){confirming=true}.buttonStyle(.borderedProminent).disabled(busy || input.origin != model.origin)
-                Button("Andere Rolle auswählen"){chosenID=nil;search="";chooseExisting=true}.buttonStyle(.borderless).disabled(busy)
+                if input.preferredSpoolID==nil{Button("Andere Rolle auswählen"){chosenID=nil;search="";chooseExisting=true}.buttonStyle(.borderless).disabled(busy)}
             }else{
                 TextField("HL-ID, Material, Farbe",text:$search)
                 ForEach(available){spool in
@@ -138,11 +200,12 @@ struct NativePoolClaim:View {
             if let spool=model.stock.first(where:{$0.id==carrier.currentFillID}){Text(spool.hl+" · "+spool.title).font(.headline)}
             Text(carrier.attachmentText)
             Button("Nächster Schritt: aufkleben / NFC / aktivieren"){
+                guard input.origin==model.origin,model.verifiedServerID != nil,!boundConflict,bound?.currentFillID==carrier.currentFillID else{return}
                 let next=CarrierSetupInput(origin:input.origin,spoolID:carrier.currentFillID)
                 if let onContinueCarrier=onContinueCarrier{onContinueCarrier(next)}else{setup=next}
             }.buttonStyle(.borderless).disabled(input.origin != model.origin || (!carrier.active && !model.canStartCarrier(spoolID:carrier.currentFillID)))
             if let spool=model.stock.first(where:{$0.id==carrier.currentFillID}){
-                Button("Regal / Lagerort bearbeiten"){locationEditor=model.editInput(spool)}.buttonStyle(.borderless)
+                Button("Regal / Lagerort bearbeiten"){guard input.origin==model.origin,model.verifiedServerID != nil,!boundConflict,bound?.currentFillID==spool.id else{return};locationEditor=model.editInput(spool)}.buttonStyle(.borderless)
             }
             Text("Bei Außenfolie später abschließen. Erst auf der physischen Rolle aktivieren.").font(.caption)
         }

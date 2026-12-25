@@ -50,12 +50,16 @@ struct NativeAssignmentWizard:View {
             case .pack(let id):
                 NativePackSetup(model:model,input:PackSetupInput(origin:input.origin,spoolID:id),onComplete:{stage = .location(id)})
             case .label(let id):
-                IntakeLabelPage(model:model,nfc:nfc,origin:input.origin,spoolID:id,onPool:{stage = .claim($0)},onSkip:{routeToSpool(id)},onOwnLabel:{stage = .setup(CarrierSetupInput(origin:input.origin,spoolID:id))})
+                IntakeLabelPage(model:model,nfc:nfc,origin:input.origin,spoolID:id,onPool:{stage = .claim($0)},onSkip:{skipLabelToLocation(id)},onOwnLabel:{stage = .setup(CarrierSetupInput(origin:input.origin,spoolID:id))})
             }
         }
     }
+    private func hasPendingClaimForRole(_ id:Int)->Bool{
+        model.onlinePoolEdits.contains(where:{$0.operation.action == .claimCarrier && $0.operation.fillID==id})
+    }
     private func routeNewRoll(_ id:Int){
         guard model.origin==input.origin,model.verifiedServerID != nil else{stage = .scan;return}
+        if hasPendingClaimForRole(id){stage = .label(id);return}
         if model.carriers?.carriers.contains(where:{$0.currentFillID==id})==true{routeToSpool(id)}
         else if model.carriers?.rows?.first(where:{$0.id==id})?.packageForm=="refill"{stage = .pack(id)}
         else{stage = .label(id)}
@@ -63,7 +67,18 @@ struct NativeAssignmentWizard:View {
     private func routeToSpool(_ id:Int){
         guard input.origin==model.origin,model.stock.contains(where:{$0.id==id && $0.archived != true}) else{stage = .scan;return}
         nfc.cancel()
-        if let carrier=model.carriers?.carriers.first(where:{$0.currentFillID==id}),!carrier.active {
+        if hasPendingClaimForRole(id){stage = .label(id);return}
+        if let carrier=model.carriers?.carriers.first(where:{$0.currentFillID==id}) {
+            if carrier.active {stage = .location(id)}
+            else{stage = .setup(CarrierSetupInput(origin:input.origin,spoolID:id))}
+        }else if PlacementPolicy.offerExistingLabel(state:model.carriers,spoolID:id){stage = .label(id)}
+        else{stage = .location(id)}
+    }
+    private func skipLabelToLocation(_ id:Int){
+        guard input.origin==model.origin,model.stock.contains(where:{$0.id==id && $0.archived != true}) else{stage = .scan;return}
+        nfc.cancel()
+        if hasPendingClaimForRole(id){return}
+        if let carrier=model.carriers?.carriers.first(where:{$0.currentFillID==id}),!carrier.active{
             stage = .setup(CarrierSetupInput(origin:input.origin,spoolID:id))
         }else{stage = .location(id)}
     }
@@ -128,6 +143,10 @@ private struct AssignmentScanPage:View {
     private func resolve(_ raw:String,cameraProof:Bool){
         guard let ep=model.endpoint else{return}
         choiceCode=nil;let scan=ep.classify(raw)
+        if cameraProof,case .carrier(let ref)=scan,let url=ep.carrierURL(ref),raw==url.absoluteString,
+           let job=PlacementPolicy.exactPendingClaim(model.onlinePoolEdits,origin:model.origin,serverID:model.verifiedServerID,carrierID:ref,spoolID:nil),let fill=job.operation.fillID{
+            onPool(PoolClaimInput(origin:model.origin,hc:ref,scannedURL:url,preferredSpoolID:fill));return
+        }
         if let id=PlacementPolicy.resolvedSpool(scan,stock:model.stock,carriers:model.carriers){onSpool(id);return}
         switch scan {
         case .carrier(let ref):
@@ -251,7 +270,7 @@ private struct NativePlacementPage:View {
     }}
     private func select(_ slot:Slot){
         guard let editor=model.openEditor(slot) else{message="Platz nicht sicher freigegeben.";return}
-        target=SlotEditorInput(slot:editor.slot,origin:editor.origin,revision:editor.revision,snapshotToken:editor.snapshotToken,preferredSpoolID:spoolID)
+        target=SlotEditorInput(slot:editor.slot,origin:editor.origin,serverID:editor.serverID,revision:editor.revision,snapshotToken:editor.snapshotToken,preferredSpoolID:spoolID)
     }
     private func slotConfirmation(_ t:SlotEditorInput)->some View {VStack(alignment:.leading,spacing:16){
         Text(t.slot.spoolID==nil ? "Rolle eingelegt?":"Rolle entnommen?").font(.largeTitle.bold())
@@ -314,23 +333,59 @@ private struct IntakeLabelPage:View {
     @State private var camera=false
     @State private var pending:String?
     @State private var note=""
+    @State private var checking=false
+    @State private var lastScanned:String?
+    private var hasRolePendingClaim:Bool {
+        model.onlinePoolEdits.contains(where:{$0.operation.action == .claimCarrier && $0.operation.fillID==spoolID})
+    }
     @Environment(\.dismiss) private var dismiss
     var body:some View {
         NavigationStack {
             VStack(alignment:.leading,spacing:18){
-                Text("Etikett / NFC").font(.largeTitle.bold())
+                Text("QR-Code fehlt oder ist noch nicht zugeordnet").font(.largeTitle.bold())
                 if let spool=model.stock.first(where:{$0.id==spoolID}){Text(spool.hl+" · "+spool.title).font(.headline)}
-                Text("Rolle ist bestätigt erfasst. Jetzt einen freien vorgedruckten HC-QR auf dieser Rolle scannen oder später etikettieren.")
-                Button("Freien HC-QR scannen"){pending=nil;camera=true}.buttonStyle(.borderedProminent).controlSize(.large).disabled(!model.eligiblePoolSpool(spoolID))
-                Button("Später etikettieren – Standort wählen",action:onSkip).buttonStyle(.bordered).controlSize(.large)
+                Text("Rolle ist erfasst. Wenn der vorgedruckte HC-QR schon auf der Rolle klebt, genau diesen scannen. Kein neuer Aufkleber nötig.")
+                if hasRolePendingClaim{Text("Zuordnung noch offen. Denselben aufgeklebten QR scannen, um genau den bisherigen Vorgang wieder zu prüfen.").foregroundStyle(.orange)}
+                Button("Vorhandenen QR-Code scannen"){pending=nil;camera=true}.buttonStyle(.borderedProminent).controlSize(.large).disabled(checking || model.busy || origin != model.origin)
+                if checking || model.busy{ProgressView("Serverstand wird geprüft")}
+                if let code=lastScanned,!checking,!note.isEmpty{Button("Diesen QR erneut prüfen"){resolve(code)}.buttonStyle(.bordered).disabled(model.busy)}
+                else if model.verifiedServerID==nil && !checking{Button("Serverstand prüfen"){Task{await model.refresh(allowReplay:false)}}.buttonStyle(.bordered).disabled(model.busy)}
+                Button("Ohne Etikett weiter – Standort wählen",action:onSkip).buttonStyle(.bordered).controlSize(.large).disabled(checking || hasRolePendingClaim)
                 if !note.isEmpty{Text(note).font(.caption)}
                 Spacer()
             }.padding(20).navigationTitle("Rolle erfassen").navigationBarTitleDisplayMode(.inline).toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){dismiss()}}}
         }.sheet(isPresented:$camera,onDismiss:{if let raw=pending{pending=nil;resolve(raw)}}){CodeScanner{raw in pending=raw;camera=false}}
+        .task{await model.refresh(allowReplay:false)}
+        .interactiveDismissDisabled(checking)
     }
     private func resolve(_ raw:String){
-        guard origin==model.origin,model.eligiblePoolSpool(spoolID),let ep=model.endpoint,case .carrier(let ref)=ep.classify(raw),
-              let row=model.carriers?.labelPool?.first(where:{$0.id==ref && $0.state=="reserved"}),let url=row.exactURL(ep),raw==url.absoluteString else{note="Kein freier exakter HC-QR dieses Servers. Bitte den vorgedruckten Etikettcode prüfen.";return}
-        onPool(PoolClaimInput(origin:origin,hc:ref,scannedURL:url,preferredSpoolID:spoolID))
+        guard !checking,origin==model.origin,let ep=model.endpoint,case .carrier(let ref)=ep.classify(raw),
+              let canonical=ep.carrierURL(ref),raw==canonical.absoluteString else{note="Kein exakter HC-QR dieses Servers. Vorhandenen Aufkleber prüfen.";return}
+        lastScanned=raw
+        guard let sid=model.verifiedServerID,!model.busy else{note="Serverstand fehlt. Diesen QR erneut prüfen; keinen neuen Aufkleber verwenden.";return}
+        checking=true;note=""
+        Task {
+            await model.refresh(allowReplay:false)
+            checking=false
+            guard origin==model.origin,model.verifiedServerID==sid,model.freshPhysical,let state=model.carriers else{
+                note="Serverstand nicht sicher lesbar. Derselbe QR bleibt erhalten.";return
+            }
+            if !model.onlinePoolEdits.isEmpty{
+                guard PlacementPolicy.exactPendingClaim(model.onlinePoolEdits,origin:origin,serverID:sid,carrierID:ref,spoolID:spoolID) != nil else{
+                    note="Ein anderer Etikettvorgang ist offen. Keine neue Zuordnung; denselben QR und dieselbe Rolle prüfen.";return
+                }
+                onPool(PoolClaimInput(origin:origin,hc:ref,scannedURL:canonical,preferredSpoolID:spoolID))
+                return
+            }
+            guard state.poolAvailable else{note="Etikettverwaltung derzeit nicht freigegeben. Keine Zuordnung gesendet.";return}
+            if let bound=state.carriers.first(where:{$0.id==ref}){
+                guard bound.currentFillID==spoolID,bound.label?.url==canonical.absoluteString else{note="Dieser QR gehört zu einer anderen Rolle. Nichts geändert; Aufkleber prüfen.";return}
+                onSkip();return
+            }
+            guard model.eligiblePoolSpool(spoolID),let row=state.labelPool?.first(where:{$0.id==ref && $0.state=="reserved"}),row.exactURL(ep)==canonical else{
+                note="Rolle oder QR derzeit nicht freigegeben. Keine Zuordnung gesendet; denselben QR prüfen.";return
+            }
+            onPool(PoolClaimInput(origin:origin,hc:ref,scannedURL:canonical,preferredSpoolID:spoolID))
+        }
     }
 }

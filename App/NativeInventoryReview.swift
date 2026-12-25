@@ -54,12 +54,24 @@ import Combine
     }}
     private func confirmation(_ row:InventoryReviewRow)->some View {VStack(alignment:.leading,spacing:12){
         if let s=model.stock.first(where:{$0.id==row.id}){Text(s.hl+" · "+s.title).font(.headline);MaterialColorSwatches(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name,spoolDesign:model.spoolDesign(for:s));Text(RollInfoPolicy.weightDescription(s)).font(.caption)}
-        if row.reviewStatus=="CONFIRMED"{Label("Bestehende Rolle bestÃ¤tigt",systemImage:"checkmark.circle.fill").font(.title2.bold()).foregroundStyle(.green);if let onConfirmedExisting{big("Mit dieser vorhandenen Rolle weiter"){guard model.reviewFresh,row.markerValid,!row.archived else{return};onConfirmedExisting(row.id)}}else{big("NÃ¤chste Rolle prÃ¼fen"){selectedID=nil;notice=""}}}
+        if row.reviewStatus=="CONFIRMED"{Label("Bestehende Rolle bestÃ¤tigt",systemImage:"checkmark.circle.fill").font(.title2.bold()).foregroundStyle(.green);if let onConfirmedExisting{big("Mit dieser vorhandenen Rolle weiter"){continueConfirmedExisting(row,onComplete:onConfirmedExisting)}}else{big("NÃ¤chste Rolle prÃ¼fen"){selectedID=nil;notice=""}}}
         else {Text("Ist genau diese vorhandene Rolle tatsächlich da?").font(.largeTitle.bold());Text("Die vorhandene HL-ID, Gewicht und Druckerzuordnung bleiben gleich.")
             big("Ja, diese vorhandene Rolle bestätigen"){sending=true;Task{await model.confirmReview(row,confirmed:true);sending=false}}.disabled(!model.reviewFresh || row.reviewStatus != "NEEDS_REVIEW" || sending)
             Button("Andere Rolle wählen"){selectedID=nil}.buttonStyle(.bordered)
         }
     }}
+    private func continueConfirmedExisting(_ row:InventoryReviewRow,onComplete:@escaping(Int)->Void){
+        guard !sending,!model.busy,origin==model.origin,let sid=model.verifiedServerID,row.markerValid,!row.archived else{notice="Serverstand noch nicht sicher. Bitte dieselbe Rolle prüfen.";return}
+        sending=true;notice=""
+        Task{
+            await model.refresh(allowReplay:false);sending=false
+            guard origin==model.origin,model.verifiedServerID==sid,model.reviewFresh,
+                  model.reviewState?.rows.contains(where:{$0.id==row.id && $0.rowIdentity==row.rowIdentity && !$0.archived && $0.markerValid && $0.reviewStatus=="CONFIRMED"})==true else{
+                notice="Bestätigte Rolle nicht exakt zurückgelesen. Bitte denselben Serverstand prüfen.";return
+            }
+            onComplete(row.id)
+        }
+    }
     private var recovery:some View {VStack(alignment:.leading,spacing:12){
         Text("Offener Prüfvorgang").font(.title2.bold())
         ForEach(model.onlineReviewEdits){job in Text(job.message ?? "Antwort nicht eindeutig").font(.caption)

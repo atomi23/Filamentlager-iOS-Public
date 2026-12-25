@@ -11,6 +11,32 @@ public enum PlacementPolicy {
         }
         guard let id=id,stock.contains(where:{$0.id==id && $0.archived != true}) else{return nil};return id
     }
+    public static func offerExistingLabel(state:CarrierState?,spoolID:Int)->Bool {
+        guard spoolID>0 else{return false}
+        guard let state else{return true} // Missing snapshot: show guided read-only check, never claim.
+        if state.carriers.contains(where:{$0.currentFillID==spoolID || $0.history?.contains(where:{$0.fillID==spoolID})==true}) ||
+           state.packs.contains(where:{$0.fillID==spoolID}){return false}
+        guard let rows=state.rows else{return true}
+        let matches=rows.filter{$0.id==spoolID}
+        guard !matches.isEmpty else{return true}
+        guard matches.count==1,let row=matches.first else{return false}
+        return row.eligible && row.nativeBambuTagged != true && row.carrierID==nil &&
+            row.localManualSlot==nil && row.manualBambuSlot==nil && row.packageForm != "refill" && row.carrierAssignBlocked != true
+    }
+    public static func exactPendingClaim(_ jobs:[PendingPool],origin:String,serverID:String?,carrierID:String,spoolID:Int?)->PendingPool? {
+        guard jobs.count==1,let job=jobs.first,job.origin==origin,sameServerBinding(expected:job.serverID,current:serverID),
+              job.operation.valid,job.operation.action == .claimCarrier,job.operation.carrierRef==carrierID,
+              let fill=job.operation.fillID,fill>0,(spoolID==nil || spoolID==fill) else{return nil}
+        return job
+    }
+    public static func sameServerBinding(expected:String?,current:String?)->Bool {
+        guard let expected,UUID(uuidString:expected) != nil else{return false}
+        return expected==current
+    }
+    public static func boundMatchesSelection(boundFillID:Int,preferredSpoolID:Int?,selectedSpoolID:Int?)->Bool {
+        boundFillID>0 && (preferredSpoolID==nil || preferredSpoolID==boundFillID) &&
+           (selectedSpoolID==nil || selectedSpoolID==boundFillID)
+    }
     public static func currentLocalSlot(state:SlotState,spoolID:Int)->Slot? {
         guard let row=state.rows?.first(where:{$0.id==spoolID}),row.eligible,row.manualBambuSlot==nil,let local=row.localManualSlot else{return nil}
         return state.slots.first(where:{$0.slot==local && $0.printerID==1 && $0.protected==false && $0.status=="LOCAL_CONFIRMED" && $0.spoolID==spoolID})

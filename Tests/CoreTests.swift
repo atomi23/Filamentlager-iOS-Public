@@ -1116,3 +1116,57 @@ extension CoreTests {
         XCTAssertEqual(try legacy.request(endpoint:endpoint).url?.path,"/mobile/api/v1/enroll")
     }
 }
+
+extension CoreTests {
+    func testExistingRoleLabelRoutingDoesNotDependOnTransientPoolState() throws {
+        let own:[String:Any]=["id":72,"hl_id":"HL-000072","archived":false,"rfid_protected":false,"possibly_device_location":false,"native_printer_id":NSNull(),"local_manual_slot":NSNull(),"package_form":"complete"]
+        func state(_ row:[String:Any])throws->CarrierState{
+            try JSONDecoder().decode(CarrierState.self,from:JSONSerialization.data(withJSONObject:["carriers":[],"packs":[],"errors":[],"rows":[row]]))
+        }
+        XCTAssertTrue(PlacementPolicy.offerExistingLabel(state:nil,spoolID:72))
+        let ready=try state(own)
+        XCTAssertFalse(ready.poolAvailable) // UI choice remains, mutation still needs live authority.
+        XCTAssertTrue(PlacementPolicy.offerExistingLabel(state:ready,spoolID:72))
+        var protected=own;protected["rfid_protected"]=true
+        XCTAssertFalse(PlacementPolicy.offerExistingLabel(state:try state(protected),spoolID:72))
+        var refill=own;refill["package_form"]="refill"
+        XCTAssertFalse(PlacementPolicy.offerExistingLabel(state:try state(refill),spoolID:72))
+        var assigned=own;assigned["local_manual_slot"]="T0"
+        XCTAssertFalse(PlacementPolicy.offerExistingLabel(state:try state(assigned),spoolID:72))
+    }
+    func testBoundSelectionAndServerBindingCannotSwitchIdentity() {
+        let sid="12345678-1234-1234-1234-123456789012"
+        let other="22345678-1234-1234-1234-123456789012"
+        XCTAssertTrue(PlacementPolicy.boundMatchesSelection(boundFillID:72,preferredSpoolID:72,selectedSpoolID:72))
+        XCTAssertFalse(PlacementPolicy.boundMatchesSelection(boundFillID:73,preferredSpoolID:72,selectedSpoolID:72))
+        XCTAssertFalse(PlacementPolicy.boundMatchesSelection(boundFillID:72,preferredSpoolID:nil,selectedSpoolID:73))
+        XCTAssertTrue(PlacementPolicy.sameServerBinding(expected:sid,current:sid))
+        XCTAssertFalse(PlacementPolicy.sameServerBinding(expected:sid,current:other))
+        XCTAssertFalse(PlacementPolicy.sameServerBinding(expected:nil,current:sid))
+        XCTAssertFalse(PlacementPolicy.sameServerBinding(expected:"invalid",current:"invalid"))
+    }
+    func testRefillPhysicalProofCannotTransferToAnotherGenerationOrServer() throws {
+        let sid="12345678-1234-1234-1234-123456789012", other="22345678-1234-1234-1234-123456789012"
+        let origin=endpoint.origin.absoluteString, hc="HC-ABCDEF0123456789"
+        let proof=try XCTUnwrap(RefillProofIdentity(origin:origin,serverID:sid,carrierID:hc,epoch:1,fillID:72))
+        XCTAssertEqual(Optional(proof),RefillProofIdentity(origin:origin,serverID:sid,carrierID:hc,epoch:1,fillID:72))
+        XCTAssertNotEqual(Optional(proof),RefillProofIdentity(origin:origin,serverID:sid,carrierID:hc,epoch:2,fillID:72))
+        XCTAssertNotEqual(Optional(proof),RefillProofIdentity(origin:origin,serverID:sid,carrierID:hc,epoch:1,fillID:73))
+        XCTAssertNotEqual(Optional(proof),RefillProofIdentity(origin:origin,serverID:other,carrierID:hc,epoch:1,fillID:72))
+        XCTAssertNil(RefillProofIdentity(origin:origin,serverID:nil,carrierID:hc,epoch:1,fillID:72))
+    }
+}
+
+extension CoreTests {
+    func testPendingClaimReentryMustBeSameOriginalOperationAndPhysicalPair() throws {
+        let sid="12345678-1234-1234-1234-123456789012", other="22345678-1234-1234-1234-123456789012"
+        let origin=endpoint.origin.absoluteString,hc="HC-ABCDEF0123456789"
+        let op=PoolOperation(operationID:"12345678-1234-1234-1234-123456789013",action:.claimCarrier,revision:7,snapshotToken:String(repeating:"a",count:64),carrierRef:hc,fillID:72,fillRef:"HL-000072")
+        let job=PendingPool(origin:origin,serverID:sid,operation:op,status:.uncertain,message:nil)
+        XCTAssertEqual(PlacementPolicy.exactPendingClaim([job],origin:origin,serverID:sid,carrierID:hc,spoolID:72)?.operation,op)
+        XCTAssertNil(PlacementPolicy.exactPendingClaim([job],origin:origin,serverID:sid,carrierID:hc,spoolID:73))
+        XCTAssertNil(PlacementPolicy.exactPendingClaim([job],origin:origin,serverID:other,carrierID:hc,spoolID:72))
+        XCTAssertNil(PlacementPolicy.exactPendingClaim([job],origin:origin,serverID:sid,carrierID:"HC-ABCDEF0123456788",spoolID:72))
+        XCTAssertNil(PlacementPolicy.exactPendingClaim([job,job],origin:origin,serverID:sid,carrierID:hc,spoolID:72))
+    }
+}

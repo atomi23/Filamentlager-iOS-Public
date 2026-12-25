@@ -175,7 +175,7 @@ struct NativeCarrierSetup:View {
             Text(scanStatus).font(.caption).foregroundStyle(.green)
             Toggle("Tag klebt dauerhaft auf genau dieser echten Rolle (nicht auf Außenfolie).",isOn:Binding(get:{attached},set:{attached=$0;scannedURL=nil;expectedScanURL=nil}))
             Button("Aufgeklebten NFC-Tag erneut lesen"){
-                if let url=pilotURL {nfc.cancel();scannedURL=nil;expectedScanURL=url;nfc.read()}
+                if let url=pilotURL {nfc.cancel();scannedURL=nil;expectedScanURL=url;nfc.read(requireURI:true)}
             }.buttonStyle(.borderless).disabled(!attached || pilotURL==nil || !NFCController.available || busy)
             Button("Aufgeklebten HC-QR mit Kamera prüfen"){
                 nfc.cancel();expectedScanURL=nil;scannedURL=nil;qrCamera=true
@@ -196,7 +196,7 @@ struct NativeCarrierSetup:View {
             ForEach((model.slots?.slots ?? []).filter{$0.printerID==1 && $0.spoolID==nil}){slot in
                 if let editor=model.openEditor(slot) {
                     Button(slot.display){
-                        guidedSlot=SlotEditorInput(slot:editor.slot,origin:editor.origin,revision:editor.revision,snapshotToken:editor.snapshotToken,preferredSpoolID:carrier.currentFillID)
+                        guidedSlot=SlotEditorInput(slot:editor.slot,origin:editor.origin,serverID:editor.serverID,revision:editor.revision,snapshotToken:editor.snapshotToken,preferredSpoolID:carrier.currentFillID)
                     }.buttonStyle(.borderless)
                 }
             }

@@ -184,3 +184,17 @@ public struct PendingRefill:Codable,Identifiable,Equatable {
     public var status:MobileQueueStatus
     public var message:String?
 }
+
+/// A physical confirmation applies to the scanned holder generation, not a later fill of the same HC.
+public struct RefillProofIdentity:Equatable {
+    public let origin:String
+    public let serverID:String
+    public let carrierID:String
+    public let epoch:Int
+    public let fillID:Int
+    public init?(origin:String,serverID:String?,carrierID:String,epoch:Int,fillID:Int) {
+        guard ServerEndpoint(origin) != nil,let serverID,UUID(uuidString:serverID) != nil,
+              ServerEndpoint.validCarrier(carrierID),epoch>0,fillID>0 else{return nil}
+        self.origin=origin;self.serverID=serverID;self.carrierID=carrierID;self.epoch=epoch;self.fillID=fillID
+    }
+}
