@@ -874,3 +874,40 @@ extension CoreTests {
         XCTAssertNil(LabelFacts.parse("Dichte: 1.27 g/cm\u{00B3}\nDensity: 1.25 g/cm3").density)
     }
 }
+
+extension CoreTests {
+    func testReadLifecycleRejectsOldForegroundAndNetworkEpochs() {
+        var life = InventoryReadLifecycle()
+        let initial = life.epoch
+        XCTAssertTrue(life.accepts(initial, cancelled: false))
+        XCTAssertFalse(life.setForeground(true))
+        XCTAssertEqual(life.epoch, initial)
+        XCTAssertTrue(life.setForeground(false))
+        XCTAssertFalse(life.canRead)
+        XCTAssertFalse(life.accepts(initial, cancelled: false))
+        XCTAssertTrue(life.setForeground(true))
+        XCTAssertTrue(life.canRead)
+        XCTAssertFalse(life.accepts(initial, cancelled: false))
+        let resumed = life.epoch
+        XCTAssertTrue(life.accepts(resumed, cancelled: false))
+        XCTAssertTrue(life.setNetworkReachable(false))
+        XCTAssertFalse(life.canRead)
+        XCTAssertTrue(life.setNetworkReachable(true))
+        XCTAssertFalse(life.accepts(resumed, cancelled: false))
+        let connected = life.epoch
+        XCTAssertTrue(life.accepts(connected, cancelled: false))
+        XCTAssertFalse(life.accepts(connected, cancelled: true))
+        XCTAssertFalse(life.setNetworkReachable(true))
+        XCTAssertEqual(life.epoch, connected)
+    }
+
+    func testReadLifecycleCancellationIsNotActualConnectivityFailure() {
+        XCTAssertTrue(InventoryReadLifecycle.isCancellation(CancellationError()))
+        XCTAssertTrue(InventoryReadLifecycle.isCancellation(URLError(.cancelled)))
+        XCTAssertTrue(InventoryReadLifecycle.isCancellation(NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled)))
+        XCTAssertFalse(InventoryReadLifecycle.isCancellation(URLError(.notConnectedToInternet)))
+        XCTAssertFalse(InventoryReadLifecycle.isCancellation(URLError(.timedOut)))
+        XCTAssertFalse(InventoryReadLifecycle.isCancellation(NSError(domain: "DifferentDomain", code: NSURLErrorCancelled)))
+    }
+}
+
