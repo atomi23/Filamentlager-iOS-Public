@@ -6,9 +6,9 @@ struct StockDetailInput:Identifiable {
     let spoolID:Int
 }
 private enum StockDetailAction:Identifiable {
-    case edit,placement,carrier,pack,qr(URL),nfc(URL),bambu(String),review,spoolDesign
+    case edit,placement,carrier,pack,refill(String),qr(URL),nfc(URL),bambu(String),review,spoolDesign
     var id:String {
-        switch self{case .edit:return "edit";case .placement:return "placement";case .carrier:return "carrier";case .pack:return "pack";case .qr:return "qr";case .nfc:return "nfc";case .bambu:return "bambu";case .review:return "review";case .spoolDesign:return "spool-design"}
+        switch self{case .edit:return "edit";case .placement:return "placement";case .carrier:return "carrier";case .pack:return "pack";case .refill:return "refill";case .qr:return "qr";case .nfc:return "nfc";case .bambu:return "bambu";case .review:return "review";case .spoolDesign:return "spool-design"}
     }
 }
 /// A stock tap only reads existing information. Changed data is handled by explicit contextual editors.
@@ -100,6 +100,12 @@ private enum StockDetailAction:Identifiable {
         actionButton("Spulendesign auswählen",icon:"paintpalette"){action = .spoolDesign}
         if canPlace {actionButton("Rolle zuweisen / umsetzen",icon:"arrow.left.arrow.right"){action = .placement}}
         if fresh,!protectedOriginal,model.canStartCarrier(spoolID:s.id){actionButton(model.carriers?.carriers.first(where:{$0.currentFillID==s.id})?.isPackagingFoil==true ? "Folie / dauerhaftes Etikett fortsetzen":"HC / NFC einrichten",icon:"qrcode"){action = .carrier}}
+        if fresh,model.freshPhysical,!protectedOriginal,s.remainingWeight==0,let carrier=activeCarrier {
+            actionButton("Leere Rolle / Träger nachfüllen",icon:"arrow.clockwise"){
+                guard model.freshPhysical,activeCarrier?.id==carrier.id,activeCarrier?.currentFillID==s.id else{return}
+                action = .refill(carrier.id)
+            }
+        }
         if let url=ownURL {
             actionButton("QR-Sticker nachdrucken",icon:"printer"){action = .qr(url)}
             actionButton("Eigenen NFC-Sticker erneuern",icon:"wave.3.right.circle"){action = .nfc(url)}.disabled(!NFCController.available)
@@ -119,6 +125,10 @@ private enum StockDetailAction:Identifiable {
             case .placement:NativeAssignmentWizard(model:model,nfc:nfc,input:AssignmentInput(origin:input.origin,intent:.placement,preferredSpoolID:s.id))
             case .carrier:NativeAssignmentWizard(model:model,nfc:nfc,input:AssignmentInput(origin:input.origin,intent:.placement,carrierSetup:CarrierSetupInput(origin:input.origin,spoolID:s.id)))
             case .pack:NativePackSetup(model:model,input:PackSetupInput(origin:input.origin,spoolID:s.id))
+            case .refill(let id):
+                if activeCarrier?.id==id,activeCarrier?.currentFillID==s.id{NativeRefillWorkflow(model:model,nfc:nfc,input:RefillSetupInput(origin:input.origin,carrierID:id))}
+                else{Text("Träger nicht mehr eindeutig; nichts geändert.")}
+
             case .qr(let url):DetailQRReprint(model:model,origin:input.origin,url:url)
             case .nfc(let url):DetailNFCWriter(model:model,nfc:nfc,origin:input.origin,url:url)
             case .bambu(let sid):NavigationStack {ScrollView{BambuAliasWizard(model:model,origin:input.origin,serverID:sid,spoolID:s.id,onDone:{action=nil}).padding(18)}.navigationTitle("Bambu-Rolle kennzeichnen").navigationBarTitleDisplayMode(.inline)}

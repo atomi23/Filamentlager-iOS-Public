@@ -11,12 +11,13 @@ final class NFCController: NSObject, ObservableObject, NFCNDEFReaderSessionDeleg
     private var writeURL:URL?
     private var ending=false
     private var rewriteMatching=false
-    func read(){start(nil)}
+    private var requireURIRead=false
+    func read(requireURI:Bool=false){start(nil,requireURI:requireURI)}
     func write(_ url:URL,rewriteOwnMatching:Bool=false){start(url,rewriteOwnMatching:rewriteOwnMatching)}
     func cancel(){session?.invalidate();session=nil;writeURL=nil;result=nil;verifiedWriteURL=nil}
-    private func start(_ url:URL?,rewriteOwnMatching:Bool=false){
+    private func start(_ url:URL?,rewriteOwnMatching:Bool=false,requireURI:Bool=false){
         guard Self.available, session==nil else {status="NFC nicht verfügbar oder bereits aktiv";return}
-        ending=false;result=nil;verifiedWriteURL=nil;writeURL=url;rewriteMatching=rewriteOwnMatching
+        ending=false;result=nil;verifiedWriteURL=nil;writeURL=url;rewriteMatching=rewriteOwnMatching;requireURIRead=requireURI
         let s=NFCNDEFReaderSession(delegate:self, queue:DispatchQueue.main,invalidateAfterFirstRead:false)
         s.alertMessage=url == nil ? "NFC-Aufkleber an das iPhone halten":"Eigenen leeren oder bereits richtig beschrifteten HC-Tag anhalten"
         session=s;s.begin()
@@ -70,11 +71,11 @@ final class NFCController: NSObject, ObservableObject, NFCNDEFReaderSessionDeleg
         receive(messages,session)
     }
     private func receive(_ messages:[NFCNDEFMessage],_ s:NFCNDEFReaderSession){
-        let texts=messages.flatMap{$0.records}.compactMap{record -> String? in
-            if let u=record.wellKnownTypeURIPayload(){return u.absoluteString}
-            return record.wellKnownTypeTextPayload().0
+        guard messages.count==1,let message=messages.first,message.records.count==1,let record=message.records.first else{
+            finish(s,"Kein eindeutiger einzelner NDEF-Inhalt");return
         }
-        guard texts.count==1,let text=texts.first else{finish(s,"Kein eindeutiger NDEF-Inhalt");return}
+        let text=record.wellKnownTypeURIPayload()?.absoluteString ?? (requireURIRead ? nil:record.wellKnownTypeTextPayload().0)
+        guard let text else{finish(s,"Kein unterstützter eindeutiger NDEF-Inhalt");return}
         result=text;finish(s,"NFC gelesen",ok:true)
     }
     func readerSession(_ s:NFCNDEFReaderSession,didDetect tags:[NFCNDEFTag]){

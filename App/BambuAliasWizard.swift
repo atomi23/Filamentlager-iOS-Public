@@ -71,7 +71,7 @@ import Combine
         case .readNFC:
             Text("Eigenen losen NFC nochmals lesen").font(.title2.bold())
             Text("Die Originalrolle weiterhin fernhalten. Nur derselbe neu beschriebene Tag darf am iPhone sein.")
-            big("NFC lesen"){nfc.cancel();awaitingRead=true;nfc.read()}.disabled(!ready || !verifiedQR || !NFCController.available)
+            big("NFC lesen"){nfc.cancel();awaitingRead=true;nfc.read(requireURI:true)}.disabled(!ready || !verifiedQR || !NFCController.available)
             Text(nfc.status).font(.caption)
             Button("Schreiben erneut prüfen"){nfc.cancel();awaitingRead=false;page = .ownNFC}.buttonStyle(.bordered)
         case .attach:

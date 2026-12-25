@@ -102,6 +102,8 @@ struct NativeRefillWorkflow:View {
     let input:RefillSetupInput
     @Environment(\.dismiss) private var dismiss
     @State private var carrierScan=""
+    @State private var carrierProof:RefillProofIdentity?
+    @State private var selectedPackFillID:Int?
     @State private var packScan=""
     @State private var manual=""
     @State private var status=""
@@ -114,9 +116,17 @@ struct NativeRefillWorkflow:View {
     @State private var completedFillID:Int?
     @State private var completedPackID:String?
     private var current:Carrier?{model.carriers?.carriers.first(where:{$0.id==input.carrierID})}
+    private var currentProofIdentity:RefillProofIdentity? {
+        guard input.origin==model.origin,let c=current else{return nil}
+        return RefillProofIdentity(origin:input.origin,serverID:model.verifiedServerID,carrierID:c.id,epoch:c.epoch,fillID:c.currentFillID)
+    }
+    private var proofCurrent:Bool {carrierProof != nil && carrierProof==currentProofIdentity}
+    private func clearPhysicalProof(){
+        carrierProof=nil;carrierScan="";packScan="";selectedPackFillID=nil;emptyReleased=false;physicallySwapped=false
+    }
     private var readyPack:RefillPack? {
-        guard let ep=model.endpoint,case .pack(let id) = ep.classify(packScan) else{return nil}
-        return model.carriers?.packs.first(where:{$0.id==id && $0.state=="ready"})
+        guard proofCurrent,let ep=model.endpoint,case .pack(let id) = ep.classify(packScan) else{return nil}
+        return model.carriers?.packs.first(where:{$0.id==id && $0.state=="ready" && $0.fillID==selectedPackFillID})
     }
     var body:some View {
         NavigationStack {
@@ -124,7 +134,7 @@ struct NativeRefillWorkflow:View {
                 if let c=current {
                     if let id=completedFillID,let ref=completedPackID,model.verifiedServerID != nil,model.onlineRefillEdits.isEmpty,c.currentFillID==id,model.carriers?.packs.contains(where:{$0.id==ref && $0.state=="consumed" && $0.consumedCarrier==c.id && $0.consumedEpoch==c.epoch})==true {
                         Section("Refill zentral bestätigt"){Text(c.id).font(.headline);if let s=model.stock.first(where:{$0.id==id}){Text(s.hl+" · "+s.title);Text(RollInfoPolicy.weightDescription(s))};Button("Fertig"){dismiss()}.buttonStyle(.borderedProminent)}
-                    }else if carrierScan.isEmpty {carrierDetails(c);scanSection(c)}
+                    }else if !proofCurrent || carrierScan.isEmpty {carrierDetails(c);scanSection(c)}
                     else if c.release?.matches(carrier:c) != true{releaseSection(c)}
                     else{swapSection(c)}
                 } else {Text("Träger auf diesem Server nicht verfügbar.")}
@@ -138,6 +148,9 @@ struct NativeRefillWorkflow:View {
         .sheet(isPresented:$camera){CodeScanner{code in accept(code,pack:scanPack);camera=false}}
         .onReceive(nfc.$result.compactMap{$0}){raw in
             guard awaitingHCNFC else{return};awaitingHCNFC=false;accept(raw,pack:false)
+        }
+        .onChange(of:currentProofIdentity){identity in
+            if let proof=carrierProof,proof != identity{clearPhysicalProof();status="Füllung oder Server geändert. Denselben Träger erneut lesen und physisch prüfen."}
         }
         .interactiveDismissDisabled(busy)
     }
@@ -155,7 +168,7 @@ struct NativeRefillWorkflow:View {
     }
     private func scanSection(_ c:Carrier)->some View {
         Section("1 · Trägeridentität prüfen"){
-            Button("HC-NFC lesen"){nfc.cancel();awaitingHCNFC=true;carrierScan="";emptyReleased=false;physicallySwapped=false;nfc.read()}.disabled(!NFCController.available || busy || !model.freshPhysical)
+            Button("HC-NFC lesen"){nfc.cancel();clearPhysicalProof();awaitingHCNFC=true;nfc.read(requireURI:true)}.disabled(!NFCController.available || busy || !model.freshPhysical)
             Button("HC-QR scannen"){awaitingHCNFC=false;nfc.cancel();scanPack=false;camera=true}.disabled(busy)
             TextField("Exakte HC-ID / QR-Text",text:$manual).textInputAutocapitalization(.never).autocorrectionDisabled()
             Button("Getippten HC-Code physisch abgleichen"){awaitingHCNFC=false;nfc.cancel();accept(manual,pack:false)}
@@ -168,8 +181,12 @@ struct NativeRefillWorkflow:View {
             Text("Der echte Bestand muss genau 0 g ausweisen. Bei unbekannter oder höherer Menge zuerst den Bestand sachgerecht prüfen; die App setzt nichts auf 0.").font(.caption)
             Toggle("Altes Filament ist leer; genau dieser HC-Träger ist aus dem Drucker entnommen.",isOn:$emptyReleased)
             Button("Entnahme des leeren Trägers bestätigen"){
-                busy=true;Task{await model.confirmRefillRelease(c,scan:carrierScan,confirmed:emptyReleased);busy=false;emptyReleased=false}
-            }.disabled(!emptyReleased || busy || input.origin != model.origin || !model.canReleaseForRefill(c,scan:carrierScan))
+                guard proofCurrent,emptyReleased,let proof=carrierProof else{return}
+                busy=true;Task{
+                    guard proof==currentProofIdentity,emptyReleased else{busy=false;clearPhysicalProof();return}
+                    await model.confirmRefillRelease(c,scan:carrierScan,confirmed:true);busy=false;emptyReleased=false
+                }
+            }.disabled(!proofCurrent || !emptyReleased || busy || input.origin != model.origin || !model.canReleaseForRefill(c,scan:carrierScan))
         }
     }
     private func swapSection(_ c:Carrier)->some View {
@@ -185,28 +202,31 @@ struct NativeRefillWorkflow:View {
                     Text(s.title);MaterialColorSwatches(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name,spoolDesign:model.spoolDesign(for:s))
                     Text(s.remainingWeight.map{String(format:"%.2f g", $0)} ?? "Gewicht unbekannt")
                 }
-                Button("Andere Packung prüfen"){packScan="";physicallySwapped=false}.buttonStyle(.borderless)
+                Button("Andere Packung prüfen"){packScan="";selectedPackFillID=nil;physicallySwapped=false}.buttonStyle(.borderless)
                 Toggle("Ich habe genau diese Nachfüllpackung auf genau diesen leeren HC-Träger montiert.",isOn:$physicallySwapped)
                 Button("Refill zentral übernehmen"){
+                    guard proofCurrent,physicallySwapped,let proof=carrierProof,selectedPackFillID==pack.fillID else{return}
                     busy=true;Task{
-                        await model.completeRefill(c,pack:pack,carrierScan:carrierScan,packScan:packScan,confirmed:physicallySwapped)
+                        guard proof==currentProofIdentity,physicallySwapped,selectedPackFillID==pack.fillID else{busy=false;clearPhysicalProof();return}
+                        await model.completeRefill(c,pack:pack,carrierScan:carrierScan,packScan:packScan,confirmed:true)
                         busy=false;physicallySwapped=false
                         if model.carriers?.carriers.first(where:{$0.id==c.id})?.currentFillID==pack.fillID{completedFillID=pack.fillID;completedPackID=pack.id;packScan="";carrierScan=""}
                     }
-                }.disabled(!physicallySwapped || busy || input.origin != model.origin || !model.canCompleteRefill(c,pack:pack,carrierScan:carrierScan,packScan:packScan))
+                }.disabled(!proofCurrent || !physicallySwapped || busy || input.origin != model.origin || !model.canCompleteRefill(c,pack:pack,carrierScan:carrierScan,packScan:packScan))
             }
         }
     }
     private func accept(_ raw:String,pack:Bool){
         guard let ep=model.endpoint,input.origin==model.origin else{return}
         if pack {
-            if case .pack(let id)=ep.classify(raw),let p=model.carriers?.packs.first(where:{$0.id==id && $0.state=="ready"}),RefillPolicy.packScanMatches(endpoint:ep,pack:p,raw:raw){
-                packScan=raw;status="Exakte, bereitstehende RP-Packung gelesen."
-            }else{packScan="";status="Keine passende RP-Packung. HC und RP nicht verwechseln."}
+            if proofCurrent,case .pack(let id)=ep.classify(raw),let p=model.carriers?.packs.first(where:{$0.id==id && $0.state=="ready"}),RefillPolicy.packScanMatches(endpoint:ep,pack:p,raw:raw){
+                packScan=raw;selectedPackFillID=p.fillID;status="Exakte, bereitstehende RP-Packung gelesen."
+            }else{packScan="";selectedPackFillID=nil;status="Keine passende RP-Packung oder Träger neu lesen."}
             physicallySwapped=false
         }else {
-            if let c=current,RefillPolicy.carrierScanMatches(endpoint:ep,carrier:c,raw:raw){carrierScan=raw;status="Exakter HC-Träger gelesen."}
-            else{carrierScan="";status="Fremder oder nicht passender HC/NFC-Code."}
+            clearPhysicalProof()
+            if let c=current,let proof=currentProofIdentity,model.freshPhysical,RefillPolicy.carrierScanMatches(endpoint:ep,carrier:c,raw:raw){carrierProof=proof;carrierScan=raw;status="Exakter HC-Träger mit aktueller Füllung gelesen."}
+            else{status="Fremder, nicht passender oder nicht frisch geprüfter HC/NFC-Code."}
             emptyReleased=false;physicallySwapped=false
         }
         manual=""

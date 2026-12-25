@@ -930,54 +930,58 @@ import UIKit
         if let data=try? JSONEncoder().encode(pendingByOrigin){UserDefaults.standard.set(data,forKey:"pendingCentralSlots")}
     }
     func openEditor(_ slot:Slot)->SlotEditorInput? {
-        guard !busy,!mutationBusy,!dataMutationBusy,pending==nil,onlineBambuManualEdits.isEmpty,onlineCarrierEdits.isEmpty,onlineRefillEdits.isEmpty,onlinePoolEdits.isEmpty,freshPhysical,let st=slots,st.canSave,
+        guard storageReady,let sid=verifiedServerID,PlacementPolicy.sameServerBinding(expected:sid,current:sid),!busy,!mutationBusy,!dataMutationBusy,pending==nil,onlineBambuManualEdits.isEmpty,onlineCarrierEdits.isEmpty,onlineRefillEdits.isEmpty,onlinePoolEdits.isEmpty,freshPhysical,let st=slots,st.canSave,
               let token=st.snapshotToken,slot.printerID==1,slot.protected==false else{return nil}
         guard slot.spoolID==nil || slot.status=="LOCAL_CONFIRMED" else{return nil}
-        return SlotEditorInput(slot:slot,origin:origin,revision:st.revision,snapshotToken:token)
+        return SlotEditorInput(slot:slot,origin:origin,serverID:sid,revision:st.revision,snapshotToken:token)
     }
     func saveSlot(input:SlotEditorInput,spoolID:Int,confirmed:Bool) async {
-        guard confirmed,(input.preferredSpoolID==nil || input.preferredSpoolID==spoolID),!busy,!mutationBusy,!dataMutationBusy,pending==nil,onlineBambuManualEdits.isEmpty,input.origin==origin,freshPhysical,
+        guard confirmed,storageReady,let sid=verifiedServerID,PlacementPolicy.sameServerBinding(expected:input.serverID,current:sid),(input.preferredSpoolID==nil || input.preferredSpoolID==spoolID),!busy,!mutationBusy,!dataMutationBusy,pending==nil,onlineBambuManualEdits.isEmpty,onlineCarrierEdits.isEmpty,onlineRefillEdits.isEmpty,onlinePoolEdits.isEmpty,input.origin==origin,freshPhysical,
               let state=slots,state.revision==input.revision,state.snapshotToken==input.snapshotToken,
               let row=state.rows?.first(where:{$0.id==spoolID}),
               let op=SlotOperation.make(state:state,reference:row.reference,spoolID:spoolID,slot:input.slot.slot,action:input.slot.spoolID==nil ? .assign:.release) else{
             mutationStatus="Zuordnung nicht mehr eindeutig. Aktualisieren und erneut prüfen.";return
         }
-        let job=PendingSlot(origin:origin,spoolID:spoolID,operation:op)
+        let job=PendingSlot(origin:origin,serverID:sid,spoolID:spoolID,operation:op)
         persistPending(job,host:origin)
         await submitPending(job)
     }
     func retryPending() async {
-        guard !busy,!mutationBusy,!dataMutationBusy,onlineCarrierEdits.isEmpty,onlineRefillEdits.isEmpty,freshPhysical,let job=pending,job.origin==origin else{return}
+        guard !busy,!mutationBusy,!dataMutationBusy,storageReady,onlineBambuManualEdits.isEmpty,onlineCarrierEdits.isEmpty,onlineRefillEdits.isEmpty,onlinePoolEdits.isEmpty,freshPhysical,let job=pending,job.origin==origin else{return}
+        guard PlacementPolicy.sameServerBinding(expected:job.serverID,current:verifiedServerID) else{mutationStatus="Offener alter Vorgang ohne eindeutige Serverbindung. Keine Wiederholung; Bestand nur lesend prüfen.";return}
         await submitPending(job)
     }
     private func submitPending(_ job:PendingSlot) async {
-        guard !mutationBusy,!dataMutationBusy,job.origin==origin,let ep=endpoint,ep.origin.absoluteString==job.origin else{return}
+        guard storageReady,foreground,!mutationBusy,!dataMutationBusy,onlineBambuManualEdits.isEmpty,onlineCarrierEdits.isEmpty,onlineRefillEdits.isEmpty,onlinePoolEdits.isEmpty,job.origin==origin,PlacementPolicy.sameServerBinding(expected:job.serverID,current:verifiedServerID),let ep=endpoint,ep.origin.absoluteString==job.origin else{return}
         let g=generation
         mutationBusy=true;mutationStatus="Zentrale Zuordnung wird gespeichert …"
+        defer{if generation==g{mutationBusy=false}}
         do {
             let receipt=try await LANClient(ep).saveCentral(job.operation)
-            guard generation==g else{return}
+            guard generation==g,origin==job.origin,PlacementPolicy.sameServerBinding(expected:job.serverID,current:verifiedServerID) else{return}
             if receipt.status=="HOLD" {
                 persistPending(nil,host:job.origin)
-                await refresh()
+                await refresh(allowReplay:false)
+                guard generation==g,origin==job.origin,PlacementPolicy.sameServerBinding(expected:job.serverID,current:verifiedServerID) else{return}
                 mutationStatus="Nicht gespeichert: "+(receipt.reason ?? "Server hat die Zuordnung abgelehnt.")
             } else if receipt.matches(job.operation,expectedSpool:job.spoolID) {
-                await refresh()
-                if let state=slots,lastSync != nil,job.operation.readback(state,expectedSpool:job.spoolID) {
+                await refresh(allowReplay:false)
+                if generation==g,origin==job.origin,PlacementPolicy.sameServerBinding(expected:job.serverID,current:verifiedServerID),let state=slots,freshPhysical,job.operation.readback(state,expectedSpool:job.spoolID) {
                     persistPending(nil,host:job.origin)
                     mutationStatus="Zentral gespeichert und geprüft. "+state.writerDisplay.text+" · Druckerlaufzeit ungeprüft · Verbrauch AUS."
                 } else {
                     mutationStatus="Server hat den Vorgang bestätigt, aber der aktuelle Bestand ist nicht eindeutig. Bitte denselben Vorgang nach Aktualisierung prüfen."
                 }
             } else {
-                await refresh()
+                await refresh(allowReplay:false)
+                guard generation==g,origin==job.origin,PlacementPolicy.sameServerBinding(expected:job.serverID,current:verifiedServerID) else{return}
                 mutationStatus="Unklare Serverantwort. Bestand prüfen; keine neue Zuordnung senden."
             }
         } catch {
-            await refresh()
+            await refresh(allowReplay:false)
+            guard generation==g,origin==job.origin,PlacementPolicy.sameServerBinding(expected:job.serverID,current:verifiedServerID) else{return}
             mutationStatus="Antwort unklar: "+error.localizedDescription+". Bestand prüfen; Wiederholung verwendet exakt dieselbe Vorgangs-ID."
         }
-        if generation==g {mutationBusy=false}
     }
 
 
@@ -1177,6 +1181,7 @@ import UIKit
 
 struct PendingSlot:Codable {
     let origin:String
+    let serverID:String?
     let spoolID:Int
     let operation:SlotOperation
 }
@@ -1184,10 +1189,11 @@ struct SlotEditorInput:Identifiable {
     let id=UUID()
     let slot:Slot
     let origin:String
+    let serverID:String?
     let revision:Int
     let snapshotToken:String
     let preferredSpoolID:Int?
-    init(slot:Slot,origin:String,revision:Int,snapshotToken:String,preferredSpoolID:Int?=nil){self.slot=slot;self.origin=origin;self.revision=revision;self.snapshotToken=snapshotToken;self.preferredSpoolID=preferredSpoolID}
+    init(slot:Slot,origin:String,serverID:String?,revision:Int,snapshotToken:String,preferredSpoolID:Int?=nil){self.slot=slot;self.origin=origin;self.serverID=serverID;self.revision=revision;self.snapshotToken=snapshotToken;self.preferredSpoolID=preferredSpoolID}
 }
 
 struct MainView: View {

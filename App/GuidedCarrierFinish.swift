@@ -110,13 +110,13 @@ import Combine
             Text(temporaryMode ? "Etikett auf Folie prüfen":"Aufgeklebtes Etikett prüfen").font(.largeTitle.bold())
             Text(packaged && !temporaryMode ? "Scanne zuerst den dauerhaft angebrachten HC-QR. Danach kannst du denselben NFC separat prüfen.":"Scanne jetzt den tatsächlich angebrachten HC-QR oder lies dessen NFC. Nur exakt diese HC-ID gilt.")
             big("QR mit Kamera prüfen"){nfc.cancel();awaitingRead=false;proof=nil;expected=url;cameraResult=nil;camera=true}.disabled(url==nil || !allowedTagRead)
-            if !packaged || temporaryMode{Button("NFC erneut lesen"){nfc.cancel();proof=nil;expected=url;awaitingRead=true;nfc.read()}.buttonStyle(.bordered).disabled(url==nil || !allowedTagRead || !NFCController.available)}
+            if !packaged || temporaryMode{Button("NFC erneut lesen"){nfc.cancel();proof=nil;expected=url;awaitingRead=true;nfc.read(requireURI:true)}.buttonStyle(.bordered).disabled(url==nil || !allowedTagRead || !NFCController.available)}
             Button("NFC erneut schreiben"){page = .write}.buttonStyle(.bordered)
             Text(nfc.status).font(.caption)
         case .nfcVerify:
             Text("Dauerhaften NFC prüfen?").font(.largeTitle.bold())
             Text("Der auf der Rolle angebrachte QR wurde exakt gelesen. Wenn ein NFC vorhanden ist, lies jetzt denselben NFC am endgültigen Ort. QR allein bleibt möglich.")
-            big("NFC am endgültigen Ort lesen"){nfc.cancel();expected=url;awaitingRead=true;nfc.read()}.disabled(url==nil || !attached || !NFCController.available)
+            big("NFC am endgültigen Ort lesen"){nfc.cancel();expected=url;awaitingRead=true;nfc.read(requireURI:true)}.disabled(url==nil || !attached || !NFCController.available)
             Text(nfc.status).font(.caption)
             Button("Nur QR, ohne NFC bestätigen"){nfc.cancel();awaitingRead=false;nfcProof=nil;proof=qrProof;page = .activate}.buttonStyle(.bordered).disabled(qrProof==nil)
         case .packagingDone:
