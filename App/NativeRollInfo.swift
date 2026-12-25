@@ -52,7 +52,7 @@ import Combine
     @ViewBuilder private func details(_ value:RollInfoIdentity)->some View {
         switch value {
         case .spool(let id):roll(id,label:nil)
-        case .carrier(let ref,let id,let active):roll(id,label:ref+" · "+(active ? "Aktiv":"Noch nicht aktiviert"))
+        case .carrier(let ref,let id,let active):roll(id,label:ref+" · "+(model.carriers?.carriers.first(where:{$0.id==ref})?.attachmentText ?? (active ? "Aktiv":"Noch nicht aktiviert")))
         case .freeCarrier(let ref):Text("Freier HC-Aufkleber").font(.largeTitle.bold());Text(ref).font(.headline.monospaced());Text("Noch keiner Rolle zugeordnet.")
         case .pack(let ref,let id,let consumed):roll(id,label:ref+" · "+(consumed ? "Refill bereits übernommen":"Refill-Packung bereit"))
         case .unknown:Text("Nicht eindeutig erkannt").font(.title2.bold());Text("Keine eindeutige physische Rolle oder kein bekanntes Etikett auf diesem Server. Ein Artikelbarcode allein bezeichnet keine einzelne Rolle.")
@@ -70,7 +70,7 @@ import Combine
             Text(RollInfoPolicy.weightDescription(s)).font(.headline)
             location(s)
             if let label=label {Text(label).font(.caption.monospaced())}
-            else if let c=model.carriers?.carriers.first(where:{$0.currentFillID==id}),let ep=model.endpoint,let link=ep.carrierURL(c.id),RollInfoPolicy.resolve(link.absoluteString,endpoint:ep,stock:model.stock,carriers:model.carriers) == .carrier(c.id,id,c.active) {Text(c.id+" · "+(c.active ? "Aktiv":"Noch nicht aktiviert")).font(.caption.monospaced())}
+            else if let c=model.carriers?.carriers.first(where:{$0.currentFillID==id}),let ep=model.endpoint,let link=ep.carrierURL(c.id),RollInfoPolicy.resolve(link.absoluteString,endpoint:ep,stock:model.stock,carriers:model.carriers) == .carrier(c.id,id,c.active) {Text(c.id+" · "+c.attachmentText).font(.caption.monospaced())}
             else{Text("Kein bekannter HC-Träger").font(.caption)}
             if let row=model.slots?.rows?.first(where:{$0.id==id}),row.rfidProtected || row.nativeBambuTagged==true {Label("Geschützter Original-RFID · nur Anzeige",systemImage:"lock.fill").font(.caption)
                 if originalLabel(id) != nil {Button("Bambu-Rolle kennzeichnen"){openOriginal(id)}.buttonStyle(.bordered)}

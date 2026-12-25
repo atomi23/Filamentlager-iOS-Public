@@ -164,6 +164,7 @@ private struct NativePlacementPage:View {
     private var hasReportedPlacement:Bool{model.slots?.slots.contains(where:{$0.spoolID==spoolID})==true || row?.manualBambuSlot != nil || model.currentBambuManual(spoolID) != nil}
     private var current:Slot?{guard let state=model.slots else{return nil};return PlacementPolicy.currentLocalSlot(state:state,spoolID:spoolID)}
     private var targets:[Slot]{guard fresh,let state=model.slots else{return []};return PlacementPolicy.eligibleTargets(state:state,spoolID:spoolID)}
+    private var shelfAllowed:Bool{fresh && PlacementPolicy.shelfAllowed(row:row,mobile:model.mobileRow(spoolID),reportedPlacement:hasReportedPlacement,pending:model.queuedEdits.contains(where:{$0.operation.spoolID==spoolID}) || model.onlineCarrierEdits.contains(where:{$0.operation.fillID==spoolID}))}
     private var shelfChoices:[String]{Array(Set(["Regal","Lager"]+model.stock.compactMap(\.location))).filter(PlacementPolicy.ordinaryShelf).sorted()}
     private var locationVerified:Bool {
         guard fresh else{return false}
@@ -190,7 +191,7 @@ private struct NativePlacementPage:View {
     }
     private var identity:some View {VStack(alignment:.leading,spacing:5){
         if let s=spool{Text(s.hl+" · "+s.title).font(.headline);MaterialColorSwatches(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name)}
-        if let c=model.carriers?.carriers.first(where:{$0.currentFillID==spoolID}){Text(c.id).font(.caption.monospaced())}
+        if let c=model.carriers?.carriers.first(where:{$0.currentFillID==spoolID}){Text(c.id+" · "+c.attachmentText).font(.caption.monospaced())}
     }}
     private func big(_ title:String,action:@escaping()->Void)->some View {Button(action:action){Text(title).frame(maxWidth:.infinity,minHeight:44)}.buttonStyle(.borderedProminent).controlSize(.large)}
     private var destinationPage:some View {VStack(alignment:.leading,spacing:12){
@@ -211,7 +212,9 @@ private struct NativePlacementPage:View {
         }else{
             ForEach(targets){slot in big(slot.display){select(slot)}}
             if targets.isEmpty{Text("Kein sicher freier WonderMaker-Kopf.").font(.caption)}
-            big("Regal / Lager"){shelf=spool?.location ?? "";showShelf=true}.disabled(!fresh || model.mobileRow(spoolID)?.allows(.location) != true || row?.eligible != true)
+            big("Regal / Lager"){shelf=spool?.location ?? "";showShelf=true}.disabled(!shelfAllowed)
+            if model.carriers?.carriers.contains(where:{$0.currentFillID==spoolID && !$0.active})==true{Text("Regal/Lager ist unabhängig von der Aktivierung. Druckerplätze erst mit bestätigt dauerhaft angebrachtem Etikett.").font(.caption)}
+            if !shelfAllowed{Text("Lagerort nicht freigegeben oder Serverstand offen. Bitte aktualisieren, kein unbestätigter Standort wird geschrieben.").font(.caption).foregroundStyle(.secondary)}
         }
         Button("Bambu AMS / externe Zufuhr"){showReadOnly=true}.buttonStyle(.bordered)
         Button("Andere Rolle scannen",action:onRescan).buttonStyle(.bordered)
@@ -237,11 +240,11 @@ private struct NativePlacementPage:View {
         Menu("Lagerort auswählen"){ForEach(shelfChoices,id:\.self){value in Button(value){shelf=value;shelfConfirmed=false}}}.buttonStyle(.bordered)
         TextField("Lagerort",text:$shelf).textFieldStyle(.roundedBorder).onChange(of:shelf){_ in shelfConfirmed=false}
         big("Weiter"){shelfConfirmed=true}.disabled(!PlacementPolicy.ordinaryShelf(shelf))}
-        else {Text("Liegt die Rolle tatsächlich hier?").font(.largeTitle.bold());Text(shelf).font(.headline);big("Ja, Lagerort speichern"){if let mobile=model.mobileRow(spoolID){saveShelf(mobile)}}.disabled(!fresh || !PlacementPolicy.ordinaryShelf(shelf))}
+        else {Text("Liegt die Rolle tatsächlich hier?").font(.largeTitle.bold());Text(shelf).font(.headline);big("Ja, Lagerort speichern"){if let mobile=model.mobileRow(spoolID){saveShelf(mobile)}}.disabled(!shelfAllowed || !PlacementPolicy.ordinaryShelf(shelf))}
         Button("Zurück"){if shelfConfirmed{shelfConfirmed=false}else{showShelf=false}}.buttonStyle(.bordered).disabled(saving)
     }}
     private func saveShelf(_ mobile:MobileRow){
-        guard fresh,shelfConfirmed,PlacementPolicy.ordinaryShelf(shelf),let spool=spool,model.mobileRow(spoolID)==mobile,current==nil,!hasReportedPlacement,row?.eligible==true else{return}
+        guard shelfAllowed,shelfConfirmed,PlacementPolicy.ordinaryShelf(shelf),let spool=spool,model.mobileRow(spoolID)==mobile,mobile.allows(.location),current==nil,!hasReportedPlacement,row?.eligible==true else{return}
         let value=shelf
         if mobile.fields.location==value && spool.location==value{desiredShelf=value;return}
         saving=true;let input=model.editInput(spool),fields=MobileFields(location:value,comment:mobile.fields.comment,lotNumber:mobile.fields.lotNumber)

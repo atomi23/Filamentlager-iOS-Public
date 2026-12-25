@@ -21,6 +21,11 @@ public enum PlacementPolicy {
             slot.printerID==1 && slot.spoolID==nil && slot.protected==false && SlotOperation.make(state:state,reference:row.reference,spoolID:spoolID,slot:slot.slot,action:.assign) != nil
         }
     }
+    public static func shelfAllowed(row:SlotRow?,mobile:MobileRow?,reportedPlacement:Bool,pending:Bool)->Bool {
+        guard !reportedPlacement,!pending,let row=row,row.eligible,row.localManualSlot==nil,row.manualBambuSlot==nil,let mobile=mobile,mobile.spoolID==row.id,mobile.allows(.location) else{return false}
+        // Current HC may be inactive (foil) or active; the server's field-specific CAS grants only storage.
+        return true
+    }
     public static func ordinaryShelf(_ value:String)->Bool {
         let trimmed=value.trimmingCharacters(in:.whitespacesAndNewlines)
         return !trimmed.isEmpty && trimmed==value && MobileEditOperation.validValue(value,field:.location) && !value.localizedCaseInsensitiveContains("Externe Zufuhr") && !value.localizedCaseInsensitiveContains("External") && !["A1","A2","A3","A4"].contains(value.uppercased())

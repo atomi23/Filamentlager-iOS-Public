@@ -28,20 +28,28 @@ private enum StockDetailAction:Identifiable {
     private var canPlace:Bool{guard fresh,!protectedOriginal,let row=row else{return false};return row.eligible || row.localManualSlot != nil || row.manualBambuSlot != nil}
     private var originalAlias:BatchLabel?{guard fresh,let ep=model.endpoint else{return nil};return BambuAliasPolicy.label(endpoint:ep,stock:model.stock,state:model.slots,spoolID:input.spoolID,fresh:model.freshPhysical,reviewConfirmed:model.reviewFresh && model.reviewState?.confirmedIDs.contains(input.spoolID)==true)}
     private var reviewRow:InventoryReviewRow?{model.reviewState?.rows.first(where:{$0.id==input.spoolID && !$0.archived})}
+    @State private var labelEvidence:ProductLabelEvidence?
+    private func refreshLabelEvidence() async {labelEvidence=await model.readLabelEvidence(spoolID:input.spoolID)?.evidence}
+    private var evidenceSection:some View{VStack(alignment:.leading,spacing:4){
+        Text("Etikettwerte · kein Druckprofil").font(.headline)
+        if let evidence=labelEvidence{ForEach(evidence.lines,id:\.self){Text($0).font(.caption)}}
+        else{Text("Keine bestätigten Etikettwerte geladen.").font(.caption).foregroundStyle(.secondary)}
+        if let pending=model.onlineLabelEvidence.first(where:{$0.spoolID==input.spoolID}){Text(pending.conflict ? "Abweichende Etikettwerte – lokal aufbewahrt, nichts überschrieben.":"Etikettwerte lokal gesichert, noch nicht serverbestätigt.").font(.caption).foregroundStyle(.orange);if !pending.conflict{Button("Etikettwerte abgleichen"){Task{await model.retryLabelEvidence(pending.id);await refreshLabelEvidence()}}.buttonStyle(.bordered)}}
+    }}
     var body:some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment:.leading,spacing:14){
-                    if let s=spool{identity(s);location(s);labelStatus(s);actions(s)}
+                    if let s=spool{identity(s);location(s);labelStatus(s);evidenceSection;actions(s)}
                     else{Label("Rolle nicht im geladenen Bestand",systemImage:"exclamationmark.triangle").font(.headline)}
                     if !model.freshPhysical{Text(model.cachedAt.map{"Offline / letzter gespeicherter Stand: "+$0.formatted()} ?? "Noch kein bestätigter Serverbestand").font(.caption).foregroundStyle(.orange)}
                     if model.busy{ProgressView("Bestand wird gelesen …")}
                     if !model.mobileStatus.isEmpty{Text(model.mobileStatus).font(.caption)}
-                    Button("Serverstand aktualisieren"){Task{await model.refresh(allowReplay:false)}}.buttonStyle(.bordered).disabled(model.busy || input.origin != model.origin)
+                    Button("Serverstand aktualisieren"){Task{await model.refresh(allowReplay:false);await refreshLabelEvidence()}}.buttonStyle(.bordered).disabled(model.busy || input.origin != model.origin)
                 }.padding(18).frame(maxWidth:.infinity,alignment:.leading)
             }.navigationTitle("Rollendetails").navigationBarTitleDisplayMode(.inline).toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){nfc.cancel();dismiss()}}}
         }.sheet(item:$action,onDismiss:{nfc.cancel();Task{await model.refresh(allowReplay:false)}}){value in actionContent(value)}
-        .task{await model.refresh(allowReplay:false)}.onDisappear{nfc.cancel()}
+        .task{await model.refresh(allowReplay:false);await refreshLabelEvidence()}.onDisappear{nfc.cancel()}
     }
     private func identity(_ s:Spool)->some View {VStack(alignment:.leading,spacing:9){
         HStack(alignment:.center,spacing:12){SpoolGlyph(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name).scaleEffect(1.3).frame(width:52,height:52);VStack(alignment:.leading,spacing:4){Text(s.filament?.name ?? "Produkt unbekannt").font(.title2.bold());Text(s.hl).font(.headline.monospaced());Text(s.filament?.vendor?.name ?? "Hersteller unbekannt").font(.caption).foregroundStyle(.secondary)}}
@@ -73,7 +81,7 @@ private enum StockDetailAction:Identifiable {
     private func labelStatus(_ s:Spool)->some View {VStack(alignment:.leading,spacing:6){
         Text("QR & NFC").font(.headline)
         let holders=(model.carriers?.carriers ?? []).filter{$0.currentFillID==s.id}
-        if holders.count==1,let c=holders.first,let ep=model.endpoint,let link=ep.carrierURL(c.id),RollInfoPolicy.resolve(link.absoluteString,endpoint:ep,stock:model.stock,carriers:model.carriers) == .carrier(c.id,s.id,c.active){Text(c.id).font(.caption.monospaced());Text(c.active ? "Permanenter HC-Träger aktiv":"HC ausgegeben, noch nicht aktiviert").font(.caption);Text("QR und NFC zeigen auf denselben HC-Träger; physischer Sticker nicht automatisch geprüft.").font(.caption).foregroundStyle(.secondary)}
+        if holders.count==1,let c=holders.first,let ep=model.endpoint,let link=ep.carrierURL(c.id),RollInfoPolicy.resolve(link.absoluteString,endpoint:ep,stock:model.stock,carriers:model.carriers) == .carrier(c.id,s.id,c.active){Text(c.id).font(.caption.monospaced());Text(c.attachmentText).font(.caption);Text("QR und NFC zeigen auf denselben HC-Träger; physischer Sticker nicht automatisch geprüft.").font(.caption).foregroundStyle(.secondary)}
         else if let pack=model.carriers?.packs.first(where:{$0.fillID==s.id && $0.state=="ready"}),let ep=model.endpoint,let link=ep.packURL(pack.id),RollInfoPolicy.resolve(link.absoluteString,endpoint:ep,stock:model.stock,carriers:model.carriers) == .pack(pack.id,s.id,false){Text(pack.id).font(.caption.monospaced());Text("Refill-Packung bereit · nur QR").font(.caption)}
         else if protectedOriginal{Text("Original-RFID bleibt geschützt. Eigener HL-QR/NFC nur als separate lokale Kennzeichnung.").font(.caption)}
         else{Text("Kein eindeutiger HC-/RP-Träger registriert.").font(.caption)}
@@ -82,7 +90,7 @@ private enum StockDetailAction:Identifiable {
         Text("Aktionen").font(.headline)
         if canEdit {actionButton("Daten bearbeiten",icon:"pencil"){action = .edit}}
         if canPlace {actionButton("Rolle zuweisen / umsetzen",icon:"arrow.left.arrow.right"){action = .placement}}
-        if fresh,!protectedOriginal,model.canStartCarrier(spoolID:s.id){actionButton("HC / NFC einrichten",icon:"qrcode"){action = .carrier}}
+        if fresh,!protectedOriginal,model.canStartCarrier(spoolID:s.id){actionButton(model.carriers?.carriers.first(where:{$0.currentFillID==s.id})?.isPackagingFoil==true ? "Folie / dauerhaftes Etikett fortsetzen":"HC / NFC einrichten",icon:"qrcode"){action = .carrier}}
         if let url=ownURL {
             actionButton("QR-Sticker nachdrucken",icon:"printer"){action = .qr(url)}
             actionButton("Eigenen NFC-Sticker erneuern",icon:"wave.3.right.circle"){action = .nfc(url)}.disabled(!NFCController.available)

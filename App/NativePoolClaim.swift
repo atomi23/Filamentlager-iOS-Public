@@ -82,9 +82,9 @@ struct NativePoolClaim:View {
         Task {
             defer{readingPhoto=false}
             do{
-                let text=try await LabelOCR.read(data)
+                let result=try await LabelOCR.recognize(data)
                 guard input.origin==model.origin else{return}
-                let facts=LabelFacts.parse(text);var draft=model.makeEnrollmentDraft(facts:facts);draft.form = .spool
+                var draft=model.makeEnrollmentDraft(facts:result.facts);draft.form = .spool
                 photoStatus="Etikett erkannt. Passendes Produkt wählen oder neues Produkt mit bestätigten Daten erfassen."
                 openEnrollment(draft,photoAlreadyCaptured:true)
             }catch{photoStatus="Etikett konnte nicht gelesen werden. Nochmals fotografieren oder bekannte Rolle auswählen."}
@@ -124,7 +124,7 @@ struct NativePoolClaim:View {
     private func boundSection(_ carrier:Carrier)->some View {
         Section("Zugeordnete Rolle"){
             if let spool=model.stock.first(where:{$0.id==carrier.currentFillID}){Text(spool.hl+" · "+spool.title).font(.headline)}
-            Text(carrier.active ? "Aktiv":"Noch inaktiv")
+            Text(carrier.attachmentText)
             Button("Nächster Schritt: aufkleben / NFC / aktivieren"){
                 let next=CarrierSetupInput(origin:input.origin,spoolID:carrier.currentFillID)
                 if let onContinueCarrier=onContinueCarrier{onContinueCarrier(next)}else{setup=next}

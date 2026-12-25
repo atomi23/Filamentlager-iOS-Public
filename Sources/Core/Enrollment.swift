@@ -126,10 +126,10 @@ public struct EnrollmentDraftColor:Codable,Equatable,Identifiable {
     public let exactHex:Bool
     public static let swatches:[EnrollmentDraftColor]=[
         .init(name:"Rot",hex:"D32F2F",exactHex:false),.init(name:"Orange",hex:"F57C00",exactHex:false),
-        .init(name:"Gelb",hex:"FBC02D",exactHex:false),.init(name:"Grün",hex:"388E3C",exactHex:false),
+        .init(name:"Gelb",hex:"FBC02D",exactHex:false),.init(name:"GrÃ¼n",hex:"388E3C",exactHex:false),
         .init(name:"Blau",hex:"1976D2",exactHex:false),.init(name:"Violett",hex:"7B1FA2",exactHex:false),
         .init(name:"Rosa",hex:"E91E63",exactHex:false),.init(name:"Schwarz",hex:"000000",exactHex:false),
-        .init(name:"Weiß",hex:"FFFFFF",exactHex:false),.init(name:"Grau",hex:"808080",exactHex:false),
+        .init(name:"WeiÃŸ",hex:"FFFFFF",exactHex:false),.init(name:"Grau",hex:"808080",exactHex:false),
         .init(name:"Braun",hex:"795548",exactHex:false),.init(name:"Beige",hex:"D7C2A3",exactHex:false)
     ]
     public static func custom(name:String,hex:String,exact:Bool)->EnrollmentDraftColor? {
@@ -171,6 +171,9 @@ public struct EnrollmentDraft:Codable,Equatable {
     public var remainingText:String?
     public var remainingProvenance:RemainingProvenance?
     public var confirmedRemaining:Bool?
+    public var labelFacts:LabelFacts?
+    public var confirmedLabelEvidence:Bool?
+    public var catalogDensityHint:Double?
     public init(origin:String,serverID:String?,code:String="",name:String="",material:String="",labelNet:String="",serial:String="",location:String="",form:EnrollmentForm?=nil,productID:Int?=nil,vendor:String?=nil,color:EnrollmentDraftColor?=nil,diameterText:String?=nil,densityText:String?=nil){
         self.draftID=UUID();self.origin=origin;self.serverID=serverID;self.code=code;self.name=name;self.material=material;self.labelNet=labelNet;self.serial=serial;self.location=location;self.form=form;self.productID=productID;self.vendor=vendor;self.color=color;self.diameterText=diameterText;self.densityText=densityText
     }
@@ -180,6 +183,45 @@ public extension EnrollmentDraft {
     private func nonblank(_ value:String?)->Bool {!(value ?? "").trimmingCharacters(in:.whitespacesAndNewlines).isEmpty}
     private func positive(_ value:String?)->Bool {
         guard let value=value,let number=Double(value.replacingOccurrences(of:",",with:".")) else{return false};return number.isFinite && number>0
+    }
+    mutating func absorbLabel(_ facts:LabelFacts) {
+        var incoming=facts
+        confirmedLabelEvidence=false
+        if !code.isEmpty,!incoming.articleCandidates.isEmpty,!incoming.articleCandidates.contains(where:{$0.caseInsensitiveCompare(code) == .orderedSame}){
+            incoming.articleCandidates.append(code);incoming.articleCode=nil;code=""
+        }
+        labelFacts=incoming
+        if name.isEmpty{name=facts.name ?? ""}
+        if material.isEmpty{material=facts.material ?? ""}
+        if code.isEmpty{code=incoming.articleCode ?? ""}
+        if labelNet.isEmpty,let n=facts.netGrams{labelNet=String(n)}
+        if diameterText==nil,let d=facts.diameter{diameterText=String(d)}
+        if vendor==nil{vendor=facts.vendor}
+        if densityText==nil,let d=facts.density{densityText=String(d)}
+    }
+    var catalogFacts:LabelFacts {
+        var facts=LabelFacts()
+        facts.name=name;facts.material=material;facts.vendor=vendor
+        facts.diameter=IntakeDraftPolicy.number(diameterText);facts.netGrams=IntakeDraftPolicy.number(labelNet)
+        return facts
+    }
+    func matchingCatalog(_ suggestions:[CatalogSuggestion])->[CatalogSuggestion] {
+        guard let key=catalogFacts.catalogKey else{return []}
+        return suggestions.filter{item in
+            guard item.row.key==key else{return false}
+            if let vendor=vendor,!vendor.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,LabelFacts.norm(vendor) != LabelFacts.norm(item.maker){return false}
+            if let form=form,let refill=item.row.isRefill,(form == .refillPack) != refill{return false}
+            return true
+        }
+    }
+    /// Only call after deliberate confirmation of the displayed exact catalog suggestion.
+    mutating func applyCatalog(_ item:CatalogSuggestion)->Bool {
+        guard matchingCatalog([item]).count==1 else{return false}
+        if !nonblank(vendor){vendor=item.maker}
+        if color==nil,let hex=item.row.colorHex {color=EnrollmentDraftColor.custom(name:name,hex:hex,exact:false)}
+        if densityText==nil,let d=item.row.density,d.isFinite,(0.1...30).contains(d){catalogDensityHint=d;densityText=String(d)}
+        // Community catalog hints never claim manufacturer's evidence or auto-confirm estimates.
+        return true
     }
     var missingFacts:[DraftFactStep] {
         DraftFactStep.allCases.filter{step in

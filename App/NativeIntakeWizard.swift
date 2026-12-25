@@ -10,7 +10,7 @@ struct IntakeWizardInput:Identifiable {
     var forceSpool=false
 }
 private enum IntakePage:Equatable {
-    case resume,condition,photo,form,known,vendor,material,name,color,customColor,diameter,nominal,remainingSource,remainingValue,densitySource,densityValue,vendorPermission,review
+    case resume,condition,photo,photoReview,form,known,catalog,vendor,material,name,color,customColor,diameter,nominal,remainingSource,remainingValue,densitySource,densityValue,vendorPermission,review
 }
 @MainActor struct NativeIntakeWizard:View {
     @ObservedObject var model:Lager
@@ -27,7 +27,10 @@ private enum IntakePage:Equatable {
     @State private var busy=false
     @State private var note=""
     @State private var known:EnrollmentProduct?
+    @State private var knownEvidence:ProductLabelEvidence?
     @State private var knownRejected=false
+    @State private var catalogSearched=false
+    @State private var catalogOptions:[CatalogSuggestion]=[]
     @State private var createVendor=false
     @State private var customColor=Color.gray
     @State private var customColorName=""
@@ -69,6 +72,8 @@ private enum IntakePage:Equatable {
         case .resume:return "Entwurf fortsetzen?"
         case .condition:return "Ist die Rolle neu oder gebraucht?"
         case .photo:return "Herstelleretikett fotografieren"
+        case .photoReview:return "Etikett erkannt – bitte prüfen"
+        case .catalog:return "Passender Katalogartikel?"
         case .form:return "Komplettrolle oder Refill?"
         case .known:return "Stimmt dieses Produkt?"
         case .vendor:return "Welcher Hersteller?"
@@ -91,6 +96,8 @@ private enum IntakePage:Equatable {
         case .resume:resumeQuestion
         case .condition:conditionQuestion
         case .photo:photoQuestion
+        case .photoReview:photoReviewQuestion
+        case .catalog:catalogQuestion
         case .form:formQuestion
         case .known:knownQuestion
         case .vendor:vendorQuestion
@@ -134,6 +141,66 @@ private enum IntakePage:Equatable {
             Text("Texterkennung läuft auf diesem iPhone. Nur erkannte Angaben werden übernommen.").font(.caption)
         }
     }
+    @ViewBuilder private var photoReviewQuestion:some View {
+        ScrollView{VStack(alignment:.leading,spacing:9){
+            Text([draft.material,draft.name].filter{!$0.isEmpty}.joined(separator:" / ")).font(.headline)
+            if let facts=draft.labelFacts {
+                if let name=facts.name,!draft.name.isEmpty,LabelFacts.norm(name) != LabelFacts.norm(draft.name) {Text("Foto nennt \(name), Entwurf \(draft.name) - bitte korrigieren.").font(.caption).foregroundStyle(.orange)}
+                if let mat=facts.material,!draft.material.isEmpty,LabelFacts.norm(mat) != LabelFacts.norm(draft.material) {Text("Material erkannt: \(mat) - bitte prüfen.").font(.caption).foregroundStyle(.orange)}
+                if let dia=facts.diameter,let old=IntakeDraftPolicy.number(draft.diameterText),dia != old {Text("Durchmesser erkannt: \(dia) mm - bitte prüfen.").font(.caption).foregroundStyle(.orange)}
+                if let net=facts.netGrams,let old=IntakeDraftPolicy.number(draft.labelNet),net != old {Text("Netto erkannt: \(net) g - bitte prüfen.").font(.caption).foregroundStyle(.orange)}
+            }
+            TextField("Material",text:$draft.material).textFieldStyle(.roundedBorder)
+            TextField("Name / Farbname",text:$draft.name).textFieldStyle(.roundedBorder)
+            if let vendor=draft.vendor{Text("Hersteller: "+vendor)}
+            TextField("Durchmesser (mm)",text:Binding(get:{draft.diameterText ?? ""},set:{draft.diameterText=$0})).keyboardType(.decimalPad).textFieldStyle(.roundedBorder)
+            TextField("Etikett-Netto (g)",text:$draft.labelNet).keyboardType(.decimalPad).textFieldStyle(.roundedBorder)
+            TextField("Artikelcode (falls vorhanden)",text:$draft.code).textFieldStyle(.roundedBorder).textInputAutocapitalization(.characters)
+            if let facts=draft.labelFacts {
+                if facts.articleConflict {
+                    Text("Mehrere Codes erkannt – richtigen Artikelcode wählen oder korrigieren.").font(.caption).foregroundStyle(.orange)
+                    ForEach(facts.articleCandidates,id:\.self){code in Button(code){draft.code=code}.buttonStyle(.bordered)}
+                }
+                ForEach(facts.nozzleBands,id:\.self){band in
+                    Text(temperatureBandText(band)).font(.caption)
+                }
+                if let min=facts.bedMin,let max=facts.bedMax{Text("Bett: \(min)–\(max) °C").font(.caption)}
+                if let heat=facts.spoolHeatBelow{Text("Spule: <\(heat) °C (keine Düsentemperatur)").font(.caption)}
+            }
+            Text("Bestätigte Etikettwerte werden nach erfolgreicher Aufnahme zentral gespeichert. Kein automatisch eingestelltes Druckprofil.").font(.caption).foregroundStyle(.secondary)
+            big("Angaben prüfen und weiter"){
+                if draft.code.isEmpty || EnrollmentOperation.validCode(draft.code){draft.confirmedLabelEvidence=true;if draft.form==nil{go(.form)}else{afterForm()}}
+                else{note="Artikelcode ungültig. Bitte korrigieren."}
+            }
+            Button("Foto erneut aufnehmen"){go(.photo)}.buttonStyle(.borderless)
+        }}
+    }
+    private func temperatureBandText(_ band:LabelTemperatureBand)->String {
+        let temperature="Düse: \(band.min)–\(band.max) °C"
+        if let lo=band.speedMin,let hi=band.speedMax{return temperature+" bei \(lo)–\(hi) mm/s"};return temperature
+    }
+    private var catalogQuestion:some View {
+        ScrollView{
+            VStack(alignment:.leading,spacing:10){
+                Text("Exakter Vergleich von Name, Material, Durchmesser und Nettogewicht. Katalogdaten sind Vorschläge, keine Herstellerbestätigung.").font(.caption)
+                ForEach(catalogOptions){item in
+                    Button{acceptCatalog(item)}label:{
+                        HStack{
+                            if let hex=item.row.colorHex,let swatch=EnrollmentDraftColor.custom(name:draft.name,hex:hex,exact:false){RoundedRectangle(cornerRadius:5).fill(colorFor(swatch.hex)).frame(width:30,height:30)}
+                            VStack(alignment:.leading){Text(item.maker+" · "+(item.row.name ?? "")).font(.headline)
+                                Text(item.row.density.map{"Katalogdichte \($0) g/cm³"} ?? "Dichte offen").font(.caption)
+                            };Spacer();Image(systemName:"checkmark.circle")
+                        }.frame(maxWidth:.infinity,alignment:.leading)
+                    }.buttonStyle(.bordered)
+                }
+                Button("Keiner passt – fehlende Angaben ergänzen"){catalogOptions=[];nextFact()}.buttonStyle(.borderless)
+            }
+        }
+    }
+    private func acceptCatalog(_ item:CatalogSuggestion){
+        guard draft.applyCatalog(item) else{note="Katalogdaten passen nicht exakt zur Aufnahme.";return}
+        catalogOptions=[];nextFact()
+    }
     private var formQuestion:some View {
         VStack(spacing:12){big("Komplettrolle"){draft.form = .spool;afterForm()};big("Nachfüllpackung (Refill)"){draft.form = .refillPack;afterForm()}}
     }
@@ -143,8 +210,10 @@ private enum IntakePage:Equatable {
                 Text(product.product.vendor+" · "+product.product.name).font(.headline)
                 Text("\(product.product.material) · \(product.product.diameter) mm · \(product.product.netGrams) g")
                 if let spool=model.stock.first(where:{$0.filament?.id==product.productID}){MaterialColorSwatches(colors:spool.filament?.colors ?? [],vendor:spool.filament?.vendor?.name)}
-                big("Ja, genau dieses Produkt"){acceptKnown(product)}
-                Button("Nein, anderes / neues Produkt"){known=nil;knownRejected=true;nextFact()}.buttonStyle(.borderless)
+                if let evidence=knownEvidence{ForEach(evidence.lines,id:\.self){Text($0).font(.caption)}}
+                if !product.eligible{Text(product.reason ?? "Dieses Produkt kann derzeit nicht aufgenommen werden.").font(.caption).foregroundStyle(.orange)}
+                big("Ja, genau dieses Produkt"){acceptKnown(product)}.disabled(!product.eligible)
+                Button("Code oder Etikett korrigieren"){known=nil;knownEvidence=nil;knownRejected=false;go(.photoReview)}.buttonStyle(.borderless)
             }
         }
     }
@@ -206,7 +275,10 @@ private enum IntakePage:Equatable {
     private var densitySourceQuestion:some View {
         VStack(spacing:12){
             if let old=draft.densityText,!old.isEmpty{Text("Bisheriger Wert: \(old) g/cm³ · Herkunft bitte bestätigen.").font(.caption)}
-            big("Belegter Herstellerwert"){draft.densityProvenance = .manufacturerValue;draft.confirmedDensityEstimate=false;go(.densityValue)}
+            big("Belegter Herstellerwert"){if draft.catalogDensityHint != nil && draft.labelFacts?.density==nil{draft.densityText=nil};draft.densityProvenance = .manufacturerValue;draft.confirmedDensityEstimate=false;go(.densityValue)}
+            if let hint=draft.catalogDensityHint {
+                big("Katalogdichte \(hint) als Schätzung bestätigen"){draft.densityText=String(hint);draft.densityProvenance = .userApprovedMaterialEstimate;draft.confirmedDensityEstimate=true;afterDensity()}
+            }
             big("Materialwert schätzen"){draft.densityProvenance = .userApprovedMaterialEstimate;draft.confirmedDensityEstimate=false;go(.densityValue)}
             Button("Dichte unbekannt – Entwurf speichern"){draft.densityProvenance=nil;draft.confirmedDensityEstimate=nil;saveAndClose()}.buttonStyle(.borderless)
         }
@@ -235,6 +307,10 @@ private enum IntakePage:Equatable {
             Text("Neu / gebraucht: \(draft.condition == .sealed ? "Neu, versiegelt":"Gebraucht")")
             Text("Netto laut Etikett: \(draft.labelNet) g")
             Text("Rest: \(draft.remainingText ?? "offen") g · \(remainingName)")
+            if let facts=draft.labelFacts,!facts.nozzleBands.isEmpty || facts.bedMin != nil || facts.spoolHeatBelow != nil{
+                Text("Etikettwerte werden nach der Aufnahme getrennt vom Druckprofil synchronisiert.").font(.caption)
+                if let evidence=ProductLabelEvidence.from(draft){ForEach(evidence.lines,id:\.self){Text($0).font(.caption)}}else{Text("Etikettwerte nicht vollständig oder nicht plausibel – Foto erneut prüfen.").font(.caption).foregroundStyle(.orange)}
+            }
             if known==nil{Text("Dichte: \(draft.densityText ?? "offen") g/cm³ · \(draft.densityProvenance == .manufacturerValue ? "Herstellerwert":"Schätzung")")}
             if known != nil && draft.condition == .used{Text("Gebrauchte Rolle zu bereits vorhandenem Produkt: serverseitig noch nicht freigegeben. Entwurf kann gespeichert werden.").font(.caption).foregroundStyle(.orange)}
             else{Text("Mit Speichern bestätigst du die Produktdaten und genau eine bisher nicht registrierte physische Rolle. Keine Druckerzuordnung in diesem Schritt.").font(.caption)}
@@ -278,32 +354,58 @@ private enum IntakePage:Equatable {
     private func readPhoto(_ bytes:Data){
         guard !busy,input.origin==model.origin else{return};busy=true
         Task{
-            do{let facts=LabelFacts.parse(try await LabelOCR.read(bytes));guard input.origin==model.origin else{busy=false;return}
-                let recognized=model.makeEnrollmentDraft(facts:facts)
-                if draft.name.isEmpty{draft.name=recognized.name};if draft.material.isEmpty{draft.material=recognized.material};if draft.code.isEmpty{draft.code=recognized.code};if draft.labelNet.isEmpty{draft.labelNet=recognized.labelNet};if draft.diameterText==nil{draft.diameterText=recognized.diameterText};if draft.vendor==nil{draft.vendor=recognized.vendor};if draft.densityText==nil{draft.densityText=recognized.densityText}
+            do{let result=try await LabelOCR.recognize(bytes);guard input.origin==model.origin else{busy=false;return}
+                draft.absorbLabel(result.facts);catalogSearched=false;catalogOptions=[];known=nil;knownRejected=false
                 busy=false;afterPhoto()
             }catch{busy=false;note="Etikett konnte nicht gelesen werden; nochmals fotografieren oder manuell weiter."}
         }
     }
-    private func afterPhoto(){if draft.form==nil{go(.form)}else{afterForm()}}
+    private func afterPhoto(){if draft.labelFacts != nil{go(.photoReview)}else if draft.form==nil{go(.form)}else{afterForm()}}
     private func afterForm(){
+        guard !busy else{return}
         if !draft.code.isEmpty && !knownRejected {
-            busy=true;Task{let found=await model.enrollmentMatches(code:draft.code);if found.count==1{known=await model.loadEnrollmentProduct(found[0].id)};busy=false;if known != nil{go(.known)}else{nextFact()}}
-        }else{nextFact()}
+            busy=true;Task{
+                let found=await model.enrollmentMatches(code:draft.code)
+                guard input.origin==model.origin else{busy=false;return}
+                if found.count==1{known=await model.loadEnrollmentProduct(found[0].id)}
+                guard input.origin==model.origin else{busy=false;return}
+                busy=false;if let product=known{if let spoolID=product.existingSpoolIDs.first{knownEvidence=await model.readLabelEvidence(spoolID:spoolID)?.evidence};guard input.origin==model.origin else{return};go(.known)}else if found.count>0 || !model.enrollmentLookupVerified{note="Artikelcode nicht eindeutig oder Produkt derzeit nicht aufnahmefähig. Bitte prüfen; kein neues Produkt anlegen."}else{findCatalog()}
+            }
+        }else{findCatalog()}
+    }
+    private func findCatalog(){
+        guard !catalogSearched,draft.catalogFacts.catalogKey != nil,let endpoint=model.endpoint else{nextFact();return}
+        catalogSearched=true;busy=true
+        let facts=draft.catalogFacts
+        Task{
+            do{let results=try await LANClient(endpoint).catalog(facts)
+                guard input.origin==model.origin else{busy=false;return}
+                catalogOptions=draft.matchingCatalog(results)
+                busy=false;if catalogOptions.isEmpty{nextFact()}else{go(.catalog)}
+            }catch{busy=false;nextFact();note="Katalog nicht erreichbar. Erkanntes bleibt erhalten; offene Daten bitte ergänzen."}
+        }
     }
     private func acceptKnown(_ product:EnrollmentProduct){
+        guard product.eligible,product.serverID==model.verifiedServerID else{note="Produkt nicht zur Aufnahme freigegeben.";return}
+        if (!draft.material.isEmpty && LabelFacts.norm(draft.material) != LabelFacts.norm(product.product.material)) ||
+            (IntakeDraftPolicy.number(draft.diameterText).map{$0 != product.product.diameter}==true) ||
+            (draft.vendor.map{LabelFacts.norm($0) != LabelFacts.norm(product.product.vendor)}==true) {note="Etikett und Artikelcode widersprechen sich. Bitte anderes Produkt wählen.";return}
+        if let key=draft.catalogFacts.catalogKey,let knownKey=LabelFacts.key(name:product.product.name,material:product.product.material,diameter:product.product.diameter,net:product.product.netGrams),key != knownKey{note="Produktname / Farbe weicht vom Etikett ab.";return}
         if let net=IntakeDraftPolicy.number(draft.labelNet),net != product.product.netGrams {note="Nenngewicht weicht ab. Bitte andere Variante wählen.";return}
         if let package=product.product.packageForm,package != draft.form{note="Kaufart weicht ab. Bitte andere Variante wählen.";return}
+        if let f=model.stock.first(where:{$0.filament?.id==product.productID})?.filament, f.colors.count==1,let color=f.colors.first,color.alpha==255{draft.color=EnrollmentDraftColor.custom(name:product.product.name,hex:String(color.hex.prefix(6)),exact:true)}
         draft.vendor=product.product.vendor;draft.name=product.product.name;draft.material=product.product.material;draft.diameterText=String(product.product.diameter);draft.labelNet=String(product.product.netGrams);draft.productID=product.productID
         if IntakeDraftPolicy.remainingValid(draft){afterRemaining()}else{go(.remainingSource)}
     }
     private func nextFact(){
-        if draft.missingFacts.contains(.vendor){go(.vendor)}else if draft.missingFacts.contains(.material){go(.material)}else if draft.missingFacts.contains(.name){go(.name)}else if draft.missingFacts.contains(.color){go(.color)}else if draft.missingFacts.contains(.diameter){go(.diameter)}else if draft.missingFacts.contains(.weight){go(.nominal)}
+        if draft.missingFacts.contains(.material){go(.material)}else if draft.missingFacts.contains(.name){go(.name)}else if draft.missingFacts.contains(.diameter){go(.diameter)}else if draft.missingFacts.contains(.weight){go(.nominal)}
+        else if !catalogSearched,draft.catalogFacts.catalogKey != nil,model.endpoint != nil{findCatalog()}
+        else if draft.missingFacts.contains(.vendor){go(.vendor)}else if draft.missingFacts.contains(.color){go(.color)}
         else{
             if !knownRejected && known==nil {
                 let matches=model.enrollmentDraftChoices(draft)
                 if matches.count==1 {
-                    busy=true;Task{known=await model.loadEnrollmentProduct(matches[0].id);busy=false;if known != nil{go(.known)}else{knownRejected=true;nextFact()}};return
+                    busy=true;Task{known=await model.loadEnrollmentProduct(matches[0].id);busy=false;if known != nil{go(.known)}else{note="Vorhandenes Produkt derzeit nicht aufnehmbar. Entwurf bleibt gespeichert."}};return
                 }
             }
             if IntakeDraftPolicy.remainingValid(draft){afterRemaining()}else{go(.remainingSource)}
