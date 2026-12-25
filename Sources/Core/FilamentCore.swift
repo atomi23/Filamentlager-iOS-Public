@@ -169,7 +169,7 @@ public struct SlotState: Codable {
     }
     enum CodingKeys: String,CodingKey { case revision,slots,errors,authority,fixture,rows; case snapshotToken = "snapshot_token"; case nativeSync = "native_sync",usageSync = "usage_sync",nativeWriter="native_writer" }
 }
-public struct CarrierLabel: Codable {
+public struct CarrierLabel: Codable,Equatable {
     public let url: String?
     public let nfcURL: String?
     public let kind:String?

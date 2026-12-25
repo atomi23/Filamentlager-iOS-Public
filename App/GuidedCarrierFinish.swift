@@ -21,6 +21,10 @@ import Combine
     @State private var cameraResult:String?
     @State private var working=false
     @State private var message=""
+    @State private var progressText=""
+    @State private var autoResumeMark:PendingCarrierEdit?
+    private var ownJobs:[PendingCarrierEdit]{model.onlineCarrierEdits.filter{$0.operation.fillID==input.spoolID}}
+    private var hasOwnPending:Bool{!ownJobs.isEmpty}
     private var carrier:Carrier? {model.carriers?.carriers.first(where:{$0.currentFillID==input.spoolID})}
     private var url:URL? {guard input.origin==model.origin,let c=carrier else{return nil};return model.pilotURL(c)}
     private var packaged:Bool{carrier?.isPackagingFoil==true}
@@ -28,21 +32,32 @@ import Combine
     private var spool:Spool? {model.stock.first(where:{$0.id==input.spoolID})}
     var body:some View {
         NavigationStack {
-            VStack(alignment:.leading,spacing:18){
+            ScrollView{VStack(alignment:.leading,spacing:16){
                 if let s=spool{Text(s.hl+" · "+s.title).font(.headline);MaterialColorSwatches(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name)}
                 if let c=carrier{Text(c.id).font(.caption.monospaced())}
                 if input.origin != model.origin {Text("Server gewechselt. Vorgang neu starten.")}
+                else if hasOwnPending {recovery}
                 else if carrier?.active==true {Text("Träger bereits aktiv.").font(.title2.bold());big("Standort wählen"){onPlacement(input.spoolID)}}
-                else {question}
-                if working{ProgressView()}
-                if !message.isEmpty{Text(message).font(.caption).foregroundStyle(.orange)}
+                else {question.disabled(working)}
+                if working{ProgressView(progressText.isEmpty ? "Serverstand wird geprüft …":progressText)}
+                if !message.isEmpty{Text(message).font(.caption).foregroundStyle(.orange).fixedSize(horizontal:false,vertical:true)}
                 if carrier != nil,carrier?.active==false,url==nil,!working{Button("Serverstand aktualisieren"){Task{await model.refresh(allowReplay:false)}}.buttonStyle(.bordered).disabled(model.busy || model.dataMutationBusy)}
-                if !model.onlineCarrierEdits.isEmpty{recovery}
-                Spacer(minLength:0)
+                if !model.onlineCarrierEdits.isEmpty && !hasOwnPending{Text("Ein anderer Trägervorgang ist offen. Bitte im Menü prüfen.").font(.caption).fixedSize(horizontal:false,vertical:true)}
                 if page != .packagingDone{Button("Später abschließen"){nfc.cancel();onPlacement(input.spoolID)}.buttonStyle(.bordered).disabled(working)}
-            }.padding(20).navigationTitle("Rolle etikettieren").navigationBarTitleDisplayMode(.inline)
+            }.padding(20)}.navigationTitle("Rolle etikettieren").navigationBarTitleDisplayMode(.inline)
                 .toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){nfc.cancel();dismiss()}.disabled(working)}}
         }.onAppear{if carrier != nil{page = .attach}}
+        .task{
+            if let job=ownJobs.first,job.status == .uncertain {
+                if job.operation.action == .markPackaging{autoResumeMark=job}
+                await recover(job,readOnly:true)
+            }
+        }
+        .onChange(of:hasOwnPending){pending in
+            guard !pending,!working,let job=autoResumeMark,input.origin==model.origin,model.verifiedServerID==job.serverID,
+                  let c=carrier,c.isPackagingFoil,c.id==job.operation.carrierRef,c.epoch==job.operation.epoch,c.packagingFoil?.operationID==job.id else{return}
+            autoResumeMark=nil;startTemporary()
+        }
         .onReceive(nfc.$verifiedWriteURL.compactMap{$0}){value in
             guard awaitingWrite,allowedTagRead,value==expected,value==url else{return}
             awaitingWrite=false;proof=nil;page = .read;message=temporaryMode ? "NFC mit derselben HC-ID verifiziert. Träger bleibt auf Folie inaktiv.":"NFC mit derselben HC-ID verifiziert. Jetzt auf der Rolle erneut prüfen."
@@ -68,7 +83,7 @@ import Combine
         case .attach:
             Text("Klebt das Etikett auf der echten Rolle?").font(.largeTitle.bold())
             Text("Dauerhaft auf die wiederverwendbare Rolle kleben; auf Verpackungsfolie bleibt dieselbe HC-ID inaktiv. Beschädigten alten Sticker entfernen.")
-            if packaged{Text("Verpackungsfolie zentral gespeichert · noch nicht aktiviert.").font(.caption).foregroundStyle(.orange)}
+            if packaged{Text("Verpackungsfolie zentral gespeichert · noch nicht aktiviert.").font(.caption).foregroundStyle(.orange).fixedSize(horizontal:false,vertical:true)}
             big(packaged ? "Ausgepackt – dauerhaft angebracht":"Ja, dauerhaft angebracht"){attached=true;temporaryMode=false;proof=nil;qrProof=nil;nfcProof=nil;page = .write}.disabled(url==nil || working)
             if let c=carrier {
                 big(packaged ? "Noch auf Folie – Etikett prüfen":"Noch auf der Verpackungsfolie"){if packaged{startTemporary()}else{mark(c)}}.disabled(url==nil || working || (!packaged && !model.canMarkPackaging(c)))
@@ -106,13 +121,13 @@ import Combine
             if model.carriers?.poolActivationPermitted != true{Text("Aktivierungslimit des Servers erreicht. Der Träger bleibt inaktiv.").font(.caption).foregroundStyle(.orange)}
         }
     }
-    private func big(_ title:String,action:@escaping()->Void)->some View {Button(action:action){Text(title).frame(maxWidth:.infinity,minHeight:44)}.buttonStyle(.borderedProminent).controlSize(.large)}
-    private func issue(){guard carrier==nil,model.canStartCarrier(spoolID:input.spoolID),input.origin==model.origin else{return};working=true
+    private func big(_ title:String,action:@escaping()->Void)->some View {Button(action:action){Text(title).fixedSize(horizontal:false,vertical:true).multilineTextAlignment(.center).frame(maxWidth:.infinity,minHeight:44)}.buttonStyle(.borderedProminent).controlSize(.large)}
+    private func issue(){guard !working,carrier==nil,model.canStartCarrier(spoolID:input.spoolID),input.origin==model.origin else{return};working=true
         Task{await model.issueCarrier(spoolID:input.spoolID,confirmed:true);working=false
             if carrier != nil,model.onlineCarrierEdits.isEmpty,model.verifiedServerID != nil{page = .printLabel}else{message=model.mutationStatus}}
     }
-    private func startTemporary(){guard packaged else{return};temporaryMode=true;attached=false;proof=nil;qrProof=nil;nfcProof=nil;page = .write}
-    private func mark(_ c:Carrier){guard model.canMarkPackaging(c) else{return};working=true
+    private func startTemporary(){guard packaged,!hasOwnPending,url != nil else{return};temporaryMode=true;attached=false;proof=nil;qrProof=nil;nfcProof=nil;message="";page = .write}
+    private func mark(_ c:Carrier){guard !working,model.canMarkPackaging(c) else{return};working=true;progressText="Verpackungsfolie wird zentral bestätigt …";message=""
         Task{await model.markPackaging(c,confirmed:true);working=false;if packaged,model.onlineCarrierEdits.isEmpty{startTemporary()}else{message=model.mutationStatus}}
     }
     private func startWrite(_ rewrite:Bool){guard allowedTagRead,let e=url else{return};nfc.cancel();expected=e;proof=nil;qrProof=nil;nfcProof=nil;awaitingRead=false;awaitingWrite=true;nfc.write(e,rewriteOwnMatching:rewrite)}
@@ -126,14 +141,39 @@ import Combine
         }
         proof=e;page = .activate;message="Exakte HC-ID gelesen."
     }
-    private func activate(){guard attached,!temporaryMode,let c=carrier,let scanned=proof,scanned==url,model.carriers?.poolActivationPermitted==true else{return};working=true
+    private func activate(){guard !working,attached,!temporaryMode,let c=carrier,let scanned=proof,scanned==url,model.carriers?.poolActivationPermitted==true else{return};working=true
         Task{if packaged{await model.activatePackaged(c,qr:qrProof,nfc:nfcProof,confirmed:true)}else{await model.activateCarrier(c,verified:scanned,confirmed:attached)};working=false
             if input.origin==model.origin,model.verifiedServerID != nil,model.onlineCarrierEdits.isEmpty,model.carriers?.carriers.contains(where:{$0.id==c.id && $0.currentFillID==input.spoolID && $0.active})==true{onPlacement(input.spoolID)}else{message=model.mutationStatus}}
     }
-    private var recovery:some View {VStack(alignment:.leading){Text("Offener Vorgang: keine zweite ID erzeugen.").font(.caption)
-        ForEach(model.onlineCarrierEdits){job in
-            if job.status == .uncertain{Button("Denselben Vorgang online prüfen"){Task{await model.refresh();await model.retryCarrier(job)}}.buttonStyle(.bordered).disabled(working)}
-            else{Button("Abgelehnten Vorgang abschließen"){model.discardCarrierConflict(job);message="Serverstand prüfen und erneut bestätigen."}.buttonStyle(.bordered)}
+    private func recover(_ job:PendingCarrierEdit,readOnly:Bool) async {
+        guard !working,input.origin==model.origin,job.operation.fillID==input.spoolID else{return}
+        working=true;progressText="Derselbe Vorgang wird geprüft …";message=""
+        if readOnly{await model.recheckCarrierReadOnly(job)}
+        else{
+            if model.verifiedServerID==nil{await model.refresh(allowReplay:false)}
+            await model.retryCarrier(job)
+        }
+        working=false
+        guard input.origin==model.origin,!hasOwnPending,model.verifiedServerID != nil else{message=model.mutationStatus;return}
+        message=""
+        switch job.operation.action {
+        case .markPackaging:if packaged{startTemporary()}
+        case .issue:if carrier != nil{page = .printLabel}
+        case .activate,.activatePackaged:
+            if let c=carrier,c.active,c.id==job.operation.carrierRef,c.epoch==job.operation.epoch{onPlacement(input.spoolID)}
+        }
+    }
+    private var recovery:some View {VStack(alignment:.leading,spacing:10){
+        Text("Serverbestätigung wird geprüft").font(.title2.bold()).fixedSize(horizontal:false,vertical:true)
+        Text("Dieselbe HC-ID bleibt erhalten. Keine zweite Etiketten- oder Aktivierungsanfrage.").font(.caption).fixedSize(horizontal:false,vertical:true)
+        ForEach(ownJobs){job in
+            if job.status == .uncertain{
+                if job.matchedReceipt != nil{Text("Serverantwort erhalten. Bestandsabgleich noch offen.").font(.caption).fixedSize(horizontal:false,vertical:true)}
+                if job.operation.action == .activate || job.operation.action == .activatePackaged {
+                    big("Nur Serverstand prüfen"){Task{await recover(job,readOnly:true)}}.disabled(working)
+                    if job.matchedReceipt==nil{Button("Dauerhaft angebracht: Originalaktivierung prüfen"){Task{await recover(job,readOnly:false)}}.buttonStyle(.bordered).disabled(working)}
+                }else{big("Denselben Vorgang online prüfen"){Task{await recover(job,readOnly:false)}}.disabled(working)}
+            }else{Button("Abgelehnten Vorgang abschließen"){model.discardCarrierConflict(job);message="Serverstand prüfen und erneut bestätigen."}.buttonStyle(.bordered).disabled(working)}
         }
     }}
 }
