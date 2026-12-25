@@ -37,7 +37,7 @@ check((width,height,depth,color_type)==(1024,1024,8,2),"app icon RGB opaque 1024
 pbx=(ROOT/"Filamentlager.xcodeproj/project.pbxproj").read_text()
 asset_id=hashlib.sha256(b"App/Assets.xcassetsbuild").hexdigest()[:24].upper()
 check("lastKnownFileType=folder.assetcatalog" in pbx and ("isa=PBXResourcesBuildPhase;buildActionMask=2147483647;files=("+asset_id) in pbx and pbx.count("ASSETCATALOG_COMPILER_APPICON_NAME=AppIcon")==2,"Xcode resource and AppIcon config")
-check(pbx.count("MARKETING_VERSION=0.1.17;CURRENT_PROJECT_VERSION=18")==2,"version 0.1.17 build 18")
+check(pbx.count("MARKETING_VERSION=0.1.18;CURRENT_PROJECT_VERSION=19")==2,"version 0.1.18 build 19")
 print("ICON_AND_COLOR_STATIC_PASS")
 check('endpoint.url("/mobile/api/v1/edit")' in source and 'get("/mobile/api/v1/state"' in source and 'options:.atomic' in source,"atomic mobile edit queue and restricted endpoint")
 check("markAttempt(id:" in ui and "canWriteNFC" in ui and "freshPhysical" in ui,"persisted retry and online physical gates")
@@ -247,3 +247,7 @@ subprocess.run([sys.executable,str(ROOT/"scripts/validate_lifecycle.py")],check=
 subprocess.run([sys.executable,str(ROOT/"scripts/validate_intake_confirmation.py")],check=True)
 
 subprocess.run([sys.executable,str(ROOT/"scripts/validate_foil_recovery.py")],check=True)
+
+subprocess.run([sys.executable,str(ROOT/"scripts/validate_replacement_labels.py")],check=True)
+
+subprocess.run([sys.executable,str(ROOT/"scripts/validate_spool_appearance.py")],check=True)

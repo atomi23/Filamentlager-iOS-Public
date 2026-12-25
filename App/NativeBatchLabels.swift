@@ -5,6 +5,13 @@ import Combine
 
 struct NativeBatchLabels:View {
     @ObservedObject var model:Lager
+    let replacementMode:Bool
+    let replacementSeed:String?
+    let seedOrigin:String?
+    init(model:Lager,replacementMode:Bool=false,replacementSeed:String?=nil){
+        self.model=model;self.replacementMode=replacementMode;self.replacementSeed=replacementSeed
+        self.seedOrigin=replacementSeed==nil ? nil:model.origin
+    }
     @Environment(\.dismiss) private var dismiss
     @State private var selected:[String]=[]
     @State private var printed:[String]=[]
@@ -14,6 +21,8 @@ struct NativeBatchLabels:View {
     @State private var selectionKey:String?
     @State private var file:URL?
     @State private var fingerprint:[BatchLabel]=[]
+    @State private var preparedReplacementKeys:[String]=[]
+    @State private var replacementSeedApplied=false
     @State private var preparedRevision:Int?
     @State private var outputPresented=false
     @State private var printing=false
@@ -24,11 +33,28 @@ struct NativeBatchLabels:View {
     private let tick=Timer.publish(every:1,on:.main,in:.common).autoconnect()
     private var currentKey:String? {
         guard let sid=model.verifiedServerID else{return nil}
-        return "label-batch-v1:\(model.origin):\(sid)"
+        return (replacementMode ? "label-foil-v1:":"label-batch-v1:")+"\(model.origin):\(sid)"
+    }
+    private var replacementReady:Bool {
+        currentKey != nil && model.carriers?.canPilot==true && !model.busy && !model.dataMutationBusy && !model.mutationBusy
+    }
+    private var replacements:[FoilReplacement] {
+        guard replacementReady,let state=model.carriers,let ep=model.endpoint else{return []}
+        return FoilReplacementPolicy.replacements(state:state,endpoint:ep).filter{candidate in
+            (replacementSeed==nil || (seedOrigin==model.origin && candidate.id==replacementSeed)) &&
+            !model.onlineCarrierEdits.contains(where:{$0.operation.fillID==candidate.label.spoolID})
+        }
+    }
+    private var printedLabelIDs:[String] {
+        replacementMode ? FoilReplacementPolicy.printedIDs(replacements,receipts:printed):printed
+    }
+    private func replacementKeys(_ labels:[BatchLabel])->[String]? {
+        FoilReplacementPolicy.keys(for:labels,available:replacements)
     }
     private var available:[BatchLabel] {
         guard currentKey != nil,let state=model.carriers,let ep=model.endpoint,!model.busy,!model.dataMutationBusy,!model.mutationBusy else{return []}
-        let issued=BatchLabelPolicy.issued(state:state,endpoint:ep)
+        if replacementMode{return replacements.map(\.label)}
+        let issued=FoilReplacementPolicy.ordinaryIssued(state:state,endpoint:ep)
         if state.poolAvailable && !existingMode {
             let reserved=BatchLabelPolicy.reserved(state:state,endpoint:ep)
             if reprint{return reserved+issued}
@@ -40,7 +66,7 @@ struct NativeBatchLabels:View {
         guard currentKey==selectionKey,currentKey != nil else{return nil}
         return BatchLabelPolicy.selected(selected,available:available)
     }
-    private var currentExactLabels:Bool {chosen==fingerprint && !fingerprint.isEmpty && now.timeIntervalSince(model.lastSync ?? .distantPast)<=45}
+    private var currentExactLabels:Bool {chosen==fingerprint && !fingerprint.isEmpty && now.timeIntervalSince(model.lastSync ?? .distantPast)<=45 && (!replacementMode || replacementKeys(fingerprint)==preparedReplacementKeys)}
     private var canShare:Bool {file != nil && currentExactLabels && preparedRevision != nil && preparedRevision==model.carriers?.revision}
     private var canConfirmPrinted:Bool {outputPresented && currentExactLabels}
     var body:some View {outputView}
@@ -48,16 +74,18 @@ struct NativeBatchLabels:View {
         AnyView(NavigationStack {
             List {
                 batchControls
-                Section("Vom Server ausgegebene Etiketten"){
-                    ForEach(reprint ? available:available.filter{selected.contains($0.id)}){label in labelRow(label)}
-                    if available.isEmpty{Text("Keine sicher bestätigten HC- oder RP-Etiketten. Zuerst online aktualisieren.").font(.caption)}
+                Section(replacementMode ? "Rollen auf Verpackungsfolie":"Vom Server ausgegebene Etiketten"){
+                    ForEach(replacementMode || reprint ? available:available.filter{selected.contains($0.id)}){label in labelRow(label)}
+                    if available.isEmpty{
+                        Text(replacementMode && replacementReady ? "Keine bestätigte Rolle auf Verpackungsfolie mit druckbarem Ersatzetikett.":"Keine sicher bestätigten Etiketten. Serverstand prüfen.").font(.caption)
+                    }
                 }
-            }.navigationTitle("A4 Etikettenbogen")
+            }.navigationTitle(replacementMode ? "Ersatzetiketten":"A4 Etikettenbogen")
                 .toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){dismiss()}}}
         })
     }
     private var observedView:AnyView {
-        AnyView(baseView.task{await model.refresh();loadSelection()}.onReceive(tick){value in now=value;loadSelection()})
+        AnyView(baseView.task{await model.refresh(allowReplay:false);loadSelection()}.onReceive(tick){value in now=value;loadSelection()})
     }
     private var partialView:AnyView {
         AnyView(observedView.confirmationDialog("Teilbogen ausgeben?",isPresented:$confirmPartial,titleVisibility:.visible){
@@ -75,19 +103,24 @@ struct NativeBatchLabels:View {
     }
     private var batchControls:some View {
         Section("\(selected.count)/24 · A4 rund 40 mm"){
-            Text("Vorgedruckte HC-QRs werden erst nach dem Aufkleben einer Rolle zugeordnet. 4×6, Originalgröße 100 %. Druckstatus wird lokal gespeichert.").font(.caption)
-            if model.carriers?.poolAvailable==true && !existingMode {
+            if replacementMode {
+                Text("Gesonderter Bogen für Rollen auf Verpackungsfolie: derselbe bestätigte HC-QR, keine neue ID. Ausdruck nur nach Bedarf, 4×6 bei 100 %. Druckstatus lokal auf diesem Gerät.").font(.caption)
+                Text("Beim Auspacken vorhandenen Sticker auf die Rolle übertragen oder diesen Ersatz verwenden. Alte Folie mit QR entsorgen; die Rolle bleibt bis zur ausdrücklichen Aktivierung inaktiv.").font(.caption)
+            }else{
+                Text("Vorgedruckte HC-QRs werden erst nach dem Aufkleben einer Rolle zugeordnet. 4×6, Originalgröße 100 %. Druckstatus wird lokal gespeichert.").font(.caption)
+            }
+            if !replacementMode && model.carriers?.poolAvailable==true && !existingMode {
                 Button("Bogen erstellen · 24 freie HC-Etiketten"){Task{await model.reservePool(confirmed:true);loadSelection()}}.buttonStyle(.borderless).disabled(!model.canReservePool)
                 if !model.mutationStatus.isEmpty{Text(model.mutationStatus).font(.caption)}
             }
-            Toggle("Vorhandene zugeordnete HC/RP-Etiketten",isOn:$existingMode).onChange(of:existingMode){_ in invalidateFile();selected=[];loadSelection()}
+            if !replacementMode{Toggle("Vorhandene zugeordnete HC/RP-Etiketten",isOn:$existingMode).onChange(of:existingMode){_ in invalidateFile();selected=[];loadSelection()}}
             if currentKey != selectionKey || currentKey==nil{Text("Serverstand nicht frisch. Auswahl bleibt gespeichert; Ausgabe gesperrt.").font(.caption).foregroundStyle(.orange)}
-            Button("Server aktualisieren"){Task{await model.refresh();loadSelection()}}.buttonStyle(.borderless).disabled(model.busy)
+            Button("Server aktualisieren"){Task{await model.refresh(allowReplay:false);loadSelection()}}.buttonStyle(.borderless).disabled(model.busy)
             Toggle("Bereits gedruckte Etiketten erneut auswählen",isOn:$reprint).onChange(of:reprint){enabled in
                 invalidateFile();selected=[]
                 if !enabled{loadSelection()}
             }
-            if reprint{Text("Nach Bedarf bekannte Etiketten auswählen. Normales Sammeln bleibt gespeichert.").font(.caption)}
+            if reprint{Text(replacementMode ? "Gezielt denselben Ersatz erneut auswählen. Druckbestätigung bleibt lokal.":"Nach Bedarf bekannte Etiketten auswählen. Normales Sammeln bleibt gespeichert.").font(.caption)}
             else if selected.isEmpty && !available.isEmpty {Text("Alle derzeit gültigen Etiketten lokal als gedruckt bestätigt.").font(.caption)}
             if chosen != nil {
                 Button(selected.count==24 ? "Vollen Bogen vorbereiten":"Teilbogen vorbereiten"){
@@ -113,7 +146,7 @@ struct NativeBatchLabels:View {
             saveSelection()
         }label:{
             HStack {
-                VStack(alignment:.leading){Text(label.id).font(.caption);Text(label.spoolID==0 ? "Freier HC-QR": "\(label.kind) · Spule #\(label.spoolID)").font(.caption2);if printed.contains(label.id){Text("Gedruckt").font(.caption2)}}
+                VStack(alignment:.leading){Text(label.id).font(.caption);Text(label.spoolID==0 ? "Freier HC-QR": "\(label.kind) · Spule #\(label.spoolID)").font(.caption2);if printedLabelIDs.contains(label.id){Text(replacementMode ? "Ausdruck lokal bestätigt":"Gedruckt").font(.caption2)}}
                 Spacer();Image(systemName:selected.contains(label.id) ? "checkmark.circle.fill":"circle")
             }
         }.buttonStyle(.borderless).disabled(!reprint || currentKey==nil || currentKey != selectionKey || (selected.count>=24 && !selected.contains(label.id)))
@@ -125,26 +158,39 @@ struct NativeBatchLabels:View {
             printed=UserDefaults.standard.stringArray(forKey:key+":printed") ?? []
             selected=UserDefaults.standard.stringArray(forKey:key) ?? []
         }
-        guard !reprint,!available.isEmpty,file==nil else{return}
-        let next=BatchLabelPolicy.automatic(available:available,printed:printed,saved:selected)
+        if replacementMode {
+            guard replacementReady else{return}
+            if replacementSeed != nil && seedOrigin != model.origin{return}
+            if !replacementSeedApplied,let seed=replacementSeed,seedOrigin==model.origin {
+                guard let exact=replacements.first(where:{$0.id==seed}) else{return}
+                replacementSeedApplied=true;reprint=true;selected=[exact.label.id];invalidateFile();return
+            }
+        }
+        guard !reprint,file==nil,(!available.isEmpty || replacementMode) else{return}
+        let next=BatchLabelPolicy.automatic(available:available,printed:printedLabelIDs,saved:selected)
         if next != selected{selected=next;saveSelection()}
     }
-    private func invalidateFile(){if let file=file{try? FileManager.default.removeItem(at:file)};file=nil;fingerprint=[];preparedRevision=nil;outputPresented=false;shareItem=nil}
+    private func invalidateFile(){if let file=file{try? FileManager.default.removeItem(at:file)};file=nil;fingerprint=[];preparedReplacementKeys=[];preparedRevision=nil;outputPresented=false;shareItem=nil}
     private func saveSelection(){
         guard let key=selectionKey,key==currentKey else{return}
         invalidateFile();if !reprint{UserDefaults.standard.set(selected,forKey:key)}
     }
     private func markPrinted(){
         guard canConfirmPrinted,let key=selectionKey,key==currentKey else{status="Ausdruck nicht eindeutig; Server prüfen.";return}
-        for label in fingerprint where !printed.contains(label.id){printed.append(label.id)}
+        if replacementMode {
+            guard let keys=replacementKeys(fingerprint),keys==preparedReplacementKeys else{status="Ersatzetiketten nicht eindeutig; keine Druckbestätigung.";return}
+            for identity in keys where !printed.contains(identity){printed.append(identity)}
+        }else{for label in fingerprint where !printed.contains(label.id){printed.append(label.id)}}
         UserDefaults.standard.set(printed,forKey:key+":printed")
         invalidateFile();reprint=false;selected=[];loadSelection()
-        status="Ausdruck lokal bestätigt; nächste Etiketten werden automatisch gesammelt."
+        status=replacementMode ? "Ersatz gedruckt (lokal bestätigt). Die Rolle bleibt inaktiv, bis das Etikett dauerhaft angebracht und gelesen wurde.":"Ausdruck lokal bestätigt; nächste Etiketten werden automatisch gesammelt."
     }
     private func prepare(){
         guard let labels=chosen,let revision=model.carriers?.revision else{status="Auswahl nicht mehr aktuell; Server erneut bestätigen.";return}
+        let keys=replacementMode ? replacementKeys(labels):[]
+        guard let keys=keys else{status="Ersatzetiketten nicht eindeutig.";return}
         invalidateFile()
-        do{file=try BatchPDF.render(labels);fingerprint=labels;preparedRevision=revision;status="\(labels.count) Etiketten vorbereitet. Papier A4, Originalgröße 100 % wählen."}
+        do{file=try BatchPDF.render(labels,replacement:replacementMode);fingerprint=labels;preparedReplacementKeys=keys;preparedRevision=revision;status="\(labels.count) Etiketten vorbereitet. Papier A4, Originalgröße 100 % wählen."}
         catch{status="PDF konnte nicht erstellt werden."}
     }
     private func sharePrepared(_ url:URL){
@@ -154,7 +200,7 @@ struct NativeBatchLabels:View {
     private func printPrepared(_ url:URL){
         guard !printing,canShare,file==url,UIPrintInteractionController.isPrintingAvailable else{status="Druck nicht verfügbar oder Serverstand veraltet.";return}
         let printer=UIPrintInteractionController.shared
-        let info=UIPrintInfo(dictionary:nil);info.outputType = .general;info.jobName="Filamentlager A4"
+        let info=UIPrintInfo(dictionary:nil);info.outputType = .general;info.jobName=replacementMode ? "Filamentlager Ersatzetiketten":"Filamentlager A4"
         printer.printInfo=info;printer.printingItem=url;printing=true
         let presented=printer.present(animated:true){_,completed,_ in DispatchQueue.main.async{printing=false;if completed{outputPresented=true;confirmPrinted=true}}}
         if !presented{printing=false;status="Druckdialog konnte nicht geöffnet werden."}
@@ -169,11 +215,11 @@ private struct BatchShareSheet:UIViewControllerRepresentable {
 }
 enum BatchPDF {
     private static let mm:CGFloat=72.0/25.4
-    static func render(_ labels:[BatchLabel]) throws->URL {
+    static func render(_ labels:[BatchLabel],replacement:Bool=false) throws->URL {
         guard !labels.isEmpty,labels.count<=24 else{throw CocoaError(.fileWriteUnknown)}
         let page=CGRect(x:0,y:0,width:210*mm,height:297*mm)
         let renderer=UIGraphicsPDFRenderer(bounds:page)
-        let url=FileManager.default.temporaryDirectory.appendingPathComponent("Filamentlager-A4-"+UUID().uuidString+".pdf")
+        let url=FileManager.default.temporaryDirectory.appendingPathComponent((replacement ? "Filamentlager-Ersatzetiketten-":"Filamentlager-A4-")+UUID().uuidString+".pdf")
         let context=CIContext()
         var codes:[CGImage]=[]
         for label in labels {

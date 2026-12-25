@@ -98,7 +98,7 @@ struct NativeCarrierSetup:View {
             Form {
                 Section("Dein Träger") {
                     Text("Spule #\(input.spoolID)").font(.headline)
-                    if let s=model.stock.first(where:{$0.id==input.spoolID}){Text(s.title);MaterialColorSwatches(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name)}
+                    if let s=model.stock.first(where:{$0.id==input.spoolID}){Text(s.title);MaterialColorSwatches(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name,spoolDesign:model.spoolDesign(for:s))}
                     Text("Eine dauerhafte HC-ID. Erst auf der echten Rolle aktivieren, niemals auf Verpackungsfolie.").font(.caption)
                 }
                 if let carrier=carrier {

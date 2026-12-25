@@ -121,7 +121,7 @@ private struct AssignmentScanPage:View {
     }
     private func spoolRow(_ spool:Spool)->some View {
         Button{onSpool(spool.id)}label:{
-            VStack(alignment:.leading,spacing:4){Text(spool.hl+" · "+spool.title).font(.headline);MaterialColorSwatches(colors:spool.filament?.colors ?? [],vendor:spool.filament?.vendor?.name);Text(spool.location ?? "Ort unbekannt").font(.caption)}
+            VStack(alignment:.leading,spacing:4){Text(spool.hl+" · "+spool.title).font(.headline);MaterialColorSwatches(colors:spool.filament?.colors ?? [],vendor:spool.filament?.vendor?.name,spoolDesign:model.spoolDesign(for:spool));Text(spool.location ?? "Ort unbekannt").font(.caption)}
         }.buttonStyle(.borderless)
     }
     private func resolve(_ raw:String,cameraProof:Bool){
@@ -216,7 +216,7 @@ private struct NativePlacementPage:View {
         }
     }
     private var identity:some View {VStack(alignment:.leading,spacing:5){
-        if let s=spool{Text(s.hl+" · "+s.title).font(.headline);MaterialColorSwatches(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name)}
+        if let s=spool{Text(s.hl+" · "+s.title).font(.headline);MaterialColorSwatches(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name,spoolDesign:model.spoolDesign(for:s))}
         if let c=model.carriers?.carriers.first(where:{$0.currentFillID==spoolID}){Text(c.id+" · "+c.attachmentText).font(.caption.monospaced())}
     }}
     private func big(_ title:String,action:@escaping()->Void)->some View {Button(action:action){Text(title).fixedSize(horizontal:false,vertical:true).multilineTextAlignment(.center).frame(maxWidth:.infinity,minHeight:44)}.buttonStyle(.borderedProminent).controlSize(.large)}

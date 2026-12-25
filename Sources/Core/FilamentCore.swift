@@ -912,3 +912,33 @@ public struct InventoryReadLifecycle {
         return e.domain==NSURLErrorDomain && e.code==NSURLErrorCancelled
     }
 }
+
+// Additive visual-only capability. Unsupported servers keep the existing local design workflow.
+extension LANClient {
+    public func spoolAppearance() async throws->SpoolDesignState {
+        var request=URLRequest(url:endpoint.url("/mobile/api/v1/spool-appearance"))
+        request.httpMethod="GET";request.setValue("application/json",forHTTPHeaderField:"Accept")
+        let (data,response)=try await session.data(for:request)
+        guard let http=response as? HTTPURLResponse,let final=http.url,endpoint.owns(final),data.count<=256*1024 else{throw SpoolDesignAPIError.invalidResponse}
+        if http.statusCode==404{throw SpoolDesignAPIError.unsupported}
+        if http.statusCode==503{throw SpoolDesignAPIError.hold}
+        guard http.statusCode==200 else{throw SpoolDesignAPIError.invalidResponse}
+        let state=try JSONDecoder().decode(SpoolDesignState.self,from:data)
+        guard state.valid else{throw SpoolDesignAPIError.invalidResponse}
+        return state
+    }
+    public func editSpoolAppearance(_ operation:SpoolDesignOperation) async throws->SpoolDesignReceipt {
+        let request=try operation.request(endpoint:endpoint)
+        let (data,response)=try await session.data(for:request)
+        guard let http=response as? HTTPURLResponse,let final=http.url,endpoint.owns(final),data.count<=256*1024 else{throw SpoolDesignAPIError.invalidResponse}
+        if http.statusCode==404{throw SpoolDesignAPIError.unsupported}
+        if http.statusCode==503{throw SpoolDesignAPIError.hold}
+        guard [200,409,422].contains(http.statusCode) else{throw SpoolDesignAPIError.invalidResponse}
+        let receipt=try JSONDecoder().decode(SpoolDesignReceipt.self,from:data)
+        if http.statusCode==200,receipt.matches(operation){return receipt}
+        if http.statusCode==409,receipt.status=="CONFLICT",receipt.operationID==operation.operationID,
+           receipt.serverID==operation.serverID || receipt.reason=="SERVER_ID_CHANGED" || receipt.reason=="OPERATION_ID_REUSED"{return receipt}
+        if http.statusCode==422,receipt.status=="INVALID",receipt.operationID==nil || receipt.operationID==operation.operationID{return receipt}
+        throw SpoolDesignAPIError.invalidResponse
+    }
+}
