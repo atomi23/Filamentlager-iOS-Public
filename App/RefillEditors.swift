@@ -16,9 +16,14 @@ struct PackSetupInput:Identifiable {
 struct NativePackSetup:View {
     @ObservedObject var model:Lager
     let input:PackSetupInput
+    var onComplete:(()->Void)?=nil
     @Environment(\.dismiss) private var dismiss
-    @State private var confirmed=false
     @State private var busy=false
+    @State private var camera=false
+    @State private var raw:String?
+    @State private var message=""
+    @State private var verifiedURL:URL?
+    @State private var showQR=false
     private var pack:RefillPack? {model.carriers?.packs.first(where:{$0.fillID==input.spoolID})}
     private var exactURL:URL? {
         guard model.freshPhysical,input.origin==model.origin,let p=pack,p.state=="ready",let ep=model.endpoint,
@@ -27,33 +32,35 @@ struct NativePackSetup:View {
     }
     var body:some View {
         NavigationStack {
-            Form {
-                Section("Nachfüllpackung"){
-                    Text("Spule #\(input.spoolID)").font(.headline)
-                    if let s=model.stock.first(where:{$0.id==input.spoolID}){Text(s.title);MaterialColorSwatches(colors:s.filament?.colors ?? [])}
-                    if let p=pack{Text(p.id);Text(p.state=="ready" ? "Bereit":"Verbraucht").font(.caption)}
-                }
+            VStack(alignment:.leading,spacing:16){
+                if let s=model.stock.first(where:{$0.id==input.spoolID}){Text(s.hl+" · "+s.title).font(.headline); MaterialColorSwatches(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name)}
+                if let p=pack{Text(p.id).font(.caption.monospaced())}
                 if pack==nil {
-                    Section("QR-Etikett ausgeben"){
-                        Toggle("Ich habe genau diese unverwendete Nachfüllpackung physisch vor mir.",isOn:$confirmed)
-                        Button("Permanenten Packungs-QR ausgeben"){
-                            busy=true;Task{await model.issueRefillPack(input.spoolID,confirmed:confirmed);busy=false;confirmed=false}
-                        }.disabled(!confirmed || busy || input.origin != model.origin || !model.canIssuePack(input.spoolID))
-                    }
-                } else if let url=exactURL {
-                    Section("Packungs-QR · ohne NFC"){
-                        NativeQRLabel(url:url)
-                        Text("QR auf die Packung kleben. Die NFC-ID gehört ausschließlich zum wiederverwendbaren HC-Träger.").font(.caption)
-                    }
-                } else {Text("Packung verbraucht oder Stand nicht frisch. Bitte online aktualisieren.").font(.caption)}
+                    Text("Nachfüllpackung kennzeichnen?").font(.largeTitle.bold())
+                    Text("Nur die tatsächliche, unverwendete Nachfüllpackung. QR auf die Packung, kein NFC und keine HC-ID.")
+                    big("Ja, genau diese Packung – RP ausgeben"){busy=true;Task{await model.issueRefillPack(input.spoolID,confirmed:true);busy=false}}.disabled(busy || input.origin != model.origin || !model.canIssuePack(input.spoolID))
+                }else if verifiedURL != nil && verifiedURL==exactURL {
+                    Text("RP-QR exakt gelesen").font(.title2.bold());Text("Die Packung ist zentral registriert. Keine Zuordnung zum Drucker, bis sie in einen freigegebenen HC-Träger übernommen wurde.")
+                    big("Weiter zum Lagerort"){finish()}
+                }else if let url=exactURL {
+                    Text("RP-Etikett anbringen").font(.title2.bold())
+                    if showQR{NativeQRLabel(url:url)}else{big("QR anzeigen / drucken"){showQR=true}}
+                    big("Aufgeklebten RP-QR prüfen"){raw=nil;camera=true}
+                    Button("Später etikettieren"){finish()}.buttonStyle(.bordered)
+                }else{Text("Packung verbraucht oder Stand nicht frisch. Bitte online aktualisieren.").font(.caption);Button("Aktualisieren"){Task{await model.refresh(allowReplay:false)}}.buttonStyle(.bordered)}
+                if busy{ProgressView()}
                 if !model.mutationStatus.isEmpty{Text(model.mutationStatus).font(.caption)}
-            }
-            .navigationTitle("Refill-QR")
-            .toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){dismiss()}.disabled(busy)}}
-        }.interactiveDismissDisabled(busy)
+                if !message.isEmpty{Text(message).font(.caption)}
+                Spacer(minLength:0)
+            }.padding(20).navigationTitle("Refill-QR").navigationBarTitleDisplayMode(.inline)
+                .toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){dismiss()}.disabled(busy)}}
+        }.sheet(isPresented:$camera,onDismiss:{if let v=raw{raw=nil;if let u=exactURL,v==u.absoluteString{verifiedURL=u;message=""}else{verifiedURL=nil;message="Nicht der erwartete RP-QR."}}}){CodeScanner{value in raw=value;camera=false}}
+        .interactiveDismissDisabled(busy)
     }
+    private func big(_ title:String,action:@escaping()->Void)->some View{Button(action:action){Text(title).frame(maxWidth:.infinity,minHeight:44)}.buttonStyle(.borderedProminent).controlSize(.large)}
+    private func finish(){if let onComplete=onComplete{onComplete()}else{dismiss()}}
 }
-private struct NativeQRLabel:View {
+struct NativeQRLabel:View {
     let url:URL
     @State private var label:UIImage?
     @State private var shareFile:URL?
@@ -61,10 +68,10 @@ private struct NativeQRLabel:View {
         VStack(alignment:.leading,spacing:8){
             if let img=label {
                 Image(uiImage:img).interpolation(.none).resizable().scaledToFit().frame(width:190,height:190)
-                    .padding(12).background(Color.white).accessibilityLabel("QR für Nachfüllpackung")
+                    .padding(12).background(Color.white).accessibilityLabel("Permanenter Filament-QR")
                 Button("QR-Datei für Drucken / Teilen vorbereiten"){
                     if let bytes=img.pngData(){
-                        let file=FileManager.default.temporaryDirectory.appendingPathComponent("Refill-"+UUID().uuidString+".png")
+                        let file=FileManager.default.temporaryDirectory.appendingPathComponent("Filament-QR-"+UUID().uuidString+".png")
                         if (try? bytes.write(to:file,options:.atomic)) != nil {shareFile=file}
                     }
                 }
@@ -104,19 +111,22 @@ struct NativeRefillWorkflow:View {
     @State private var emptyReleased=false
     @State private var physicallySwapped=false
     @State private var busy=false
+    @State private var completedFillID:Int?
+    @State private var completedPackID:String?
     private var current:Carrier?{model.carriers?.carriers.first(where:{$0.id==input.carrierID})}
     private var readyPack:RefillPack? {
-        guard let ep=model.endpoint,case .pack(let id)? = ep.classify(packScan) else{return nil}
+        guard let ep=model.endpoint,case .pack(let id) = ep.classify(packScan) else{return nil}
         return model.carriers?.packs.first(where:{$0.id==id && $0.state=="ready"})
     }
     var body:some View {
         NavigationStack {
             Form {
                 if let c=current {
-                    carrierDetails(c)
-                    scanSection(c)
-                    releaseSection(c)
-                    swapSection(c)
+                    if let id=completedFillID,let ref=completedPackID,model.verifiedServerID != nil,model.onlineRefillEdits.isEmpty,c.currentFillID==id,model.carriers?.packs.contains(where:{$0.id==ref && $0.state=="consumed" && $0.consumedCarrier==c.id && $0.consumedEpoch==c.epoch})==true {
+                        Section("Refill zentral bestätigt"){Text(c.id).font(.headline);if let s=model.stock.first(where:{$0.id==id}){Text(s.hl+" · "+s.title);Text(RollInfoPolicy.weightDescription(s))};Button("Fertig"){dismiss()}.buttonStyle(.borderedProminent)}
+                    }else if carrierScan.isEmpty {carrierDetails(c);scanSection(c)}
+                    else if c.release?.matches(carrier:c) != true{releaseSection(c)}
+                    else{swapSection(c)}
                 } else {Text("Träger auf diesem Server nicht verfügbar.")}
                 if !status.isEmpty{Text(status).font(.caption)}
                 if !model.mutationStatus.isEmpty{Text(model.mutationStatus).font(.caption)}
@@ -136,8 +146,8 @@ struct NativeRefillWorkflow:View {
             Text(c.id).font(.headline)
             Text("Füllung #\(c.currentFillID) · Generation \(c.epoch)")
             if let s=model.stock.first(where:{$0.id==c.currentFillID}){
-                Text(s.title);MaterialColorSwatches(colors:s.filament?.colors ?? [])
-                Text(s.remainingWeight.map{String(format:"%.2f g tatsächlicher Bestand",$0)} ?? "Restgewicht unbekannt")
+                Text(s.title);MaterialColorSwatches(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name)
+                Text(RollInfoPolicy.weightDescription(s))
             }
             if let row=model.carriers?.rows?.first(where:{$0.id==c.currentFillID}),row.localManualSlot != nil || row.nativePrinterID != nil {Text("Träger erst physisch aus dem Drucker entnehmen und im Druckerplatz freigeben.").font(.caption).foregroundStyle(.orange)}
             Text("Die HC-ID bleibt gleich. Keine automatische Gewichtsänderung und keine Druckerbefehle.").font(.caption)
@@ -164,21 +174,24 @@ struct NativeRefillWorkflow:View {
     }
     private func swapSection(_ c:Carrier)->some View {
         Section("3 · Neue Packung scannen und physisch tauschen"){
-            Button("Refill-Packungs-QR scannen"){scanPack=true;camera=true}.disabled(busy)
-            TextField("Exakte RP-ID / QR-Text",text:$manual).textInputAutocapitalization(.never).autocorrectionDisabled()
-            Button("Getippten RP-Code physisch abgleichen"){accept(manual,pack:true)}
+            if readyPack==nil {
+                Button("Refill-Packungs-QR scannen"){scanPack=true;camera=true}.disabled(busy)
+                TextField("Exakte RP-ID / QR-Text",text:$manual).textInputAutocapitalization(.never).autocorrectionDisabled()
+                Button("Getippten RP-Code physisch abgleichen"){accept(manual,pack:true)}
+            }
             if let pack=readyPack{
                 Text("Packung: "+pack.id).font(.caption)
                 if let s=model.stock.first(where:{$0.id==pack.fillID}){
-                    Text(s.title);MaterialColorSwatches(colors:s.filament?.colors ?? [])
+                    Text(s.title);MaterialColorSwatches(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name)
                     Text(s.remainingWeight.map{String(format:"%.2f g", $0)} ?? "Gewicht unbekannt")
                 }
+                Button("Andere Packung prüfen"){packScan="";physicallySwapped=false}.buttonStyle(.borderless)
                 Toggle("Ich habe genau diese Nachfüllpackung auf genau diesen leeren HC-Träger montiert.",isOn:$physicallySwapped)
                 Button("Refill zentral übernehmen"){
                     busy=true;Task{
                         await model.completeRefill(c,pack:pack,carrierScan:carrierScan,packScan:packScan,confirmed:physicallySwapped)
                         busy=false;physicallySwapped=false
-                        if model.carriers?.carriers.first(where:{$0.id==c.id})?.currentFillID==pack.fillID{packScan="";carrierScan=""}
+                        if model.carriers?.carriers.first(where:{$0.id==c.id})?.currentFillID==pack.fillID{completedFillID=pack.fillID;completedPackID=pack.id;packScan="";carrierScan=""}
                     }
                 }.disabled(!physicallySwapped || busy || input.origin != model.origin || !model.canCompleteRefill(c,pack:pack,carrierScan:carrierScan,packScan:packScan))
             }
