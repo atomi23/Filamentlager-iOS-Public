@@ -774,7 +774,7 @@ import UIKit
             }else{mobileStatus="Aufnahmeantwort ungeklärt; keine neue ID."}
         }catch{mobileStatus="Aufnahmeantwort ungeklärt; nur denselben Originalvorgang online erneut prüfen."}
     }
-    private func verifyPrintedLabelSN(_ raw:String?,id:Int,rowIdentity:String?,serverID:String,host:String,g:Int) async->Bool {
+    private func verifyPrintedLabelSN(_ raw:String?,id:Int,rowIdentity:String?,serverID:String,host:String,g:UUID) async->Bool {
         guard let raw else{return true}
         guard let identity=rowIdentity,let ep=endpoint,generation==g,origin==host,verifiedServerID==serverID,foreground else{return false}
         do{let result=try await LANClient(ep).printedLabelSN(spoolID:id)
