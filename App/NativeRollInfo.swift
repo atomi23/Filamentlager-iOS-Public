@@ -12,6 +12,7 @@ import Combine
     @State private var camera=false
     @State private var cameraValue:String?
     @State private var raw:String?
+    @State private var printedLabel:SpoolPrintedLabelSN?
     @State private var choosingOriginal=false
     @State private var originalID:Int?
     @State private var originalServerID:String?
@@ -48,7 +49,7 @@ import Combine
         Button("Bambu-Rolle kennzeichnen"){choosingOriginal=true;Task{await model.refresh(allowReplay:false)}}.buttonStyle(.bordered)
     }}
     private func big(_ title:String,icon:String,action:@escaping()->Void)->some View {Button(action:action){Label(title,systemImage:icon).frame(maxWidth:.infinity,minHeight:44)}.buttonStyle(.borderedProminent).controlSize(.large)}
-    private func read(_ value:String){guard origin==model.origin else{return};raw=value;Task{await model.refresh(allowReplay:false)}}
+    private func read(_ value:String){guard origin==model.origin else{return};raw=value;printedLabel=nil;Task{await model.refresh(allowReplay:false)}}
     @ViewBuilder private func details(_ value:RollInfoIdentity)->some View {
         switch value {
         case .spool(let id):roll(id,label:nil)
@@ -57,7 +58,7 @@ import Combine
         case .pack(let ref,let id,let consumed):roll(id,label:ref+" · "+(consumed ? "Refill bereits übernommen":"Refill-Packung bereit"))
         case .unknown:Text("Nicht eindeutig erkannt").font(.title2.bold());Text("Keine eindeutige physische Rolle oder kein bekanntes Etikett auf diesem Server. Ein Artikelbarcode allein bezeichnet keine einzelne Rolle.")
         }
-        big("Weitere Rolle lesen",icon:"qrcode.viewfinder"){raw=nil;waitingNFC=false;nfc.cancel()}
+        big("Weitere Rolle lesen",icon:"qrcode.viewfinder"){raw=nil;printedLabel=nil;waitingNFC=false;nfc.cancel()}
         Button("Serverstand aktualisieren"){Task{await model.refresh(allowReplay:false)}}.buttonStyle(.bordered).disabled(model.busy)
     }
     @ViewBuilder private func roll(_ id:Int,label:String?)->some View {
@@ -67,7 +68,11 @@ import Combine
             Text("Hersteller: "+(s.filament?.vendor?.name ?? "unbekannt"))
             Text("Material: "+(s.filament?.material ?? "unbekannt"))
             MaterialColorSwatches(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name,spoolDesign:model.spoolDesign(for:s))
-            Text(RollInfoPolicy.weightDescription(s)).font(.headline)
+            if let label=printedLabel,label.serverID==model.verifiedServerID,label.spoolID==s.id,let raw=label.manufacturerLabelSN {
+                Text("Gedrucktes S/N: "+raw).font(.caption.monospaced())
+                if label.hasRepeatedPrintedLabel{Text("Mehrfacher Etikettcode; Rollen-ID bleibt eindeutig.").font(.caption)}
+            }
+            Text(RollInfoPolicy.weightDescription(s)).font(.headline).task(id:s.id){printedLabel=await model.readPrintedLabelSN(spoolID:s.id)}
             location(s)
             if let label=label {Text(label).font(.caption.monospaced())}
             else if let c=model.carriers?.carriers.first(where:{$0.currentFillID==id}),let ep=model.endpoint,let link=ep.carrierURL(c.id),RollInfoPolicy.resolve(link.absoluteString,endpoint:ep,stock:model.stock,carriers:model.carriers) == .carrier(c.id,id,c.active) {Text(c.id+" · "+c.attachmentText).font(.caption.monospaced())}

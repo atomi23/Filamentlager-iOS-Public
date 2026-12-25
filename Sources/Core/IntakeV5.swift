@@ -78,8 +78,10 @@ public struct V5Preflight:Decodable {
     public let serverID:String
     public let catalogIdentity:String
     public let capability:String
-    enum CodingKeys:String,CodingKey{case schema,capability;case serverID="server_id",catalogIdentity="catalog_identity"}
-    public var valid:Bool {schema=="mobile-inventory-edit-v1" && capability=="confirmed-new-product-v2-provenance" && UUID(uuidString:serverID) != nil && catalogIdentity.range(of:#"^[a-f0-9]{64}$"#,options:.regularExpression) != nil}
+    public var manufacturerLabelSNMaxLength:Int?=nil
+    enum CodingKeys:String,CodingKey{case schema,capability;case serverID="server_id",catalogIdentity="catalog_identity",manufacturerLabelSNMaxLength="manufacturer_label_sn_max_length"}
+    public var supportsRepeatableSN:Bool{capability=="confirmed-new-product-v3-provenance-repeatable-label-sn" && manufacturerLabelSNMaxLength==64}
+    public var valid:Bool {schema=="mobile-inventory-edit-v1" && (capability=="confirmed-new-product-v2-provenance" || supportsRepeatableSN) && UUID(uuidString:serverID) != nil && catalogIdentity.range(of:#"^[a-f0-9]{64}$"#,options:.regularExpression) != nil}
 }
 public struct V5Operation:Codable,Equatable {
     public let base:NewProductOperation
@@ -92,7 +94,7 @@ public struct V5Operation:Codable,Equatable {
     public var operationID:String{base.operationID}
     public var serverID:String{base.serverID}
     public static func make(preflight:V5Preflight,draft:EnrollmentDraft,productConfirmed:Bool,physicalConfirmed:Bool,createVendor:Bool)->V5Operation? {
-        guard preflight.valid,IntakeDraftPolicy.densityValid(draft),IntakeDraftPolicy.remainingValid(draft),
+        guard preflight.valid,preflight.supportsRepeatableSN==(PrintedManufacturerLabelSN.clean(draft.printedLabelSN) != nil),IntakeDraftPolicy.densityValid(draft),IntakeDraftPolicy.remainingValid(draft),
               let density=draft.densityProvenance,let estimated=draft.confirmedDensityEstimate,let condition=draft.condition,
               let remaining=IntakeDraftPolicy.number(draft.remainingText),let remainingSource=draft.remainingProvenance,
               let base=NewProductOperation.makeConfirmedDraft(serverID:preflight.serverID,catalogIdentity:preflight.catalogIdentity,draft:draft,productConfirmed:productConfirmed,physicalConfirmed:physicalConfirmed,createVendor:createVendor) else{return nil}
@@ -110,7 +112,7 @@ public struct V5Operation:Codable,Equatable {
         guard valid,var body=try JSONSerialization.jsonObject(with:JSONEncoder().encode(base)) as? [String:Any] else{throw APIError.invalidData}
         body["density_provenance"]=densityProvenance.rawValue;body["confirmed_density_estimate"]=confirmedDensityEstimate;body["condition"]=condition.rawValue
         body["remaining_grams"]=remainingGrams;body["remaining_provenance"]=remainingProvenance.rawValue;body["confirmed_remaining"]=confirmedRemaining
-        var r=URLRequest(url:ep.url("/mobile/api/v1/enroll/new-product-v5"));r.httpMethod = "POST";r.setValue(ep.origin.absoluteString,forHTTPHeaderField:"Origin");r.setValue("application/json",forHTTPHeaderField:"Content-Type");r.setValue("application/json",forHTTPHeaderField:"Accept");r.httpBody=try JSONSerialization.data(withJSONObject:body,options:[.sortedKeys]);return r
+        var r=URLRequest(url:ep.url(base.manufacturerLabelSN == nil ? "/mobile/api/v1/enroll/new-product-v5":"/mobile/api/v1/enroll/new-product-v6"));r.httpMethod = "POST";r.setValue(ep.origin.absoluteString,forHTTPHeaderField:"Origin");r.setValue("application/json",forHTTPHeaderField:"Content-Type");r.setValue("application/json",forHTTPHeaderField:"Accept");r.httpBody=try JSONSerialization.data(withJSONObject:body,options:[.sortedKeys]);return r
     }
 }
 public struct V5Receipt:Decodable {
@@ -130,11 +132,13 @@ public struct V5Receipt:Decodable {
     public let automaticUsageProvenanceOK:Bool?
     public let replayed:Bool?
     public let reason:String?
-    enum CodingKeys:String,CodingKey{case status,form,replayed,reason;case operationID="operation_id",serverID="server_id",productID="product_id",vendorID="vendor_id",spoolID="spool_id",rowIdentity="row_identity",spoolReference="spool_reference",initialWeight="initial_weight",remainingWeight="remaining_weight",densityProvenance="density_provenance",remainingProvenance="remaining_provenance",automaticUsageProvenanceOK="automatic_usage_provenance_ok"}
+    public var manufacturerLabelSN:String?=nil
+    public var manufacturerLabelSNProvenance:String?=nil
+    enum CodingKeys:String,CodingKey{case status,form,replayed,reason;case manufacturerLabelSN="manufacturer_label_sn",manufacturerLabelSNProvenance="manufacturer_label_sn_provenance",operationID="operation_id",serverID="server_id",productID="product_id",vendorID="vendor_id",spoolID="spool_id",rowIdentity="row_identity",spoolReference="spool_reference",initialWeight="initial_weight",remainingWeight="remaining_weight",densityProvenance="density_provenance",remainingProvenance="remaining_provenance",automaticUsageProvenanceOK="automatic_usage_provenance_ok"}
     public func matches(_ op:V5Operation)->Bool {
         guard status=="APPLIED",operationID==op.operationID,serverID==op.serverID,let product=productID,product>0,let vendor=vendorID,vendor>0,let id=spoolID,id>0,
               let identity=rowIdentity,identity.range(of:#"^[a-f0-9]{64}$"#,options:.regularExpression) != nil,
-              form==op.base.form,initialWeight==op.base.confirmedLabelNetGrams,remainingWeight==op.remainingGrams,densityProvenance==op.densityProvenance,remainingProvenance==op.remainingProvenance,automaticUsageProvenanceOK == (op.densityProvenance == .manufacturerValue && op.remainingProvenance != .userEstimate),replayed != nil else{return false}
+              form==op.base.form,initialWeight==op.base.confirmedLabelNetGrams,remainingWeight==op.remainingGrams,densityProvenance==op.densityProvenance,remainingProvenance==op.remainingProvenance,automaticUsageProvenanceOK == (op.densityProvenance == .manufacturerValue && op.remainingProvenance != .userEstimate),replayed != nil,manufacturerLabelSN==op.base.manufacturerLabelSN,manufacturerLabelSNProvenance==(op.base.manufacturerLabelSN == nil ? nil:"printed_label_repeatable") else{return false}
         return spoolReference=="HL-"+String(repeating:"0",count:max(0,6-String(id).count))+String(id)
     }
 }

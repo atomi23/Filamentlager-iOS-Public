@@ -5,6 +5,7 @@ import Combine
     @ObservedObject var model:Lager
     let origin:String
     var initialSpoolID:Int?=nil
+    var onConfirmedExisting:((Int)->Void)?=nil
     @StateObject private var nfc=NFCController()
     @Environment(\.dismiss) private var dismiss
     @State private var selectedID:Int?
@@ -53,7 +54,7 @@ import Combine
     }}
     private func confirmation(_ row:InventoryReviewRow)->some View {VStack(alignment:.leading,spacing:12){
         if let s=model.stock.first(where:{$0.id==row.id}){Text(s.hl+" · "+s.title).font(.headline);MaterialColorSwatches(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name,spoolDesign:model.spoolDesign(for:s));Text(RollInfoPolicy.weightDescription(s)).font(.caption)}
-        if row.reviewStatus=="CONFIRMED"{Label("Bestehende Rolle bestätigt",systemImage:"checkmark.circle.fill").font(.title2.bold()).foregroundStyle(.green);big("Nächste Rolle prüfen"){selectedID=nil;notice=""}}
+        if row.reviewStatus=="CONFIRMED"{Label("Bestehende Rolle bestÃ¤tigt",systemImage:"checkmark.circle.fill").font(.title2.bold()).foregroundStyle(.green);if let onConfirmedExisting{big("Mit dieser vorhandenen Rolle weiter"){guard model.reviewFresh,row.markerValid,!row.archived else{return};onConfirmedExisting(row.id)}}else{big("NÃ¤chste Rolle prÃ¼fen"){selectedID=nil;notice=""}}}
         else {Text("Ist genau diese vorhandene Rolle tatsächlich da?").font(.largeTitle.bold());Text("Die vorhandene HL-ID, Gewicht und Druckerzuordnung bleiben gleich.")
             big("Ja, diese vorhandene Rolle bestätigen"){sending=true;Task{await model.confirmReview(row,confirmed:true);sending=false}}.disabled(!model.reviewFresh || row.reviewStatus != "NEEDS_REVIEW" || sending)
             Button("Andere Rolle wählen"){selectedID=nil}.buttonStyle(.bordered)
