@@ -885,3 +885,30 @@ public extension LANClient {
         throw APIError.badResponse
     }
 }
+
+
+// Read-only inventory requests are scoped to one active scene/network epoch.
+// Unknown network is not an outage; the exact HTTPS request still decides.
+public struct InventoryReadLifecycle {
+    public private(set) var foreground=true
+    public private(set) var networkReachable:Bool?
+    public private(set) var epoch=UUID()
+    public init(){}
+    public var canRead:Bool{foreground && networkReachable != false}
+    @discardableResult public mutating func setForeground(_ active:Bool)->Bool{
+        guard foreground != active else{return false}
+        foreground=active;epoch=UUID();return true
+    }
+    @discardableResult public mutating func setNetworkReachable(_ reachable:Bool?)->Bool{
+        guard networkReachable != reachable else{return false}
+        networkReachable=reachable;epoch=UUID();return true
+    }
+    public func accepts(_ captured:UUID,cancelled:Bool)->Bool{
+        canRead && !cancelled && epoch==captured
+    }
+    public static func isCancellation(_ error:Error)->Bool{
+        if error is CancellationError{return true}
+        let e=error as NSError
+        return e.domain==NSURLErrorDomain && e.code==NSURLErrorCancelled
+    }
+}

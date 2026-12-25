@@ -5,6 +5,27 @@ struct SpoolGlyph:View {
     let colors:[FilamentColor]
     let vendor:String?
     @AppStorage("filamentlager.spoolShape") private var shapePreference="automatic"
+    @AppStorage("filamentlager.spoolBodyMode") private var spoolBodyMode=SpoolBodyAppearance.realisticMode
+    @AppStorage("filamentlager.spoolBodyColors") private var spoolBodyColors=""
+    private var legacyTint:Bool{SpoolBodyAppearance.isFilamentTinted(spoolBodyMode)}
+    private var bodyPreset:SpoolBodyPreset{legacyTint ? .automatic:SpoolBodyAppearance.preset(for:vendor,encoded:spoolBodyColors)}
+    private var bodyFill:Color {
+        switch bodyPreset {
+        case .automatic:return Color(uiColor:.secondarySystemBackground)
+        case .white:return Color(.sRGB,red:0.94,green:0.94,blue:0.92,opacity:1)
+        case .black:return Color(.sRGB,red:0.13,green:0.14,blue:0.16,opacity:1)
+        case .blue:return Color(.sRGB,red:0.16,green:0.34,blue:0.66,opacity:1)
+        case .gray:return Color(.sRGB,red:0.60,green:0.62,blue:0.64,opacity:1)
+        case .clear:return Color(uiColor:.tertiarySystemFill)
+        }
+    }
+    private var bodyInk:Color {
+        switch bodyPreset {
+        case .black,.blue:return .white
+        case .white,.gray:return .black
+        case .automatic,.clear:return .primary
+        }
+    }
     private var style:Int {
         if let n=Int(shapePreference),[3,4,5,6].contains(n){return n}
         let v=vendor?.lowercased() ?? ""
@@ -19,9 +40,9 @@ struct SpoolGlyph:View {
         return hues.count==1 ? [hues[0],hues[0]]:hues
     }
     private var rearFlange:some View {
-        Ellipse().fill(Color(uiColor:.secondarySystemBackground))
+        Ellipse().fill(bodyFill)
             .overlay(Ellipse().strokeBorder(Color.primary.opacity(0.55),lineWidth:1))
-            .overlay(Ellipse().strokeBorder(Color.secondary.opacity(0.25),lineWidth:2).padding(2))
+            .overlay(Ellipse().strokeBorder(bodyInk.opacity(0.25),lineWidth:2).padding(2))
             .frame(width:24,height:32).offset(x:7,y:-2)
     }
     private var woundBand:some View {
@@ -33,30 +54,36 @@ struct SpoolGlyph:View {
         }.frame(width:25,height:27).offset(x:3,y:0)
     }
     @ViewBuilder private var flangeColor:some View {
-        if hues.isEmpty{Circle().strokeBorder(Color.secondary.opacity(0.50),style:StrokeStyle(lineWidth:6,dash:[2,2]))}
-        else{Circle().strokeBorder(AngularGradient(colors:hues+Array(hues.prefix(1)),center:.center),lineWidth:6)}
+        if legacyTint {
+            if hues.isEmpty{Circle().strokeBorder(Color.secondary.opacity(0.50),style:StrokeStyle(lineWidth:6,dash:[2,2]))}
+            else{Circle().strokeBorder(AngularGradient(colors:hues+Array(hues.prefix(1)),center:.center),lineWidth:6)}
+        }else{Circle().strokeBorder(bodyInk.opacity(0.24),lineWidth:3)}
     }
     private var frontFlange:some View {
         ZStack {
-            Circle().fill(Color(uiColor:.secondarySystemBackground))
+            Circle().fill(bodyFill)
             flangeColor
             Circle().strokeBorder(Color.primary.opacity(0.64),lineWidth:1)
             Circle().strokeBorder(Color.white.opacity(0.27),lineWidth:0.8).padding(1.8)
-            if hues.isEmpty {Image(systemName:"questionmark").font(.system(size:12,weight:.bold)).foregroundStyle(.secondary)}
+            if hues.isEmpty {Image(systemName:"questionmark").font(.system(size:12,weight:.bold)).foregroundStyle(bodyInk.opacity(0.72))}
             else {
                 ForEach(0..<style,id:\.self){index in
-                    Capsule().fill(Color.primary.opacity(0.54)).frame(width:style==3 ? 4.5:2.8,height:11).offset(y:-6).rotationEffect(.degrees(Double(index)*360/Double(style)))
+                    Capsule().fill(bodyInk.opacity(0.54)).frame(width:style==3 ? 4.5:2.8,height:11).offset(y:-6).rotationEffect(.degrees(Double(index)*360/Double(style)))
                 }
-                Circle().fill(Color.primary.opacity(0.76)).frame(width:10,height:10)
+                Circle().fill(bodyInk.opacity(0.76)).frame(width:10,height:10)
                 Circle().fill(Color(uiColor:.systemBackground)).frame(width:4.5,height:4.5)
             }
         }.frame(width:33,height:33).scaleEffect(x:0.73,y:1).offset(x:-6,y:2)
+    }
+    private var spokenLabel:String {
+        let filament=colors.isEmpty ? "Spule, Farbe unbekannt":"Spule, Filamentfarbe "+colors.map{$0.hex}.joined(separator:", ")
+        return bodyPreset == .automatic ? filament:filament+", gewählte Körperfarbe "+bodyPreset.label
     }
     var body:some View {
         ZStack {
             Ellipse().fill(Color.black.opacity(0.13)).frame(width:28,height:5).blur(radius:1).offset(x:1,y:15)
             ZStack{rearFlange;woundBand;frontFlange}.rotationEffect(.degrees(-11))
-        }.frame(width:38,height:38).accessibilityElement(children:.ignore).accessibilityLabel(colors.isEmpty ? "Spule, Farbe unbekannt":"Spule, Filamentfarbe "+colors.map{$0.hex}.joined(separator:", "))
+        }.frame(width:38,height:38).accessibilityElement(children:.ignore).accessibilityLabel(spokenLabel)
     }
 }
 
@@ -77,6 +104,34 @@ struct PrinterGlyph:View {
                 Rectangle().fill(Color.secondary).frame(width:45,height:2).offset(y:18)
             }
         }.frame(width:80,height:80).accessibilityLabel(bambu ? "Bambu mit AMS, schematisch":"WonderMaker mit vier Köpfen, schematisch")
+    }
+}
+
+/// Only six home actions: measure natural wrapped content at the final column width,
+/// then place each row's cards with the same tallest height (no global fixed-height cap).
+struct DashboardEqualRowLayout:Layout {
+    let singleColumn:Bool
+    let spacing:CGFloat
+    private func resolvedWidth(_ proposal:ProposedViewSize,subviews:Subviews)->CGFloat {
+        if let width=proposal.width,width.isFinite{return max(0,width)}
+        let ideal=subviews.map{$0.sizeThatFits(.unspecified).width}.filter{$0.isFinite}.max() ?? 0
+        return max(0,singleColumn ? ideal:2*ideal+spacing)
+    }
+    private func metrics(_ width:CGFloat,subviews:Subviews)->DashboardLayoutMetrics {
+        let columnWidth=CGFloat(DashboardLayoutMetrics.columnWidth(width:Double(width),singleColumn:singleColumn,spacing:Double(spacing)))
+        let heights=subviews.map{Double($0.sizeThatFits(ProposedViewSize(width:columnWidth,height:nil)).height)}
+        return DashboardLayoutMetrics(width:Double(width),singleColumn:singleColumn,spacing:Double(spacing),measuredHeights:heights)
+    }
+    func sizeThatFits(proposal:ProposedViewSize,subviews:Subviews,cache:inout ())->CGSize {
+        let m=metrics(resolvedWidth(proposal,subviews:subviews),subviews:subviews)
+        return CGSize(width:CGFloat(m.width),height:CGFloat(m.height))
+    }
+    func placeSubviews(in bounds:CGRect,proposal:ProposedViewSize,subviews:Subviews,cache:inout ()) {
+        let m=metrics(bounds.width,subviews:subviews)
+        for index in subviews.indices {
+            guard let frame=m.frame(at:index) else{continue}
+            subviews[index].place(at:CGPoint(x:bounds.minX+CGFloat(frame.x),y:bounds.minY+CGFloat(frame.y)),anchor:.topLeading,proposal:ProposedViewSize(width:CGFloat(frame.width),height:CGFloat(frame.height)))
+        }
     }
 }
 

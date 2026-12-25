@@ -11,7 +11,7 @@ struct MobileEditorInput:Identifiable {
 }
 
 final class ConnectivityObserver:ObservableObject {
-    @Published private(set) var reachable=false
+    @Published private(set) var reachable:Bool?=nil
     private let monitor=NWPathMonitor()
     init(){
         monitor.pathUpdateHandler={[weak self] path in

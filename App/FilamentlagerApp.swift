@@ -47,8 +47,11 @@ import Combine
     @Published private(set) var cachedAt:Date?
     private let disk=OfflineDisk(file:FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0].appendingPathComponent("FilamentlagerOffline/v1.json"))
     private var storageReady=true
-    private var foreground=true
-    private var networkReachable:Bool?
+    private var lifecycle=InventoryReadLifecycle()
+    private var activeReadID:UUID?
+    private var deferredRead=false
+    private var foreground:Bool{lifecycle.foreground}
+    private var networkReachable:Bool?{lifecycle.networkReachable}
     var freshPhysical:Bool {if let stamp=lastSync{return foreground && networkReachable != false && Date().timeIntervalSince(stamp)<=45};return false}
     var queuedEdits:[MobileQueuedEdit] {offline.queued(origin:origin)}
     var baseline:CachedMobileBaseline? {offline.baselines[origin]}
@@ -69,9 +72,38 @@ import Combine
         } else {stock=[];slots=nil;carriers=nil;cachedAt=nil}
         lastSync=nil
     }
-    func setForeground(_ active:Bool){foreground=active;if !active{markStale()}}
-    func setNetworkReachable(_ connected:Bool){networkReachable=connected;if !connected{markStale()}}
-    func markStale(){lastSync=nil;usageEstimate=nil;if !origin.isEmpty{status="Gespeicherter Bestand – Verbindung erneut prüfen"}}
+    func setForeground(_ active:Bool){
+        guard lifecycle.setForeground(active) else{return}
+        markStale()
+        if active{deferredRead=true}
+    }
+    func setNetworkReachable(_ connected:Bool?){
+        guard lifecycle.setNetworkReachable(connected) else{return}
+        markStale()
+        if connected == false,foreground,!origin.isEmpty {
+            status=cachedAt == nil ? "Keine Netzwerkverbindung" : "Offline – letzter gespeicherter Bestand"
+        } else if lifecycle.canRead {deferredRead=true}
+    }
+    func markStale(){
+        lastSync=nil;usageEstimate=nil;reviewFetched=nil;bambuManualFetched=nil
+        if !origin.isEmpty{status="Verbindung wird geprüft"}
+    }
+    private var catalogReadID:UUID?
+    private func auxReadCurrent(g:UUID,epoch:UUID)->Bool{
+        generation==g && lifecycle.accepts(epoch,cancelled:Task.isCancelled)
+    }
+    private func readCurrent(g:UUID,host:String,epoch:UUID,id:UUID)->Bool{
+        generation==g && origin==host && activeReadID==id && lifecycle.accepts(epoch,cancelled:Task.isCancelled)
+    }
+    private func finishRead(g:UUID,id:UUID){
+        guard generation==g,activeReadID==id else{return}
+        activeReadID=nil;busy=false
+        if status=="Daten werden gelesen …"{markStale()}
+        if deferredRead,lifecycle.canRead {
+            deferredRead=false
+            Task{await self.autoRefreshIfNeeded()}
+        }
+    }
     func mobileRow(_ spoolID:Int)->MobileRow? {guard let base=baseline?.inventory,offline.snapshots[origin]?.serverID==base.serverID else{return nil};return base.rows.first(where:{$0.spoolID==spoolID})}
     func editInput(_ spool:Spool)->MobileEditorInput {
         MobileEditorInput(origin:origin,spool:spool,row:mobileRow(spool.id),baselineAt:baseline?.fetchedAt)
@@ -91,11 +123,14 @@ import Combine
         if next.discardUnsentOrConflict(id:job.id,origin:origin) {if persist(next){mobileStatus="Vorgemerkte Änderung verworfen; keine Serveränderung."}}
     }
     func autoRefreshIfNeeded() async {
-        guard foreground,networkReachable != false,!busy,!mutationBusy,!dataMutationBusy,endpoint != nil else{return}
-        if !freshPhysical || queuedEdits.contains(where:{$0.status != .conflict}) {await refresh()}
+        guard lifecycle.canRead,endpoint != nil,!Task.isCancelled else{return}
+        guard !freshPhysical else{deferredRead=false;return}
+        guard !busy,!mutationBusy,!dataMutationBusy else{deferredRead=true;return}
+        deferredRead=false
+        await refresh(allowReplay:false)
     }
-    private func replayEdits(ep:ServerEndpoint,serverID:String,g:UUID) async {
-        guard foreground,networkReachable != false,storageReady,!mutationBusy,!dataMutationBusy,origin==ep.origin.absoluteString,generation==g else{return}
+    private func replayEdits(ep:ServerEndpoint,serverID:String,g:UUID,epoch:UUID) async {
+        guard lifecycle.accepts(epoch,cancelled:Task.isCancelled),storageReady,!mutationBusy,!dataMutationBusy,origin==ep.origin.absoluteString,generation==g else{return}
         let jobs=offline.replayable(origin:origin,serverID:serverID)
         guard !jobs.isEmpty else{return}
         dataMutationBusy=true
@@ -103,13 +138,13 @@ import Combine
         let api=LANClient(ep)
         var changed=false
         for job in jobs {
-            guard foreground,networkReachable != false,generation==g,origin==job.origin else{return}
+            guard lifecycle.accepts(epoch,cancelled:Task.isCancelled),generation==g,origin==job.origin else{return}
             var before=offline
             guard before.markAttempt(id:job.id,origin:job.origin,serverID:serverID),persist(before) else{return}
             mobileStatus="Vorgemerkte Änderung \(job.operation.spoolID) wird mit Original-ID geprüft …"
             do{
                 let receipt=try await api.mobileEdit(job.operation)
-                guard foreground,networkReachable != false,generation==g,origin==job.origin else{return}
+                guard lifecycle.accepts(epoch,cancelled:Task.isCancelled),generation==g,origin==job.origin else{return}
                 var after=offline
                 guard after.acceptReceipt(receipt,id:job.id,origin:job.origin),persist(after) else{
                     mobileStatus="Antwort uneindeutig – keine neue Änderung erzeugt.";break
@@ -133,12 +168,12 @@ import Combine
     }
     func loadProduct(_ id:Int,spoolID:Int) async ->ProductRow? {
         guard let sid=verifiedServerID,!busy,!mutationBusy,!dataMutationBusy,let ep=endpoint else{return nil}
-        let g=generation
+        let g=generation;let epoch=lifecycle.epoch
         do{
             let row=try await LANClient(ep).product(id)
-            guard generation==g,origin==ep.origin.absoluteString,row.serverID==sid,row.affectedSpoolIDs.contains(spoolID) else{return nil}
+            guard auxReadCurrent(g:g,epoch:epoch),origin==ep.origin.absoluteString,row.serverID==sid,row.affectedSpoolIDs.contains(spoolID) else{return nil}
             return row
-        }catch{mobileStatus="Produktdaten nicht online verfügbar: "+error.localizedDescription;return nil}
+        }catch{guard auxReadCurrent(g:g,epoch:epoch),!InventoryReadLifecycle.isCancellation(error) else{return nil};mobileStatus="Produktdaten nicht online verfügbar: "+error.localizedDescription;return nil}
     }
     func saveProduct(row:ProductRow,spoolID:Int,proposed:[String:ProductValue],confirmed:Bool) async {
         guard storageReady,let sid=verifiedServerID,sid==row.serverID,row.affectedSpoolIDs.contains(spoolID),!busy,!dataMutationBusy,!mutationBusy,onlineCarrierEdits.isEmpty,onlineRefillEdits.isEmpty,!queuedEdits.contains(where:{row.affectedSpoolIDs.contains($0.operation.spoolID)}),
@@ -431,23 +466,23 @@ import Combine
         let local=enrollmentChoices(code:code)
         if code.isEmpty || !local.isEmpty{enrollmentLookupVerified=true;return local}
         guard verifiedServerID != nil,let ep=endpoint else{return []}
-        let g=generation
+        let g=generation;let epoch=lifecycle.epoch
         do {
             let id=try await LANClient(ep).packagingProductID(code)
-            guard generation==g else{return []};enrollmentLookupVerified=true
+            guard auxReadCurrent(g:g,epoch:epoch) else{return []};enrollmentLookupVerified=true
             if let id=id{
                 return [EnrollmentChoice(productID:id,title:"Passender Produktcode im Server",article:code)]
             }
-        }catch{mobileStatus="Keine eindeutige serverseitige Artikelzuordnung."}
+        }catch{guard auxReadCurrent(g:g,epoch:epoch),!InventoryReadLifecycle.isCancellation(error) else{return []};mobileStatus="Keine eindeutige serverseitige Artikelzuordnung."}
         return []
     }
     func loadEnrollmentProduct(_ id:Int) async->EnrollmentProduct? {
         guard let sid=verifiedServerID,!busy,!mutationBusy,!dataMutationBusy,let ep=endpoint else{return nil}
-        let g=generation
+        let g=generation;let epoch=lifecycle.epoch
         do{
             let value=try await LANClient(ep).enrollmentProduct(id)
-            guard generation==g,value.serverID==sid else{return nil};return value
-        }catch{mobileStatus="Produktaufnahme nicht online verfügbar: "+error.localizedDescription;return nil}
+            guard auxReadCurrent(g:g,epoch:epoch),value.serverID==sid else{return nil};return value
+        }catch{guard auxReadCurrent(g:g,epoch:epoch),!InventoryReadLifecycle.isCancellation(error) else{return nil};mobileStatus="Produktaufnahme nicht online verfügbar: "+error.localizedDescription;return nil}
     }
     var onlineLabelEvidence:[PendingLabelEvidence]{(offline.labelEvidenceEdits ?? []).filter{$0.origin==origin}}
     private func captureEvidence(_ next:inout OfflineData,draftID:UUID,serverID:String,productID:Int,spoolID:Int,rowIdentity:String?,host:String){
@@ -491,9 +526,9 @@ import Combine
     var onlineV5Edits:[PendingV5] {(offline.v5Edits ?? []).filter{$0.origin==origin}}
     func loadV5Preflight() async->V5Preflight? {
         guard newProductReady,onlineV5Edits.isEmpty,let sid=verifiedServerID,let ep=endpoint else{return nil}
-        let g=generation
-        do{let result=try await LANClient(ep).intakeV5Preflight();guard generation==g,result.serverID==sid else{return nil};return result}
-        catch{mobileStatus="Aufnahme mit Restmengen-/Dichteherkunft auf diesem Server noch nicht freigegeben.";return nil}
+        let g=generation;let epoch=lifecycle.epoch
+        do{let result=try await LANClient(ep).intakeV5Preflight();guard auxReadCurrent(g:g,epoch:epoch),result.serverID==sid else{return nil};return result}
+        catch{guard auxReadCurrent(g:g,epoch:epoch),!InventoryReadLifecycle.isCancellation(error) else{return nil};mobileStatus="Aufnahme mit Restmengen-/Dichteherkunft auf diesem Server noch nicht freigegeben.";return nil}
     }
     func saveV5(preflight:V5Preflight,draft:EnrollmentDraft,productConfirmed:Bool,physicalConfirmed:Bool,createVendor:Bool) async {
         guard newProductReady,onlineV5Edits.isEmpty,draft.origin==origin,verifiedServerID==preflight.serverID,
@@ -551,9 +586,9 @@ import Combine
     private var onlineEnrollmentJobsEmpty:Bool {onlineEnrollments.isEmpty}
     func loadNewProductPreflight() async->NewProductPreflight? {
         guard newProductReady,let sid=verifiedServerID,let ep=endpoint else{return nil}
-        let g=generation
-        do{let result=try await LANClient(ep).newProductPreflight();guard generation==g,result.serverID==sid else{return nil};return result}
-        catch{mobileStatus="Neue Produktanlage auf diesem Server noch nicht freigegeben. Entwurf bleibt lokal.";return nil}
+        let g=generation;let epoch=lifecycle.epoch
+        do{let result=try await LANClient(ep).newProductPreflight();guard auxReadCurrent(g:g,epoch:epoch),result.serverID==sid else{return nil};return result}
+        catch{guard auxReadCurrent(g:g,epoch:epoch),!InventoryReadLifecycle.isCancellation(error) else{return nil};mobileStatus="Neue Produktanlage auf diesem Server noch nicht freigegeben. Entwurf bleibt lokal.";return nil}
     }
     func saveNewProduct(preflight:NewProductPreflight,draft:EnrollmentDraft,productConfirmed:Bool,physicalConfirmed:Bool,createVendor:Bool) async {
         guard newProductReady,draft.origin==origin,verifiedServerID==preflight.serverID,
@@ -780,7 +815,7 @@ import Combine
     func select(_ server: String) {
         guard !mutationBusy,!dataMutationBusy,servers.contains(server), ServerEndpoint(server) != nil else { return }
         mutationStatus=""
-        usageEstimate=nil;verifiedEnrollmentResult=nil;reviewState=nil;reviewFetched=nil;reviewStatus="";bambuManual=nil;bambuManualFetched=nil;bambuManualServerID=nil;bambuManualProjectionChecked=false;bambuManualStatus="";generation = UUID(); origin = server; UserDefaults.standard.set(server, forKey:"server")
+        usageEstimate=nil;verifiedEnrollmentResult=nil;reviewState=nil;reviewFetched=nil;reviewStatus="";bambuManual=nil;bambuManualFetched=nil;bambuManualServerID=nil;bambuManualProjectionChecked=false;bambuManualStatus="";generation = UUID();activeReadID=nil;deferredRead=false; origin = server; UserDefaults.standard.set(server, forKey:"server")
         scan=nil;raw="";suggestions=[];busy=false;mobileStatus="";status="Server gewechselt";restoreVisibleCache()
     }
     func add(_ s: String) -> Bool {
@@ -799,11 +834,13 @@ import Combine
         var next=offline;next.snapshots.removeValue(forKey:v);next.baselines.removeValue(forKey:v);next.enrollmentDrafts?.removeValue(forKey:v)
         guard persist(next) else{mutationStatus="Lokalen Servercache nicht sicher entfernbar.";return}
         servers.removeAll{$0 == v}; UserDefaults.standard.set(servers, forKey:"servers"); serverNames.removeValue(forKey:v); UserDefaults.standard.set(serverNames,forKey:"serverNames")
-        if origin == v { if let first = servers.first { select(first) } else { usageEstimate=nil;verifiedEnrollmentResult=nil;generation = UUID(); origin = ""; reviewState=nil;reviewFetched=nil;bambuManual=nil;bambuManualFetched=nil;bambuManualServerID=nil;bambuManualProjectionChecked=false; UserDefaults.standard.set("",forKey:"server"); stock=[]; slots=nil; carriers=nil; scan=nil; raw=""; suggestions=[]; lastSync=nil; busy=false; cachedAt=nil;status="Kein Server eingerichtet" } }
+        if origin == v { if let first = servers.first { select(first) } else { usageEstimate=nil;verifiedEnrollmentResult=nil;generation = UUID();activeReadID=nil;deferredRead=false; origin = ""; reviewState=nil;reviewFetched=nil;bambuManual=nil;bambuManualFetched=nil;bambuManualServerID=nil;bambuManualProjectionChecked=false; UserDefaults.standard.set("",forKey:"server"); stock=[]; slots=nil; carriers=nil; scan=nil; raw=""; suggestions=[]; lastSync=nil; busy=false; cachedAt=nil;status="Kein Server eingerichtet" } }
     }
     func refresh(allowReplay:Bool=true) async {
-        guard !busy,(!dataMutationBusy || !allowReplay),let ep=endpoint else{return}
-        let g=generation;let host=origin;busy=true;usageEstimate=nil;reviewFetched=nil;bambuManualFetched=nil;status="Daten werden gelesen …";lastSync=nil
+        guard lifecycle.canRead,!Task.isCancelled,!busy,(!dataMutationBusy || !allowReplay),let ep=endpoint else{return}
+        let g=generation;let host=origin;let epoch=lifecycle.epoch;let readID=UUID()
+        activeReadID=readID;busy=true;usageEstimate=nil;reviewFetched=nil;bambuManualFetched=nil;status="Daten werden gelesen …";lastSync=nil
+        defer{finishRead(g:g,id:readID)}
         let api=LANClient(ep)
         var readOK=false
         var mobile:MobileInventory?
@@ -812,7 +849,7 @@ import Combine
             async let slotState=api.slots()
             async let carrierState=api.carriers()
             let (newStock,newSlots,newCarriers)=try await (spools,slotState,carrierState)
-            guard generation==g else{return}
+            guard readCurrent(g:g,host:host,epoch:epoch,id:readID) else{return}
             stock=newStock.filter{$0.archived != true};slots=newSlots;carriers=newCarriers
             cachedAt=Date();readOK=true
             if let date=cachedAt {
@@ -821,43 +858,49 @@ import Combine
                 _=persist(next)
             }
         } catch {
-            guard generation==g else{return}
+            guard generation==g,origin==host,activeReadID==readID else{return}
+            if !readCurrent(g:g,host:host,epoch:epoch,id:readID) || InventoryReadLifecycle.isCancellation(error){
+                if lifecycle.canRead{markStale()}
+                return
+            }
             restoreVisibleCache()
-            status=cachedAt == nil ? "Server nicht erreichbar – noch kein lokaler Bestand":"Offline · letzter gespeicherter Bestand"
+            status=cachedAt == nil ? "Server nicht erreichbar – noch kein lokaler Bestand":"Offline – letzter gespeicherter Bestand"
         }
         if readOK {
             let estimate=try? await api.usageEstimate()
-            guard generation==g else{return};usageEstimate=estimate
+            guard readCurrent(g:g,host:host,epoch:epoch,id:readID) else{return};usageEstimate=estimate
             do {
                 let fresh=try await api.mobileState()
-                guard generation==g else{return}
+                guard readCurrent(g:g,host:host,epoch:epoch,id:readID) else{return}
                 var next=offline
                 next.holdChangedServer(origin:host,serverID:fresh.serverID)
                 next.baselines[host]=CachedMobileBaseline(inventory:fresh,fetchedAt:Date())
                 if let old=next.snapshots[host]{next.snapshots[host]=CachedInventory(stock:old.stock,slots:old.slots,carriers:old.carriers,fetchedAt:old.fetchedAt,serverID:fresh.serverID)}
                 if persist(next){mobile=fresh;mobileStatus="Mobile Bearbeitung verbunden"}
             } catch {
-                guard generation==g else{return}
+                guard readCurrent(g:g,host:host,epoch:epoch,id:readID) else{return}
+                if InventoryReadLifecycle.isCancellation(error){markStale();return}
                 mobileStatus="Mobile Bearbeitung derzeit nicht verbunden – vorgemerkte Änderungen bleiben erhalten."
             }
         }
-        guard generation==g else{return}
+        guard readCurrent(g:g,host:host,epoch:epoch,id:readID) else{return}
         if readOK,let mobile=mobile {
             async let reviewResult:InventoryReviewState?=try? api.inventoryReview()
             async let manualResult:BambuManualState?=try? api.bambuManualState()
             let (review,manual)=await (reviewResult,manualResult)
-            guard generation==g,origin==host else{return}
+            guard readCurrent(g:g,host:host,epoch:epoch,id:readID) else{return}
             if let review=review,review.serverID==mobile.serverID{reviewState=review;reviewFetched=Date()}
             else{reviewState=nil;reviewFetched=nil}
             bambuManualProjectionChecked=true
             if let manual=manual{bambuManual=manual;bambuManualFetched=Date();bambuManualServerID=mobile.serverID}
             else{bambuManual=nil;bambuManualFetched=nil;bambuManualServerID=nil}
         }
-        busy=false
-        if readOK {lastSync=(foreground && networkReachable != false) ? Date():nil;status="Bestand synchronisiert"}
-        if allowReplay,let mobile=mobile,readOK,storageReady,!mutationBusy {
-            await replayEdits(ep:ep,serverID:mobile.serverID,g:g)
-            if generation==g,let job=onlineLabelEvidence.first(where:{$0.serverID==mobile.serverID && !$0.conflict}){await retryLabelEvidence(job.id)}
+        guard readCurrent(g:g,host:host,epoch:epoch,id:readID) else{return}
+        if readOK {lastSync=Date();status="Bestand synchronisiert"}
+        finishRead(g:g,id:readID)
+        if allowReplay,let mobile=mobile,readOK,storageReady,!mutationBusy,lifecycle.accepts(epoch,cancelled:Task.isCancelled) {
+            await replayEdits(ep:ep,serverID:mobile.serverID,g:g,epoch:epoch)
+            if generation==g,lifecycle.accepts(epoch,cancelled:Task.isCancelled),let job=onlineLabelEvidence.first(where:{$0.serverID==mobile.serverID && !$0.conflict}){await retryLabelEvidence(job.id)}
         }
     }
 
@@ -865,10 +908,18 @@ import Combine
         raw=s; scan=endpoint?.classify(s)
     }
     func catalog(_ facts:LabelFacts) async {
-        guard let ep=endpoint else{return}; let g=generation
+        guard lifecycle.canRead,!Task.isCancelled,let ep=endpoint else{return}
+        let g=generation;let epoch=lifecycle.epoch;let id=UUID();catalogReadID=id
         suggestions=[]
-        do { let result=try await LANClient(ep).catalog(facts); guard generation == g else{return}; suggestions=result; status=result.isEmpty ? "Kein exakter Katalogtreffer" : "\(result.count) Katalogvorschläge – bitte prüfen" }
-        catch { guard generation == g else{return}; status=error.localizedDescription }
+        do {
+            let result=try await LANClient(ep).catalog(facts)
+            guard auxReadCurrent(g:g,epoch:epoch),catalogReadID==id else{return}
+            suggestions=result
+            status=result.isEmpty ? "Kein exakter Katalogtreffer" : "\(result.count) Katalogvorschläge – bitte prüfen"
+        } catch {
+            guard auxReadCurrent(g:g,epoch:epoch),catalogReadID==id,!InventoryReadLifecycle.isCancellation(error) else{return}
+            status="Katalog derzeit nicht erreichbar: "+error.localizedDescription
+        }
     }
     func canWriteNFC(_ url:URL)->Bool {carriers?.carriers.contains(where:{ownNFC($0)==url}) == true}
     func nfcRequiresRefresh(){mutationStatus="NFC-Schreibschutz: Träger zuerst aktuell online bestätigen."}
@@ -931,8 +982,15 @@ struct MainView: View {
     @Environment(\.dynamicTypeSize) private var dashboardTypeSize
     @AppStorage("filamentlager.appearance") private var appearance="system"
     @AppStorage("filamentlager.spoolShape") private var spoolShape="automatic"
+    @AppStorage("filamentlager.spoolBodyMode") private var spoolBodyMode=SpoolBodyAppearance.realisticMode
+    @AppStorage("filamentlager.spoolBodyColors") private var spoolBodyColors=""
+    @State private var spoolBodyVendor=""
     @State private var newServer=""
     @State private var query=""
+    @AppStorage("filamentlager.inventorySort") private var inventorySort="name"
+    @AppStorage("filamentlager.inventoryGrouping") private var inventoryGrouping="material"
+    @State private var menuStatusActive=false
+    @State private var cameraConfigOnly=false
     @State private var manual=""
     @State private var pendingURL:URL?
     @State private var confirmWrite=false
@@ -966,7 +1024,7 @@ struct MainView: View {
             homeTab.tabItem { Label("Start",systemImage:"house") }.tag(4)
             inventoryTab.tabItem { Label("Bestand", systemImage: "shippingbox") }.tag(0)
             scanTab.tabItem { Label("Scannen", systemImage: "barcode.viewfinder") }.tag(1)
-            printerTab.tabItem { Label("Drucker", systemImage: "printer") }.tag(2)
+            labelsTab.tabItem { Label("Etiketten", systemImage: "printer") }.tag(2)
             serverTab.tabItem { Label("Menü", systemImage: "ellipsis.circle") }.tag(3)
         }
     }
@@ -977,7 +1035,7 @@ struct MainView: View {
             .sheet(isPresented: $camera, onDismiss: cameraDismissed) {
                 CodeScanner { code in
                     capturePoolCameraProof(code)
-                    handleScanned(code, deferPairing: true, configOnly: selectedTab == 3)
+                    handleScanned(code, deferPairing: true, configOnly: cameraConfigOnly)
                     camera = false
                 }
             }
@@ -1021,7 +1079,9 @@ struct MainView: View {
         AnyView(stockDetailSheetView)
             .task {
                 if model.endpoint == nil { selectedTab = 3 }
-                await model.refresh()
+                model.setForeground(scenePhase == .active)
+                if let connected=connectivity.reachable{model.setNetworkReachable(connected)}
+                await model.autoRefreshIfNeeded()
             }
             .onReceive(nfc.$result.compactMap { $0 }) { value in
                 if carrierSetup == nil && refillSetup == nil && mobileEditor == nil && !labelChooser && assignmentInput==nil && !rollInfo && !inventoryReview && stockDetail==nil { selectedTab = 1; handleScanned(value) }
@@ -1036,12 +1096,12 @@ struct MainView: View {
             .onChange(of:scenePhase){phase in
                 model.setForeground(phase == .active)
                 if phase == .active {Task{await model.autoRefreshIfNeeded()}}
-                else if phase == .background {model.markStale();nfc.cancel()}
+                else if phase == .background {nfc.cancel()}
             }
             .onChange(of:connectivity.reachable){connected in
                 model.setNetworkReachable(connected)
-                if connected && scenePhase == .active{Task{await model.autoRefreshIfNeeded()}}
-                if !connected{model.markStale();nfc.cancel()}
+                if connected == true && scenePhase == .active{Task{await model.autoRefreshIfNeeded()}}
+                if connected == false{nfc.cancel()}
             }
             .onReceive(syncClock){_ in if scenePhase == .active{Task{await model.autoRefreshIfNeeded()}}}
         )
@@ -1070,11 +1130,34 @@ struct MainView: View {
     }
 
     private var filteredStock: [Spool] {
-        model.stock.filter { spool in
+        let eligible=model.stock.filter { spool in
             if let review=model.reviewState,review.scopeActive,!review.confirmedIDs.contains(spool.id){return false}
-            let searchText = spool.hl + " " + spool.title + " " + (spool.filament?.material ?? "")
+            let searchText=[spool.hl,spool.title,spool.filament?.material ?? "",spool.filament?.vendor?.name ?? "",spool.location ?? ""].joined(separator:" ")
             return query.isEmpty || searchText.localizedCaseInsensitiveContains(query)
         }
+        return InventoryPresentation.sorted(eligible,choice:inventorySort)
+    }
+    private func groupKey(_ spool:Spool)->String {
+        InventoryPresentation.group(spool,choice:inventoryGrouping)
+    }
+    private struct StockGroup:Identifiable {
+        let id:String
+        let rows:[Spool]
+    }
+    private var stockGroups:[StockGroup] {
+        let groups=Dictionary(grouping:filteredStock){groupKey($0)}
+        return groups.keys.sorted{$0.localizedStandardCompare($1) == .orderedAscending}.map{StockGroup(id:$0,rows:groups[$0] ?? [])}
+    }
+    private var statusSymbol:(String,Color,String) {
+        if model.endpoint==nil{return ("wifi.slash",.secondary,"Kein Server ausgewählt")}
+        if !model.offlineError.isEmpty{return ("exclamationmark.circle.fill",.red,"Verbindungsfehler")}
+        if model.busy{return ("arrow.triangle.2.circlepath",.secondary,"Synchronisierung läuft")}
+        if !model.freshPhysical || onlinePendingCount>0 || !model.queuedEdits.isEmpty{return ("exclamationmark.circle.fill",.orange,"Status prüfen")}
+        return ("checkmark.circle.fill",.green,"Bestand aktuell")
+    }
+    private var statusButton:some View {
+        Button{selectedTab=3;menuStatusActive=true}label:{Image(systemName:statusSymbol.0).foregroundStyle(statusSymbol.1)}
+            .accessibilityLabel(statusSymbol.2+" – Verbindungsdetails")
     }
 
     private var homeTab:some View {
@@ -1082,7 +1165,7 @@ struct MainView: View {
             ScrollView {
                 VStack(alignment:.leading,spacing:8){
                     DashboardStatus(name:model.serverNames[model.origin] ?? "Filamentlager",fresh:model.freshPhysical,count:model.freshPhysical ? model.stock.count:nil,needsReview:model.reviewFresh && model.reviewState?.scopeActive==true ? model.reviewNeedsIDs.count:nil)
-                    LazyVGrid(columns:dashboardColumns,spacing:8){
+                    DashboardEqualRowLayout(singleColumn:dashboardTypeSize.isAccessibilitySize,spacing:8){
                     homeAction("Rolle erfassen",detail:"Zustand und Foto, dann Schritt für Schritt",icon:"plus.circle.fill"){
                         assignmentInput=AssignmentInput(origin:model.origin,intent:.newRoll)
                     }
@@ -1096,34 +1179,50 @@ struct MainView: View {
                     }
                     if model.endpoint==nil{Text("Server im Menü verbinden.").font(.caption).foregroundStyle(.secondary)}
                 }.padding(.horizontal,12).padding(.vertical,8)
-            }.navigationTitle("Filamentlager").navigationBarTitleDisplayMode(.inline)
+            }.navigationTitle("Filamentlager").navigationBarTitleDisplayMode(.inline).toolbar{ToolbarItem(placement:.navigationBarTrailing){statusButton}}
         }
-    }
-    private var dashboardColumns:[GridItem] {
-        dashboardTypeSize.isAccessibilitySize ? [GridItem(.flexible())]:[GridItem(.flexible(),spacing:8),GridItem(.flexible())]
     }
     private func homeAction(_ title:String,detail:String,icon:String,action:@escaping()->Void)->some View {
         Button(action:action){
             VStack(alignment:.leading,spacing:5){
-                HStack(alignment:.center,spacing:7){Image(systemName:icon).font(.headline.bold()).foregroundStyle(Color.accentColor).padding(6).background(Color.accentColor.opacity(0.12),in:RoundedRectangle(cornerRadius:8));Text(title).font(.headline).fixedSize(horizontal:false,vertical:true)}
+                HStack(alignment:.top,spacing:7){Image(systemName:icon).font(.headline.bold()).foregroundStyle(Color.accentColor).padding(6).background(Color.accentColor.opacity(0.12),in:RoundedRectangle(cornerRadius:8));Text(title).font(.headline).fixedSize(horizontal:false,vertical:true).padding(.top,4)}
                 Text(detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
-            }.padding(10).frame(maxWidth:.infinity,minHeight:88,alignment:.topLeading).background(Color.secondary.opacity(0.075),in:RoundedRectangle(cornerRadius:14)).overlay(RoundedRectangle(cornerRadius:14).strokeBorder(Color.primary.opacity(0.06))).contentShape(Rectangle())
+            }.padding(10).frame(maxWidth:.infinity,minHeight:88,maxHeight:.infinity,alignment:.topLeading).background(Color.secondary.opacity(0.075),in:RoundedRectangle(cornerRadius:14)).overlay(RoundedRectangle(cornerRadius:14).strokeBorder(Color.primary.opacity(0.06))).contentShape(Rectangle())
         }.buttonStyle(.plain).disabled(model.endpoint==nil).accessibilityElement(children:.combine)
     }
     private var inventoryTab: some View {
         NavigationStack {
             List {
-                inventorySummary
-                if !model.queuedEdits.isEmpty{pendingDataSection}
-                if onlinePendingCount>0{pendingOnlineSection}
-                Section("Filamente (\(filteredStock.count))") {
-                    ForEach(filteredStock) { spool in spoolRow(spool) }
+                if filteredStock.isEmpty {
+                    Text(query.isEmpty ? "Keine bestätigten Rollen im Bestand." : "Keine passenden Rollen.").foregroundStyle(.secondary)
+                } else if inventoryGrouping=="none" {
+                    ForEach(filteredStock){spool in spoolRow(spool)}
+                } else {
+                    ForEach(stockGroups){group in
+                        Section(group.id){ForEach(group.rows){spool in spoolRow(spool)}}
+                    }
                 }
             }
-            .searchable(text: $query)
+            .searchable(text:$query)
             .refreshable { await model.refresh() }
             .navigationTitle("Bestand")
+            .toolbar {
+                ToolbarItem(placement:.navigationBarTrailing){
+                    Menu {
+                        Picker("Sortierung",selection:$inventorySort){Text("Name").tag("name");Text("Material").tag("material");Text("Hersteller").tag("manufacturer");Text("Restmenge").tag("remaining")}
+                        Picker("Gruppierung",selection:$inventoryGrouping){Text("Keine").tag("none");Text("Material").tag("material");Text("Hersteller").tag("manufacturer")}
+                    }label:{Label("Sortieren und gruppieren",systemImage:"arrow.up.arrow.down")}
+                }
+                ToolbarItem(placement:.navigationBarTrailing){statusButton}
+            }
         }
+    }
+    private var statusView:some View {
+        List {
+            inventorySummary
+            if !model.queuedEdits.isEmpty{pendingDataSection}
+            if onlinePendingCount>0{pendingOnlineSection}
+        }.navigationTitle("Verbindung & Vorgänge")
     }
 
     private var inventorySummary: some View {
@@ -1251,18 +1350,25 @@ struct MainView: View {
     private var scanTab: some View {
         NavigationStack {
             List {
-                scannerSection
-                enrollmentSection
-                if let scan = model.scan {
-                    Section("Scanergebnis") {
-                        Text(model.raw).font(.caption)
-                        result(scan)
-                    }
+                Section {
+                    Button{cameraConfigOnly=false;pairingError="";camera=true}label:{Label("QR / Barcode scannen",systemImage:"barcode.viewfinder").font(.headline)}.padding(.vertical,8)
+                    Button{pairingError="";nfc.read()}label:{Label("NFC-Tag lesen",systemImage:"wave.3.right").font(.headline)}.padding(.vertical,8).disabled(!NFCController.available)
                 }
-                photoSection
-            }
-            .navigationTitle("Scannen")
+                if let scan=model.scan {
+                    Section("Scanergebnis"){Text(model.raw).font(.caption);result(scan)}
+                }
+                if !nfc.status.isEmpty{Text(nfc.status).font(.caption).foregroundStyle(.secondary)}
+                pairingErrorView
+            }.navigationTitle("Scannen").toolbar{ToolbarItem(placement:.navigationBarTrailing){statusButton}}
         }
+    }
+    private var advancedCaptureView:some View {
+        List {
+            scannerSection
+            enrollmentSection
+            photoSection
+            if let scan=model.scan{Section("Scanergebnis"){Text(model.raw).font(.caption);result(scan)}}
+        }.navigationTitle("Weitere Erfassung")
     }
 
     private var enrollmentSection:some View {
@@ -1278,9 +1384,8 @@ struct MainView: View {
         Section("Lesen") {
             Button("Rolle zuweisen / umsetzen"){assignmentInput=AssignmentInput(origin:model.origin,intent:.placement)}.buttonStyle(.borderless).disabled(model.endpoint==nil)
             Button("NFC & Etikett erstellen"){labelChooser=true}.buttonStyle(.borderless).disabled(model.endpoint==nil)
-            Button("A4 Etikettenbogen (24×40 mm)"){batchLabels=true}.buttonStyle(.borderless).disabled(model.endpoint==nil)
             Button("NFC-Tag lesen") { nfc.read() }.disabled(!NFCController.available)
-            Button("Barcode / QR scannen") { camera = true }
+            Button("Barcode / QR scannen") { cameraConfigOnly=false;camera = true }
             TextField("HL-ID, Artikelcode oder Einrichtungs-QR-Text", text: $manual)
                 .textInputAutocapitalization(.never).autocorrectionDisabled()
             Button("Code prüfen") { handleScanned(manual) }
@@ -1327,17 +1432,24 @@ struct MainView: View {
         }
     }
 
-    private var printerTab: some View {
+    private var labelsTab:some View {
         NavigationStack {
             List {
-                printerSection
-                manualBambuPrinterSection
-                carrierSection
-                refillSection
-            }
-            .navigationTitle("Drucker & Träger")
-            .refreshable { await model.refresh() }
+                Section("Etikettenbögen"){
+                    Button{batchLabels=true}label:{Label("A4-Bogen (24 × 40 mm)",systemImage:"printer.fill").font(.headline)}
+                        .disabled(model.endpoint==nil)
+                    Text("QR-Etiketten vorbereiten, als PDF sichern oder per AirPrint drucken.").font(.caption).foregroundStyle(.secondary)
+                }
+            }.navigationTitle("Etiketten").toolbar{ToolbarItem(placement:.navigationBarTrailing){statusButton}}
         }
+    }
+    private var threeDPrinterView:some View {
+        List {
+            printerSection
+            manualBambuPrinterSection
+            carrierSection
+            refillSection
+        }.navigationTitle("3D-Drucker & Träger").refreshable {await model.refresh()}
     }
 
     private var printerSection: some View {
@@ -1445,13 +1557,36 @@ struct MainView: View {
     private var appVersionSection:some View {
         Section("Filamentlager") {Text(appVersionDescription).font(.footnote).textSelection(.enabled)}
     }
+    private var spoolBodyVendors:[String] {
+        SpoolBodyAppearance.vendorChoices(model.stock.compactMap{$0.filament?.vendor?.name})
+    }
+    private var spoolBodyPreview:Spool? {
+        if let key=SpoolBodyAppearance.vendorKey(spoolBodyVendor) {
+            return model.stock.first{SpoolBodyAppearance.vendorKey($0.filament?.vendor?.name)==key} ?? model.stock.first
+        }
+        return model.stock.first
+    }
     private var serverTab: some View {
         NavigationStack {
             Form {
+                Section("Verwaltung") {
+                    NavigationLink{threeDPrinterView}label:{Label("3D-Drucker & Träger",systemImage:"cube")}
+                    NavigationLink{advancedCaptureView}label:{Label("Weitere Erfassung & NFC",systemImage:"qrcode")}
+                    Button{menuStatusActive=true}label:{Label("Verbindung & Vorgänge",systemImage:statusSymbol.0)}
+                }
                 Section("Darstellung") {
                     Picker("Design",selection:$appearance){Text("System").tag("system");Text("Hell").tag("light");Text("Dunkel").tag("dark")}.pickerStyle(.segmented)
                     Picker("Spulensymbol",selection:$spoolShape){Text("Automatisch nach Hersteller").tag("automatic");Text("3 Speichen").tag("3");Text("4 Speichen").tag("4");Text("5 Speichen").tag("5");Text("6 Speichen").tag("6")}
-                    HStack {SpoolGlyph(colors:model.stock.first?.filament?.colors ?? [],vendor:model.stock.first?.filament?.vendor?.name);Text("Nur Darstellung auf diesem Gerät. Keine Änderung im Lager.").font(.caption)}
+                    Picker("Spulenfarbe",selection:$spoolBodyMode){Text("Filamentwicklung (realistisch)").tag(SpoolBodyAppearance.realisticMode);Text("Farbrand wie bisher").tag(SpoolBodyAppearance.filamentTintedMode)}
+                    if !SpoolBodyAppearance.isFilamentTinted(spoolBodyMode),!spoolBodyVendors.isEmpty {
+                        Picker("Hersteller-Körperfarbe",selection:Binding(get:{spoolBodyVendors.contains(spoolBodyVendor) ? spoolBodyVendor:""},set:{spoolBodyVendor=$0})){Text("Hersteller wählen").tag("");ForEach(spoolBodyVendors,id:\.self){Text($0).tag($0)}}
+                        if spoolBodyVendors.contains(spoolBodyVendor) {
+                            Picker("Spulenkörper",selection:Binding(get:{SpoolBodyAppearance.preset(for:spoolBodyVendor,encoded:spoolBodyColors)},set:{spoolBodyColors=SpoolBodyAppearance.updating($0,for:spoolBodyVendor,encoded:spoolBodyColors)})){
+                                ForEach(SpoolBodyPreset.allCases,id:\.rawValue){Text($0.label).tag($0)}
+                            }
+                        }
+                    }
+                    HStack {SpoolGlyph(colors:spoolBodyPreview?.filament?.colors ?? [],vendor:spoolBodyPreview?.filament?.vendor?.name);Text("Nur Darstellung auf diesem Gerät. Ohne Auswahl bleibt der Spulenkörper neutral; Hersteller können verschiedene Spulen verwenden.").font(.caption)}
                 }
                 if model.endpoint==nil {savedServersSection;addServerSection}
                 else {Section("Verbindung"){NavigationLink{Form{savedServersSection;addServerSection;advancedWebSection}.navigationTitle("Server & Verbindung")}label:{Label("Server & Verbindung",systemImage:"server.rack")}}}
@@ -1459,7 +1594,7 @@ struct MainView: View {
                     NavigationLink{Form{appVersionSection;Section("Über Filamentlager"){Text("Dein Filamentbestand, NFC- und QR-Etiketten, geführte Aufnahme und zentrale Druckerzuordnung.");Text("Die App arbeitet mit ausgewähltem HTTPS-Server. Original-RFID bleibt geschützt. Keine Druckerbefehle durch Etikettaktionen.").font(.caption)}}.navigationTitle("Über die App")}label:{Label("Über die App",systemImage:"info.circle")}
                     Text(appVersionDescription).font(.caption).foregroundStyle(.secondary)
                 }
-            }.navigationTitle("Menü")
+            }.navigationTitle("Menü").navigationDestination(isPresented:$menuStatusActive){statusView}
         }
     }
 
@@ -1506,6 +1641,7 @@ struct MainView: View {
         Section("Server hinzufügen") {
             Button("Einrichtungs-QR vom Filament Manager scannen") {
                 pairingError = ""
+                cameraConfigOnly = true
                 camera = true
             }.disabled(model.mutationBusy || model.dataMutationBusy)
             TextField("Einrichtungs-QR-Text einfügen", text: $manualPairing)
@@ -1603,7 +1739,7 @@ struct MainView: View {
 
     private func capturePoolCameraProof(_ raw:String){
         cameraPoolProof=nil
-        guard selectedTab != 3,let ep=model.endpoint,model.carriers?.poolAvailable==true,case .carrier(let ref)=ep.classify(raw),
+        guard !cameraConfigOnly,let ep=model.endpoint,model.carriers?.poolAvailable==true,case .carrier(let ref)=ep.classify(raw),
               let row=model.carriers?.labelPool?.first(where:{$0.id==ref && $0.state=="reserved"}),let url=row.exactURL(ep),raw==url.absoluteString else{return}
         var prior:Int?
         if case .spool(let sid)?=model.scan,model.stock.contains(where:{$0.id==sid}){prior=sid}

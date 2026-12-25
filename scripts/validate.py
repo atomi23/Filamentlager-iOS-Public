@@ -37,7 +37,7 @@ check((width,height,depth,color_type)==(1024,1024,8,2),"app icon RGB opaque 1024
 pbx=(ROOT/"Filamentlager.xcodeproj/project.pbxproj").read_text()
 asset_id=hashlib.sha256(b"App/Assets.xcassetsbuild").hexdigest()[:24].upper()
 check("lastKnownFileType=folder.assetcatalog" in pbx and ("isa=PBXResourcesBuildPhase;buildActionMask=2147483647;files=("+asset_id) in pbx and pbx.count("ASSETCATALOG_COMPILER_APPICON_NAME=AppIcon")==2,"Xcode resource and AppIcon config")
-check(pbx.count("MARKETING_VERSION=0.1.15;CURRENT_PROJECT_VERSION=16")==2,"version 0.1.15 build 16")
+check(pbx.count("MARKETING_VERSION=0.1.16;CURRENT_PROJECT_VERSION=17")==2,"version 0.1.16 build 17")
 print("ICON_AND_COLOR_STATIC_PASS")
 check('endpoint.url("/mobile/api/v1/edit")' in source and 'get("/mobile/api/v1/state"' in source and 'options:.atomic' in source,"atomic mobile edit queue and restricted endpoint")
 check("markAttempt(id:" in ui and "canWriteNFC" in ui and "freshPhysical" in ui,"persisted retry and online physical gates")
@@ -190,7 +190,7 @@ check('sheet(item:$stockDetail)' in main and 'stockDetail==nil' in main and 'Sto
 check('RollInfoPolicy.weightDescription' in stockDetail and 'BambuAliasPolicy.label' in stockDetail and 'NativeAssignmentWizard' in stockDetail and 'DetailNFCWriter' in stockDetail and 'DetailQRReprint' in stockDetail and 'NativeInventoryReview(model:model,origin:input.origin,initialSpoolID:s.id)' in stockDetail and 'model.ownNFC' in stockDetail and 'protectedOriginal' in stockDetail,"exact display, guarded existing label actions, review and placement")
 print("STOCK_ROW_DETAILS_STATIC_PASS")
 
-check('dashboardTypeSize.isAccessibilitySize' in main and 'LazyVGrid(columns:dashboardColumns,spacing:8)' in main and 'minHeight:88' in main and 'navigationBarTitleDisplayMode(.inline)' in main and 'ViewThatFits(in:.horizontal)' in design and 'Rollen im Bestand' in design,"compact two-column dashboard, accessibility single column and adaptive status")
+check('dashboardTypeSize.isAccessibilitySize' in main and 'DashboardEqualRowLayout(singleColumn:dashboardTypeSize.isAccessibilitySize,spacing:8)' in main and 'sizeThatFits(ProposedViewSize(width:columnWidth,height:nil))' in design and 'DashboardLayoutMetrics(' in design and 'minHeight:88' in main and 'navigationBarTitleDisplayMode(.inline)' in main and 'ViewThatFits(in:.horizontal)' in design and 'Rollen im Bestand' in design,"compact two-column dashboard, accessibility single column and adaptive status")
 print("COMPACT_DASHBOARD_STATIC_PASS")
 
 check('writableSlots="writable_slots"' in manual and 'MANUAL_CONFIRM_REQUIRED' in manual and 'physicalSlotClearConfirmed="physical_slot_clear_confirmed"' in manual and 'slot=="EXT" ? nil:true' in manual and 'state.permits(slot)' in manual,"scoped A1+EXT contract; clear confirmation key only for A1")
@@ -235,3 +235,11 @@ for unit in ('3','\u00b3'):
     check(re.findall(label_patterns['density'],f'Density: 1.27 g/cm{unit}',re.I)==['1.27'],"literal density unit capture")
 check(re.findall(label_patterns['nozzle'],'D\u00fcse:200\u2013210\u00b0C @50\u2013100mm/s',re.I)==[('200','210','50','100')],"German nozzle literal")
 print("OCR_UNICODE_REGEX_STATIC_PASS")
+
+# Keep next-build presentation contracts in the ordinary validation command.
+import subprocess,sys
+subprocess.run([sys.executable,str(ROOT/"scripts/validate_presentation.py")],check=True)
+
+subprocess.run([sys.executable,str(ROOT/"scripts/validate_navigation.py")],check=True)
+
+subprocess.run([sys.executable,str(ROOT/"scripts/validate_lifecycle.py")],check=True)
