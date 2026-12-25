@@ -24,3 +24,10 @@ assert 'encodeIfPresent(manufacturerLabelSN' in e and 'manufacturerSerial!.caseI
 assert 'result.matches(serverID:serverID,spoolID:id,rowIdentity:identity,raw:raw)' in m
 assert 'readPrintedLabelSN' in (r/'App/NativeRollInfo.swift').read_text(encoding='utf-8')
 print('PASS 7 additional identity/review/readback invariants')
+
+# Server-generation tokens are UUIDs at both calls and the async readback boundary.
+assert "private var generation = UUID()" in m
+assert "host:String,g:UUID) async->Bool" in m
+assert "host:String,g:Int) async->Bool" not in m
+assert m.count("await verifyPrintedLabelSN(")==2
+print("PASS UUID generation token type invariant")
