@@ -129,7 +129,7 @@ private enum AssignmentStage {
             case .pack(let id):
                 NativePackSetup(model:model,input:PackSetupInput(origin:input.origin,spoolID:id),onComplete:{stage = .location(id)})
             case .label(let id):
-                IntakeLabelPage(model:model,nfc:nfc,origin:input.origin,spoolID:id,onPool:{routeLabelClaim($0)},onSkip:{skipLabelToLocation(id)},onExisting:{other in if other==id || savedRole==nil{routeToSpool(other)}},onBack:{nfc.cancel();returnToRole(id)},preserveRole:savedRole?.spoolID==id,expectedServer:input.labelServerID ?? savedRole?.serverID ?? guidedServerID,expectedRow:savedRole?.rowIdentity,allowAttachedCapture:savedRole?.verifiedShelf != nil,onAttachedProof:{initialAttachedProof=$0})
+                IntakeLabelPage(model:model,nfc:nfc,origin:input.origin,spoolID:id,onPool:{routeLabelClaim($0)},onSkip:{skipLabelToLocation(id)},onExisting:{other in if other==id || savedRole==nil{routeToSpool(other)}},onBack:{nfc.cancel();returnToRole(id)},preserveRole:savedRole?.spoolID==id,expectedServer:input.labelServerID ?? savedRole?.serverID ?? guidedServerID,expectedRow:savedRole?.rowIdentity,allowAttachedCapture:savedRole?.verifiedShelf != nil,skipTitle:input.reviewedLabelPin == nil ? "Ohne Etikett ins Regal / Lager":"Ohne Etikett zur Bestandsprüfung",onAttachedProof:{initialAttachedProof=$0})
             }
         }
     }
@@ -1012,6 +1012,7 @@ private struct IntakeLabelPage:View {
     var expectedServer:String?=nil
     var expectedRow:String?=nil
     var allowAttachedCapture=false
+    var skipTitle="Ohne Etikett ins Regal / Lager"
     var onAttachedProof:((InitialAttachedQRProof?)->Void)?=nil
     @State private var attachedSurface:AttachedQRSurface?
     @State private var attachedCaptureTime:TimeInterval?
@@ -1067,7 +1068,7 @@ private struct IntakeLabelPage:View {
                         if preserveRole{Text("Die aktuell gespeicherte Rolle bleibt ausgewählt. Bitte ihren eigenen Aufkleber prüfen.").font(.caption)}else{Button("Zu dieser vorhandenen Rolle wechseln"){openConflictingRole(conflict)}.buttonStyle(.borderedProminent).disabled(checking || model.busy || !model.onlinePoolEdits.isEmpty)}
                     }.padding(10).background(Color.orange.opacity(0.08),in:RoundedRectangle(cornerRadius:10))
                 }
-                Button("Ohne Etikett ins Regal / Lager",action:onSkip).buttonStyle(.bordered).controlSize(.large).disabled(!canContinueWithoutLabel)
+                Button(skipTitle,action:onSkip).buttonStyle(.bordered).controlSize(.large).disabled(!canContinueWithoutLabel)
                 if let job=model.queuedEdits.first(where:{$0.operation.spoolID==spoolID && $0.requiresNoCarrier==true && $0.status != .conflict}){
                     Button("Offenen Lagerort-Vorgang prüfen"){
                         checking=true;Task{await model.userRefresh();await model.retryGuidedLocation(job);checking=false}

@@ -189,6 +189,7 @@ public struct OfflineData:Codable {
     public var reviewEdits:[PendingReview]?
     public var bambuManualEdits:[PendingBambuManual]?
     public var labelEvidenceEdits:[PendingLabelEvidence]?
+    public var visualColorEdits:[PendingVisualColor]?
     public var carrierKindEdits:[PendingCarrierKind]?
     public var spoolDesignPending:[String:PendingSpoolDesign]?
     public var aliasOperations:[AliasDurableOperation]?

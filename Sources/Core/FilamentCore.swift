@@ -1226,6 +1226,19 @@ public extension LANClient {
 }
 
 public extension LANClient {
+    func visualColorCapability() async throws->VisualColorCapability {try await get("/mobile/api/v1/product/visual-color",as:VisualColorCapability.self)}
+    func visualColorOverlay(productID:Int,spoolID:Int) async throws->VisualColorSnapshot {
+        guard productID>0,spoolID>0 else{throw APIError.invalidData}
+        let result=try await get("/mobile/api/v1/product/\(productID)/visual-color/\(spoolID)",as:VisualColorSnapshot.self)
+        guard result.productID==productID,result.spoolID==spoolID else{throw APIError.invalidData};return result
+    }
+    func saveVisualColorOverlay(_ op:VisualColorOperation,capability:VisualColorCapability) async throws->VisualColorReceipt {
+        let request=try op.request(endpoint:endpoint,capability:capability)
+        let pair=try await session.data(for:request);try checkAvailability(pair.1,pair.0,operation:op.operationID,server:op.serverID)
+        guard let http=pair.1 as? HTTPURLResponse,[200,409].contains(http.statusCode),let final=http.url,endpoint.owns(final),pair.0.count<=256*1024 else{throw APIError.badResponse}
+        let r=try JSONDecoder().decode(VisualColorReceipt.self,from:pair.0)
+        if http.statusCode==200,r.matches(op){return r};if http.statusCode==409,r.exactConflict(op){return r};throw APIError.invalidData
+    }
     func labelEvidence(productID:Int,spoolID:Int) async throws->LabelEvidenceSnapshot {
         guard productID>0,spoolID>0 else{throw APIError.invalidData}
         let value=try await get("/mobile/api/v1/product/\(productID)/label-evidence/\(spoolID)",as:LabelEvidenceSnapshot.self)

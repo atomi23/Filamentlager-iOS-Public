@@ -6,9 +6,9 @@ struct StockDetailInput:Identifiable {
     let spoolID:Int
 }
 private enum StockDetailAction:Identifiable {
-    case edit,placement,carrier,existingCarrier(CarrierSetupInput),label(AssignmentInput),pack,refill(String),qr(ExactExistingLabelReprint),nfc(GuidedActiveNFCIdentity),bambu(String),review,spoolDesign,aliasReplacement
+    case edit,placement,carrier,existingCarrier(CarrierSetupInput),label(AssignmentInput),pack,refill(String),qr(ExactExistingLabelReprint),nfc(GuidedActiveNFCIdentity),bambu(String),review,spoolDesign,aliasReplacement,visualColor(VisualColorProof)
     var id:String {
-        switch self{case .edit:return "edit";case .placement:return "placement";case .carrier:return "carrier";case .existingCarrier:return "existing-carrier";case .label:return "label";case .pack:return "pack";case .refill:return "refill";case .qr:return "qr";case .nfc:return "nfc";case .bambu:return "bambu";case .review:return "review";case .spoolDesign:return "spool-design";case .aliasReplacement:return "alias-replacement"}
+        switch self{case .edit:return "edit";case .placement:return "placement";case .carrier:return "carrier";case .existingCarrier:return "existing-carrier";case .label:return "label";case .pack:return "pack";case .refill:return "refill";case .qr:return "qr";case .nfc:return "nfc";case .bambu:return "bambu";case .review:return "review";case .spoolDesign:return "spool-design";case .aliasReplacement:return "alias-replacement";case .visualColor:return "visual-color"}
     }
 }
 /// A stock tap only reads existing information. Changed data is handled by explicit contextual editors.
@@ -35,6 +35,41 @@ private enum StockDetailAction:Identifiable {
     @State private var evidenceSaving=false
     @State private var labelEvidence:ProductLabelEvidence?
     @State private var labelEvidenceRead=false
+    @State private var visualProof:VisualColorProof?
+    @State private var visualTicket=UUID()
+    @State private var visualChecking=false
+    @State private var visualRetrying=false
+    @Environment(\.scenePhase) private var visualScenePhase
+    private var currentVisualProof:VisualColorProof? {
+        guard let proof=visualProof,visualScenePhase == .active,proof.snapshot.spoolID==input.spoolID,proof.origin==input.origin,model.visualColorProofCurrent(proof) else{return nil};return proof
+    }
+    private var visualJob:PendingVisualColor?{model.onlineVisualColorEdits.first(where:{$0.operation.spoolID==input.spoolID})}
+    private func refreshVisualColor() async {
+        let ticket=UUID();visualTicket=ticket;visualProof=nil;visualChecking=true
+        let proof=await model.loadVisualColor(spoolID:input.spoolID)
+        guard ticket==visualTicket,input.origin==model.origin,visualScenePhase == .active,!Task.isCancelled else{return}
+        visualChecking=false
+        if let proof=proof,model.visualColorProofCurrent(proof),proof.snapshot.spoolID==input.spoolID{visualProof=proof}
+    }
+    private func clearVisualProof(){visualTicket=UUID();visualProof=nil;visualChecking=false}
+    private func visualColorSection(_ s:Spool)->some View {VStack(alignment:.leading,spacing:6){
+        if let proof=currentVisualProof {
+            Text("Visuelle Filamentfarbe (Näherung)").font(.headline)
+            if let visual=proof.snapshot.visual {
+                MaterialColorSwatches(colors:visual.displayHexes.compactMap{FilamentColor.parse($0)},vendor:s.filament?.vendor?.name,spoolDesign:model.spoolDesign(for:s))
+                Text("Benutzergewählter Hauptfarbton #"+visual.primaryHex+"; Palette in gewählter Reihenfolge. Keine native Herstellerfarbe, kein Druckprofil.").font(.caption)
+            }else{Text("Noch keine visuelle Näherung hinterlegt.").font(.caption)}
+            if visualJob==nil{actionButton("Visuelle Farbe / Farbpalette bearbeiten",icon:"paintpalette"){guard model.visualColorProofCurrent(proof) else{return};action = .visualColor(proof)}.disabled(visualChecking || visualRetrying || model.busy || model.mutationBusy || model.dataMutationBusy)}
+        }else if s.filament?.colors.isEmpty != false {
+            Text(visualChecking ? "Farbfreigabe wird gelesen" : "Keine freigegebene visuelle Farbkorrektur geladen. Der native Farbwert bleibt unbekannt.").font(.caption).foregroundStyle(.secondary)
+        }
+        if let job=visualJob {
+            Text(job.status == .conflict ? "Farbvorgang abgelehnt; bestehender Stand bleibt." : "Visueller Farbwert: Originalvorgang noch offen.").font(.caption).foregroundStyle(.orange)
+            if job.status == .conflict {Button("Abgelehnten Farbwert abschließen"){model.dismissVisualColorConflict(job);Task{await refreshVisualColor()}}.buttonStyle(.bordered).disabled(model.dataMutationBusy)}
+            else {Button(job.receipt==nil ? "Denselben Farb-Vorgang bewusst prüfen" : "Vorhandenen Farbbeleg erneut lesen"){guard !visualRetrying else{return};visualRetrying=true;Task{if !model.freshPhysical{await model.userRefresh()};await model.retryVisualColor(job);await refreshVisualColor();visualRetrying=false}}.buttonStyle(.bordered).disabled(visualChecking || visualRetrying || model.busy || model.mutationBusy || model.dataMutationBusy)}
+            if !model.visualColorStatus.isEmpty{Text(model.visualColorStatus).font(.caption)}
+        }
+    }}
     private func refreshLabelEvidence() async {
         printedLabel=await model.readPrintedLabelSN(spoolID:input.spoolID)
         carrierKindState=await model.readCarrierKind(spoolID:input.spoolID)
@@ -55,18 +90,18 @@ private enum StockDetailAction:Identifiable {
         NavigationStack {
             ScrollView {
                 VStack(alignment:.leading,spacing:14){
-                    if let s=spool{identity(s);carrierKindSection(s);location(s);labelStatus(s);evidenceSection;actions(s)}
+                    if let s=spool{identity(s);visualColorSection(s);carrierKindSection(s);location(s);labelStatus(s);evidenceSection;actions(s)}
                     else{Label("Rolle nicht im geladenen Bestand",systemImage:"exclamationmark.triangle").font(.headline)}
                     if !model.freshPhysical{Text(model.cachedAt.map{"Offline / letzter gespeicherter Stand: "+$0.formatted()} ?? "Noch kein bestätigter Serverbestand").font(.caption).foregroundStyle(.orange)}
                     if carrierKindSaving || evidenceSaving{ProgressView("Änderung wird geprüft …")}else if model.busy{ProgressView("Bestand wird gelesen …")}
                     if !model.mobileStatus.isEmpty{Text(model.mobileStatus).font(.caption)}
-                    Button("Serverstand aktualisieren"){Task{await model.userRefresh();await refreshLabelEvidence()}}.buttonStyle(.bordered).disabled(model.busy || input.origin != model.origin)
+                    Button("Serverstand aktualisieren"){Task{clearVisualProof();await model.userRefresh();await refreshLabelEvidence();await refreshVisualColor()}}.buttonStyle(.bordered).disabled(model.busy || input.origin != model.origin)
                 }.padding(18).frame(maxWidth:.infinity,alignment:.leading)
             }.scrollDismissesKeyboard(.interactively).navigationTitle("Rollendetails").navigationBarTitleDisplayMode(.inline).toolbar{
                 ToolbarItemGroup(placement:.keyboard){Spacer();Button("Fertig"){UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),to:nil,from:nil,for:nil)}}
                 ToolbarItem(placement:.cancellationAction){Button("Schließen"){nfc.cancel();UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),to:nil,from:nil,for:nil);dismiss()}}
             }
-        }.sheet(item:$action,onDismiss:{nfc.cancel();Task{await model.userRefresh()}}){value in actionContent(value)}
+        }.sheet(item:$action,onDismiss:{nfc.cancel();Task{clearVisualProof();await model.userRefresh();await refreshVisualColor()}}){value in actionContent(value)}
         .confirmationDialog(carrierKindState?.isOriginalScope==true ? "Vollständige physische Bambu-Originalspule und Typ bestätigen?":"Spulentyp dieser physischen Rolle bestätigen?",isPresented:$chooseCarrierKind,titleVisibility:.visible){
             if let state=carrierKindState,state.editable,state.serverID==model.verifiedServerID,state.spoolID==input.spoolID{
                 ForEach(CarrierKind.allCases){kind in
@@ -88,7 +123,10 @@ private enum StockDetailAction:Identifiable {
             }
             Button("Abbrechen",role:.cancel){}
         }message:{Text("Nur diese tatsächliche Rolle: "+(spool?.hl ?? "unbekannt")+(carrierKindState?.isOriginalScope==true ? ". Ich bestätige eine vollständige physische Originalspule. Original-RFID, Druckerzuordnung, Gewicht und Bestand bleiben unverändert.":". Keine Stilllegung, kein neuer QR, keine Bestandsänderung."))}
-        .task{await model.userRefresh();await refreshLabelEvidence()}.onDisappear{nfc.cancel()}
+         .task{await model.userRefresh();await refreshLabelEvidence();await refreshVisualColor()}
+        .onChange(of:visualScenePhase){phase in if phase != .active{clearVisualProof()}}
+        .onChange(of:model.origin){_ in clearVisualProof()}
+        .onDisappear{nfc.cancel();clearVisualProof()}
     }
     private func carrierKindSection(_ s:Spool)->some View {VStack(alignment:.leading,spacing:5){
         if let state=carrierKindState,state.spoolID==s.id,state.serverID==model.verifiedServerID{
@@ -213,7 +251,56 @@ private enum StockDetailAction:Identifiable {
                 if let sid=model.verifiedServerID,let row=model.reviewState?.rows.first(where:{$0.id==s.id && !$0.archived}){NativeInventoryReview(model:model,origin:input.origin,initialSpoolID:s.id,expectedServerID:sid,expectedRowIdentity:row.rowIdentity)}else{Text("Rollenidentität noch nicht eindeutig. Serverstand prüfen.")}
             case .spoolDesign:NativeSpoolDesignChoice(model:model,origin:input.origin,spoolID:s.id)
             case .aliasReplacement:AliasReplacementAvailabilityPage(model:model,nfc:nfc,origin:input.origin,spoolID:s.id)
+            case .visualColor(let proof):VisualColorOverlayEditor(model:model,proof:proof)
             }
         }else{Text("Server oder Rolle nicht mehr eindeutig.")}
+    }
+}
+
+
+// Future capability only. The current backend returns disabled/503 and cannot open this editor.
+@MainActor private struct VisualColorOverlayEditor:View {
+    @ObservedObject var model:Lager
+    let proof:VisualColorProof
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var phase
+    @State private var primary:String
+    @State private var palette:[String]
+    @State private var confirmed=false
+    @State private var sending=false
+    @State private var attempted=false
+    init(model:Lager,proof:VisualColorProof){self.model=model;self.proof=proof;_primary=State(initialValue:proof.snapshot.visual?.primaryHex ?? "");_palette=State(initialValue:proof.snapshot.visual?.orderedPaletteHexes ?? [])}
+    private var choice:VisualColorChoice {VisualColorChoice(primaryHex:primary,orderedPaletteHexes:palette)}
+    private var canSave:Bool{phase == .active && !sending && !attempted && !model.busy && !model.mutationBusy && !model.dataMutationBusy && confirmed && choice.valid && choice != proof.snapshot.visual && model.visualColorProofCurrent(proof)}
+    private func color(_ hex:String)->Color {guard let c=FilamentColor.parse(hex) else{return .gray};return Color(red:Double(c.red)/255,green:Double(c.green)/255,blue:Double(c.blue)/255)}
+    private func hex(_ value:Color)->String? {var r:CGFloat=0,g:CGFloat=0,b:CGFloat=0,a:CGFloat=0;guard UIColor(value).getRed(&r,green:&g,blue:&b,alpha:&a) else{return nil};func channel(_ v:CGFloat)->Int{Int((max(0,min(1,v))*255).rounded())};return String(format:"%02X%02X%02X",channel(r),channel(g),channel(b))}
+    private func colorInput(_ title:String,value:Binding<String>)->some View {HStack{ColorPicker(title,selection:Binding(get:{color(value.wrappedValue)},set:{if let v=hex($0){value.wrappedValue=v}}),supportsOpacity:false);TextField("RRGGBB",text:value).textInputAutocapitalization(.characters).autocorrectionDisabled().textFieldStyle(.roundedBorder)}}
+    var body:some View {
+        NavigationStack{ScrollView{VStack(alignment:.leading,spacing:12){
+            Text("Visuelle Farb-Näherung").font(.title2.bold())
+            if let s=model.stock.first(where:{$0.id==proof.snapshot.spoolID}){Text(s.title).font(.headline)}
+            Text("Nur die optische Darstellung dieser einzelnen Rolle. Herstellername, Produktname, Finish, native Farbe, Verlauf, Druckprofil, QR/NFC und Gewicht bleiben unverändert. Keine automatische Ableitung.").font(.caption)
+            if !model.visualColorProofCurrent(proof){Label("Serverfreigabe fehlt oder ist abgelaufen. Schließen und neu lesen.",systemImage:"exclamationmark.triangle").foregroundStyle(.orange)}
+            colorInput("Hauptfarbton",value:Binding(get:{primary},set:{primary=$0.uppercased();confirmed=false}))
+            Text("Optionale Reihenfolge der visuellen Palette (2 bis 6 verschiedene Farben, Hauptfarbton enthalten)").font(.caption)
+            if palette.isEmpty {Button("Mehrfarbige Näherung anlegen"){palette=["",""];confirmed=false}.buttonStyle(.bordered)}
+            else {
+                ForEach(palette.indices,id:\.self){i in
+                    VStack(alignment:.leading,spacing:4){
+                        colorInput("Farbe \(i+1)",value:Binding(get:{palette.indices.contains(i) ? palette[i]:""},set:{if palette.indices.contains(i){palette[i]=$0.uppercased();confirmed=false}}))
+                        HStack{Button("Nach oben"){guard i>0,palette.indices.contains(i) else{return};palette.swapAt(i,i-1);confirmed=false}.disabled(i==0);Button("Nach unten"){guard palette.indices.contains(i+1) else{return};palette.swapAt(i,i+1);confirmed=false}.disabled(i+1>=palette.count);Button("Entfernen",role:.destructive){if palette.indices.contains(i){palette.remove(at:i);confirmed=false}}}.font(.caption)
+                    }
+                }
+                if palette.count<6{Button("Farbe hinzufügen"){palette.append("");confirmed=false}.buttonStyle(.bordered)}
+                Button("Nur Einzelfarbe verwenden"){palette=[];confirmed=false}.buttonStyle(.bordered)
+            }
+            if !choice.valid{Text("Bitte gültige, unterschiedliche RGB-HEX-Werte wählen; keine Farbe ist vorausgewählt.").font(.caption).foregroundStyle(.secondary)}
+            Toggle("Ich bestätige eine rein visuelle Benutzer-Näherung, keinen Herstellerfarbcode.",isOn:$confirmed)
+            Button("Visuellen Farbwert speichern"){guard canSave else{return};let actual=choice;sending=true;attempted=true;Task{await model.saveVisualColor(proof,visual:actual,confirmed:true);sending=false}}.buttonStyle(.borderedProminent).disabled(!canSave)
+            if attempted,!model.visualColorStatus.isEmpty{Text(model.visualColorStatus).font(.caption)}
+            if sending{ProgressView("Originalvorgang wird geprüft")}
+            Button("Ohne weitere Änderung schließen"){dismiss()}.buttonStyle(.bordered).disabled(sending)
+        }.padding(20)}.navigationTitle("Visuelle Farbe").navigationBarTitleDisplayMode(.inline)}.interactiveDismissDisabled(sending)
+        .onChange(of:phase){new in if new != .active{confirmed=false}}
     }
 }

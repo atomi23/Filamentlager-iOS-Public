@@ -49,6 +49,11 @@ extension View {
     }
 }
 
+struct VisualColorProof:Equatable {
+    let origin:String,generation:UUID,epoch:UUID,baselineAt:Date,fetchedAt:Date,carrierID:String
+    let capability:VisualColorCapability,snapshot:VisualColorSnapshot
+}
+
 enum BambuPlacementSaveResult:Equatable { case confirmed,pending,rejected }
 
 @main struct FilamentlagerApp: App {
@@ -102,6 +107,7 @@ enum BambuPlacementSaveResult:Equatable { case confirmed,pending,rejected }
     @Published private(set) var offlineError=""
     @Published private(set) var dataMutationBusy=false
     @Published private(set) var mobileStatus=""
+    @Published private(set) var visualColorStatus=""
     @Published private(set) var inventoryReadFailure:WorkflowFailure?
     var locationAuthorityHold:Bool {inventoryReadFailure == .unavailable || queuedEdits.contains(where:{$0.failure == .unavailable && !$0.hasExactLocationReceipt && $0.status != .conflict && Set($0.operation.changes.keys)==["location"]})}
     @Published private(set) var cachedAt:Date?
@@ -1200,6 +1206,97 @@ enum BambuPlacementSaveResult:Equatable { case confirmed,pending,rejected }
             guard auxReadCurrent(g:g,epoch:epoch),value.serverID==sid else{return nil};return value
         }catch{guard auxReadCurrent(g:g,epoch:epoch),!InventoryReadLifecycle.isCancellation(error) else{return nil};mobileStatus="Produktaufnahme nicht online verfügbar: "+WorkflowFailure.classify(error).explanation;return nil}
     }
+    var onlineVisualColorEdits:[PendingVisualColor]{(offline.visualColorEdits ?? []).filter{$0.origin==origin}}
+    private func localVisualColorCarrier(spoolID:Int,productID:Int)->Carrier? {
+        guard storageReady,foreground,freshPhysical,verifiedServerID != nil,
+              let spool=stock.first(where:{$0.id==spoolID && $0.archived != true && $0.filament?.id==productID}),
+              stock.filter({$0.filament?.id==productID && $0.archived != true}).count==1,let place=spool.location,PlacementPolicy.ordinaryShelf(place),
+              !hasShelfPendingWork(spoolID:spoolID),!onlineProductEdits.contains(where:{$0.operation.productID==productID}),
+              !onlineLabelEvidence.contains(where:{$0.productID==productID}),!onlineReviewEdits.contains(where:{$0.operation.spoolID==spoolID}),
+              !aliasRequiresV2(spoolID),let row=slots?.rows?.first(where:{$0.id==spoolID}),!row.archived,!row.rfidProtected,row.nativeBambuTagged != true,
+              row.nativePrinterID==nil,row.possiblyDeviceLocation != true,row.localManualSlot==nil,row.manualBambuSlot==nil,
+              slots?.slots.contains(where:{$0.spoolID==spoolID})==false,currentBambuManual(spoolID)==nil,currentBambuManualConflict(spoolID)==nil,
+              let state=carriers,state.fixture==false,state.errors==[],state.carrierErrors==[],!state.packs.contains(where:{$0.fillID==spoolID}) else{return nil}
+        let hits=state.carriers.filter{$0.currentFillID==spoolID}
+        guard hits.count==1,let c=hits.first,c.active,c.epoch==1,c.attachmentStatus=="PERMANENT",c.packagingFoil==nil,c.aliasLabelID==nil,c.aliasGeneration==nil,c.aliasUpgradeRequired != true else{return nil}
+        return c
+    }
+    private func visualSnapshotMatchesLocal(_ s:VisualColorSnapshot,host:String,serverID:String)->Bool {
+        guard s.eligibleValid,s.serverID==serverID,origin==host,verifiedServerID==serverID,mobileRow(s.spoolID)?.rowIdentity==s.spoolRowIdentity,
+              let native=stock.first(where:{$0.id==s.spoolID && $0.archived != true && $0.filament?.id==s.productID})?.filament,
+              native.colorHex==s.nativeColorHex,native.multiColorHexes==s.nativeMultiColorHexes else{return false}
+        return localVisualColorCarrier(spoolID:s.spoolID,productID:s.productID) != nil
+    }
+    func visualColorProofCurrent(_ proof:VisualColorProof)->Bool {
+        proof.origin==origin && generation==proof.generation && lifecycle.accepts(proof.epoch,cancelled:Task.isCancelled) && baseline?.fetchedAt==proof.baselineAt && Date().timeIntervalSince(proof.fetchedAt)<=45 && proof.capability.permits(serverID:proof.snapshot.serverID) && visualSnapshotMatchesLocal(proof.snapshot,host:proof.origin,serverID:proof.snapshot.serverID) && localVisualColorCarrier(spoolID:proof.snapshot.spoolID,productID:proof.snapshot.productID)?.id==proof.carrierID
+    }
+    func loadVisualColor(spoolID:Int) async->VisualColorProof? {
+        guard !busy,!mutationBusy,!dataMutationBusy,let ep=endpoint,let sid=verifiedServerID,let at=baseline?.fetchedAt,
+              let pid=stock.first(where:{$0.id==spoolID && $0.archived != true})?.filament?.id,
+              let carrier=localVisualColorCarrier(spoolID:spoolID,productID:pid) else{return nil}
+        let g=generation,epoch=lifecycle.epoch,host=origin,started=Date(),api=LANClient(ep)
+        do {
+            let cap=try await api.visualColorCapability()
+            guard auxReadCurrent(g:g,epoch:epoch),origin==host,baseline?.fetchedAt==at,verifiedServerID==sid,cap.permits(serverID:sid),!busy,!dataMutationBusy,!mutationBusy else{return nil}
+            let snap=try await api.visualColorOverlay(productID:pid,spoolID:spoolID)
+            let proof=VisualColorProof(origin:host,generation:g,epoch:epoch,baselineAt:at,fetchedAt:started,carrierID:carrier.id,capability:cap,snapshot:snap)
+            guard visualColorProofCurrent(proof),!busy,!dataMutationBusy,!mutationBusy else{return nil}
+            return proof
+        }catch{return nil}
+    }
+    func saveVisualColor(_ proof:VisualColorProof,visual:VisualColorChoice,confirmed:Bool) async {
+        guard !busy,!mutationBusy,!dataMutationBusy,visualColorProofCurrent(proof),
+              !(offline.visualColorEdits ?? []).contains(where:{$0.operation.serverID==proof.snapshot.serverID && ($0.operation.spoolID==proof.snapshot.spoolID || $0.operation.productID==proof.snapshot.productID)}),
+              let op=VisualColorOperation.make(snapshot:proof.snapshot,capability:proof.capability,visual:visual,confirmed:confirmed) else{visualColorStatus="Keine eindeutige neue Visualisierung freigegeben.";return}
+        var next=offline;let job=PendingVisualColor(origin:origin,operation:op,status:.queued);next.visualColorEdits=(next.visualColorEdits ?? [])+[job]
+        guard persist(next) else{return};await submitVisualColor(job)
+    }
+    func retryVisualColor(_ job:PendingVisualColor) async {
+        guard !busy,!mutationBusy,!dataMutationBusy,job.origin==origin,onlineVisualColorEdits.contains(job),job.status != .conflict,verifiedServerID==job.operation.serverID else{visualColorStatus="Originalserver oder Rolle nicht frisch bestätigt; kein Schreibvorgang.";return}
+        await submitVisualColor(job)
+    }
+    func dismissVisualColorConflict(_ job:PendingVisualColor){
+        guard !dataMutationBusy,job.origin==origin,job.status == .conflict,onlineVisualColorEdits.contains(job) else{return}
+        var next=offline;next.visualColorEdits=(next.visualColorEdits ?? []).filter{$0.id != job.id};if persist(next){visualColorStatus="Abgelehnter Farbwert abgeschlossen. Neu laden und bewusst wählen."}
+    }
+    private func submitVisualColor(_ job:PendingVisualColor) async {
+        let op=job.operation
+        guard storageReady,foreground,!busy,!mutationBusy,!dataMutationBusy,job.origin==origin,verifiedServerID==op.serverID,onlineVisualColorEdits.contains(job),job.status != .conflict,op.valid,
+              localVisualColorCarrier(spoolID:op.spoolID,productID:op.productID) != nil,let ep=endpoint,let at=baseline?.fetchedAt else{return}
+        let host=origin,g=generation,epoch=lifecycle.epoch,api=LANClient(ep)
+        dataMutationBusy=true;defer{dataMutationBusy=false}
+        func current()->Bool{auxReadCurrent(g:g,epoch:epoch) && origin==host && verifiedServerID==op.serverID && baseline?.fetchedAt==at && localVisualColorCarrier(spoolID:op.spoolID,productID:op.productID) != nil}
+        func store(_ status:MobileQueueStatus,receipt:VisualColorReceipt?)->Bool {
+            var next=offline;guard let i=next.visualColorEdits?.firstIndex(where:{$0.origin==host && $0.operation==op && $0.status != .conflict}) else{return false};next.visualColorEdits?[i].status=status;next.visualColorEdits?[i].receipt=receipt;return persist(next)
+        }
+        func finish(){var next=offline;next.visualColorEdits=(next.visualColorEdits ?? []).filter{!($0.origin==host && $0.operation==op)};if persist(next){visualColorStatus="Visuelle Näherung exakt bestätigt; native Farbe und Bestand unverändert."}}
+        do {
+            let cap=try await api.visualColorCapability()
+            guard current(),cap.permits(serverID:op.serverID) else{visualColorStatus="Visueller Farbserver nicht freigegeben; kein Schreibvorgang.";return}
+            let state=try await api.visualColorOverlay(productID:op.productID,spoolID:op.spoolID)
+            guard current(),op.sameScope(state),visualSnapshotMatchesLocal(state,host:host,serverID:op.serverID) else{visualColorStatus="Rolle oder Farbstand nicht sicher freigegeben; Originalvorgang bleibt offen.";return}
+            if let receipt=job.receipt {
+                // A stored APPLIED receipt is GET-only recovery, even when current readback differs.
+                if receipt.readback(state,operation:op){finish()}
+                else{visualColorStatus="Serverbeleg vorhanden, aktueller Farbstand weicht ab. Kein erneut gesendeter Vorgang."}
+                return
+            }
+            guard job.status != .queued || op.matchesExpected(state) else{
+                if store(.conflict,receipt:nil){visualColorStatus="Farbstand vor Versand geändert. Nichts gesendet."};return
+            }
+            guard current(),onlineVisualColorEdits.contains(job),store(.uncertain,receipt:nil),current() else{return}
+            // Exactly one explicit original UUID/payload. No loop, no automatic resend.
+            let receipt=try await api.saveVisualColorOverlay(op,capability:cap)
+            guard generation==g,origin==host else{return}
+            if receipt.exactConflict(op){if store(.conflict,receipt:receipt){visualColorStatus="Farbkonflikt; vorhandener Stand bleibt unverändert."};return}
+            guard receipt.matches(op),store(.uncertain,receipt:receipt) else{return}
+            guard current() else{return}
+            let afterCap=try await api.visualColorCapability();guard current(),afterCap.permits(serverID:op.serverID) else{return}
+            let after=try await api.visualColorOverlay(productID:op.productID,spoolID:op.spoolID)
+            guard current(),visualSnapshotMatchesLocal(after,host:host,serverID:op.serverID),receipt.readback(after,operation:op) else{visualColorStatus="Farbbeleg gespeichert. Exakter aktueller Readback steht aus.";return}
+            finish()
+        }catch{if generation==g,origin==host{visualColorStatus=WorkflowFailure.pending(error)}}
+    }
     var onlineLabelEvidence:[PendingLabelEvidence]{(offline.labelEvidenceEdits ?? []).filter{$0.origin==origin}}
     private func captureEvidence(_ next:inout OfflineData,draftID:UUID,serverID:String,productID:Int,spoolID:Int,rowIdentity:String?,host:String){
         guard let draft=next.enrollmentDrafts?[host],draft.draftID==draftID,let rowIdentity=rowIdentity,let evidence=ProductLabelEvidence.from(draft) else{return}
@@ -1843,7 +1940,7 @@ enum BambuPlacementSaveResult:Equatable { case confirmed,pending,rejected }
         guard !mutationBusy,!dataMutationBusy,servers.contains(server), ServerEndpoint(server) != nil else { return }
         mutationStatus=""
         usageEstimate=nil;verifiedEnrollmentResult=nil;reviewState=nil;reviewFetched=nil;reviewStatus="";bambuManual=nil;bambuManualFetched=nil;bambuManualServerID=nil;bambuManualProjectionChecked=false;bambuManualStatus="";generation = UUID();activeReadID=nil;deferredRead=false; origin = server; UserDefaults.standard.set(server, forKey:"server")
-        scan=nil;raw="";suggestions=[];busy=false;mobileStatus="";inventoryReadFailure=nil;status="Server gewechselt";restoreVisibleCache()
+        scan=nil;raw="";suggestions=[];busy=false;mobileStatus="";visualColorStatus="";inventoryReadFailure=nil;status="Server gewechselt";restoreVisibleCache()
     }
     func add(_ s: String) -> Bool {
         guard !mutationBusy,!dataMutationBusy,let ep = ServerEndpoint(s) else { status = "Nur eine HTTPS-Serveradresse ohne Pfad oder Zugangsdaten eingeben."; return false }
@@ -1857,7 +1954,7 @@ enum BambuPlacementSaveResult:Equatable { case confirmed,pending,rejected }
         return true
     }
     func remove(_ v: String) {
-        guard !mutationBusy,!dataMutationBusy,!(offline.aliasOperations ?? []).contains(where:{$0.origin==v}),!(offline.aliasPlacementPending ?? []).contains(where:{$0.operation.pin.origin==v}),pendingByOrigin[v]==nil,offline.queued(origin:v).isEmpty,!(offline.productEdits ?? []).contains(where:{$0.origin==v}),!(offline.carrierEdits ?? []).contains(where:{$0.origin==v}),!(offline.refillEdits ?? []).contains(where:{$0.origin==v}),!(offline.enrollmentEdits ?? []).contains(where:{$0.origin==v}),!(offline.poolEdits ?? []).contains(where:{$0.origin==v}),!(offline.newProductEdits ?? []).contains(where:{$0.origin==v}),!(offline.v5Edits ?? []).contains(where:{$0.origin==v}),!(offline.reviewEdits ?? []).contains(where:{$0.origin==v}),!(offline.carrierKindEdits ?? []).contains(where:{$0.origin==v}),!(offline.bambuManualEdits ?? []).contains(where:{$0.origin==v}) else{mutationStatus="Offenen Vorgang zuerst auflösen.";return}
+        guard !mutationBusy,!dataMutationBusy,!(offline.visualColorEdits ?? []).contains(where:{$0.origin==v}),!(offline.aliasOperations ?? []).contains(where:{$0.origin==v}),!(offline.aliasPlacementPending ?? []).contains(where:{$0.operation.pin.origin==v}),pendingByOrigin[v]==nil,offline.queued(origin:v).isEmpty,!(offline.productEdits ?? []).contains(where:{$0.origin==v}),!(offline.carrierEdits ?? []).contains(where:{$0.origin==v}),!(offline.refillEdits ?? []).contains(where:{$0.origin==v}),!(offline.enrollmentEdits ?? []).contains(where:{$0.origin==v}),!(offline.poolEdits ?? []).contains(where:{$0.origin==v}),!(offline.newProductEdits ?? []).contains(where:{$0.origin==v}),!(offline.v5Edits ?? []).contains(where:{$0.origin==v}),!(offline.reviewEdits ?? []).contains(where:{$0.origin==v}),!(offline.carrierKindEdits ?? []).contains(where:{$0.origin==v}),!(offline.bambuManualEdits ?? []).contains(where:{$0.origin==v}) else{mutationStatus="Offenen Vorgang zuerst auflösen.";return}
         var next=offline;next.snapshots.removeValue(forKey:v);next.baselines.removeValue(forKey:v);next.enrollmentDrafts?.removeValue(forKey:v)
         guard persist(next) else{mutationStatus="Lokalen Servercache nicht sicher entfernbar.";return}
         servers.removeAll{$0 == v}; UserDefaults.standard.set(servers, forKey:"servers"); serverNames.removeValue(forKey:v); UserDefaults.standard.set(serverNames,forKey:"serverNames")
