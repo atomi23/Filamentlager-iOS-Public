@@ -701,6 +701,25 @@ private struct NativePlacementPage:View {
     private var targets:[Slot]{guard fresh,let state=model.slots else{return []};return PlacementPolicy.eligibleTargets(state:state,spoolID:spoolID)}
     private var shelfAllowed:Bool{shelfFresh && PlacementPolicy.shelfAllowed(row:row,mobile:model.mobileRow(spoolID),reportedPlacement:hasReportedPlacement,pending:model.hasShelfPendingWork(spoolID:spoolID))}
     private var shelfChoices:[String]{Array(Set(["Regal","Lager"]+model.stock.compactMap(\.location))).filter(PlacementPolicy.ordinaryShelf).sorted()}
+    private var exactLocationJob:MobileQueuedEdit? {
+        let pin=stockPin ?? placementPin
+        guard let sid=pin?.serverID ?? model.baseline?.inventory.serverID,let row=pin?.rowIdentity ?? model.mobileRow(spoolID)?.rowIdentity,origin==model.origin else{return nil}
+        return model.queuedEdits.first(where:{$0.exactLocationScope(origin:origin,serverID:sid,spoolID:spoolID,rowIdentity:row)})
+    }
+    private var locationExplanation:String? {
+        if let job=exactLocationJob {
+            if job.status == .conflict {return job.message ?? "Der Server hat die Aenderung abgelehnt."}
+            if job.hasExactLocationReceipt{return "Serverbeleg gespeichert. Der aktuelle Rollenwert wird noch geprueft."}
+            if let failure=job.failure {
+                if failure == .unavailable {
+                    return model.verifiedServerID==job.operation.serverID && model.inventoryReadFailure==nil ? "Letzter Speicherversuch: Serverfreigabe fehlte (HTTP 503). Jetzt erneut gelesen; nur den Originalvorgang bewusst senden." : "Serverfreigabe voruebergehend nicht verfuegbar (HTTP 503). Die Rolle bleibt gespeichert; kein neuer Vorgang."
+                }
+                return WorkflowFailure.pending(failure)
+            }
+        }
+        if let failure=model.inventoryReadFailure{return failure.explanation}
+        return nil
+    }
     private var hasOwnLocationPending:Bool {
         model.pending?.spoolID==spoolID || model.queuedEdits.contains(where:{$0.operation.spoolID==spoolID && $0.operation.changes["location"] != nil})
     }
@@ -759,7 +778,9 @@ private struct NativePlacementPage:View {
         checkingLocation=true
         defer{checkingLocation=false}
         guard !model.busy,!model.dataMutationBusy,!model.mutationBusy,!Task.isCancelled else{return}
-        if let job=model.onlineCarrierEdits.first(where:{$0.operation.fillID==spoolID && $0.status == .uncertain}){
+        if let job=exactLocationJob,job.status != .conflict {
+            await model.recheckGuidedLocationReadOnly(job)
+        }else if let job=model.onlineCarrierEdits.first(where:{$0.operation.fillID==spoolID && $0.status == .uncertain}){
             await model.recheckCarrierReadOnly(job)
         }else{await model.userRefresh()}
     }
@@ -827,9 +848,10 @@ private struct NativePlacementPage:View {
     private var shelfOnlyHoldPage:some View {VStack(alignment:.leading,spacing:16){
         Text("Regal / Lager noch nicht freigegeben").font(.title2.bold())
         Text("Der aktuelle Rollenstand oder ein offener Vorgang ist nicht eindeutig. Kein Lagerort und kein Druckerplatz werden geändert. Denselben Serverstand prüfen.").foregroundStyle(.orange).fixedSize(horizontal:false,vertical:true)
+        if let explanation=locationExplanation {Text(explanation).foregroundStyle(.orange);Text(exactLocationJob?.locationDiagnosticCode ?? "INVENTORY_READ_HOLD").font(.caption.monospaced())}
         big("Serverstand prüfen"){Task{await refreshShelfOnly()}}.disabled(saving || checkingLocation || model.busy || model.mutationBusy || model.dataMutationBusy)
         if let job=model.queuedEdits.first(where:{$0.operation.spoolID==spoolID && $0.requiresNoCarrier==true && $0.status != .conflict}){
-            Button("Denselben Lagerort-Vorgang prüfen"){
+            Button("Denselben Lagerort-Vorgang erneut senden"){
                 guard !saving,stockPinMatches else{return};saving=true;Task{await model.retryGuidedLocation(job);saving=false;await refreshShelfOnly()}
             }.buttonStyle(.bordered).disabled(saving || !model.guidedShelfReady(spoolID:spoolID,excludingQueuedID:job.id,requiresNoCarrier:true))
         }
@@ -851,7 +873,7 @@ private struct NativePlacementPage:View {
         if mobile.fields.location==value && spool.location==value{desiredShelf=value;return}
         saving=true;let input=model.editInput(spool),fields=MobileFields(location:value,comment:mobile.fields.comment,lotNumber:mobile.fields.lotNumber)
         desiredShelf=value;message=""
-        Task{guard stockPinMatches else{saving=false;desiredShelf=nil;return};let ok=await model.queueEdit(input,proposed:fields,guidedOnly:true,requiresNoCarrier:requiresNoCarrier);saving=false;if !ok{desiredShelf=nil;message="Lagerort nicht gespeichert. Serverstand prüfen."}}
+        Task{guard stockPinMatches else{saving=false;desiredShelf=nil;return};let ok=await model.queueEdit(input,proposed:fields,guidedOnly:true,requiresNoCarrier:requiresNoCarrier);saving=false;if !ok{desiredShelf=nil;message="Lagerort nicht gespeichert. Serverstand prüfen."}else if exactLocationJob != nil{await refreshShelfOnly()}}
     }
     private var readonlyPage:some View {
         NativeBambuManualPage(model:model,origin:origin,spoolID:spoolID,onRelease:{showReadOnly=false},onBack:{showReadOnly=false})
@@ -861,9 +883,10 @@ private struct NativePlacementPage:View {
         if requiresNoCarrier,!model.guidedShelfReady(spoolID:spoolID,excludingQueuedID:model.queuedEdits.first(where:{$0.operation.spoolID==spoolID && $0.requiresNoCarrier==true})?.id,requiresNoCarrier:true){
             Text("QR- oder Rollenfreigabe nicht mehr eindeutig. Der Regalvorgang bleibt offen; kein Druckerplatz wird angeboten.").font(.caption).foregroundStyle(.orange)
         }
-        big("Serverstand erneut prüfen"){Task{await model.userRefresh()}}.disabled(saving)
+        if let explanation=locationExplanation {Text(explanation).foregroundStyle(.orange);Text(exactLocationJob?.locationDiagnosticCode ?? "INVENTORY_READ_HOLD").font(.caption.monospaced())}
+        big("Serverstand erneut prüfen"){Task{await refreshShelfOnly()}}.disabled(saving || checkingLocation || model.busy || model.dataMutationBusy || model.mutationBusy)
         if let job=model.queuedEdits.first(where:{$0.operation.spoolID==spoolID && $0.matchedReceipt==nil && $0.status != .conflict && $0.operation.changes.count==1 && $0.operation.changes["location"] != nil && (stockPin==nil || $0.operation.rowIdentity==stockPin?.rowIdentity)}),desiredShelf != nil{
-            Button("Denselben Lagerort-Vorgang prüfen"){guard !saving,stockPinMatches else{return};saving=true;Task{guard stockPinMatches else{saving=false;return};await model.retryGuidedLocation(job);saving=false}}.buttonStyle(.bordered).disabled(saving || (requiresNoCarrier && job.requiresNoCarrier != true) || !model.guidedShelfReady(spoolID:spoolID,excludingQueuedID:job.id,requiresNoCarrier:requiresNoCarrier || job.requiresNoCarrier==true))
+            Button("Denselben Lagerort-Vorgang erneut senden"){guard !saving,stockPinMatches else{return};saving=true;Task{guard stockPinMatches else{saving=false;return};await model.retryGuidedLocation(job);saving=false;await refreshShelfOnly()}}.buttonStyle(.bordered).disabled(saving || (requiresNoCarrier && job.requiresNoCarrier != true) || !model.guidedShelfReady(spoolID:spoolID,excludingQueuedID:job.id,requiresNoCarrier:requiresNoCarrier || job.requiresNoCarrier==true))
         }
         if let original=model.pending,(stockPin==nil || original.operation.action == .release),stockPinMatches,original.matchedReceipt==nil,original.spoolID==spoolID,original.serverID==model.verifiedServerID{
             Button("Denselben Vorgang prüfen"){guard model.pending?.operation.operationID==original.operation.operationID,!saving else{return};saving=true;Task{await model.retryPending(expectedID:original.operation.operationID);saving=false}}.buttonStyle(.bordered).disabled(saving || model.busy || model.mutationBusy || model.dataMutationBusy)

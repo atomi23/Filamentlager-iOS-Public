@@ -189,6 +189,44 @@ extension CoreTests {
         XCTAssertTrue(restored.edits.isEmpty)
         XCTAssertFalse(restored.acceptReceipt(receipt,id:job.id,origin:origin))
     }
+    func testB30LocationHoldPersistsAndExactReadOnlyScope() throws {
+        let origin="https://filament.example.lan",base=try mobileBaseline(),row=try XCTUnwrap(base.rows.first)
+        var data=OfflineData()
+        data.baselines[origin]=CachedMobileBaseline(inventory:base,fetchedAt:Date())
+        data.snapshots[origin]=try offlineSnapshot(server:base.serverID)
+        XCTAssertTrue(data.enqueue(origin:origin,row:row,proposed:MobileFields(location:"Regal B",comment:row.fields.comment,lotNumber:row.fields.lotNumber)))
+        let job=try XCTUnwrap(data.edits.first)
+        XCTAssertTrue(data.markAttempt(id:job.id,origin:origin,serverID:base.serverID))
+        XCTAssertTrue(data.recordFailure(.unavailable,operation:job.operation,origin:origin))
+        let saved=try JSONDecoder().decode(OfflineData.self,from:JSONEncoder().encode(data))
+        let pending=try XCTUnwrap(saved.edits.first)
+        XCTAssertEqual(pending.failure,Optional<WorkflowFailure>.some(.unavailable))
+        XCTAssertEqual(pending.operation,job.operation)
+        XCTAssertNil(pending.matchedReceipt)
+        XCTAssertEqual(pending.status,.uncertain)
+        XCTAssertTrue(pending.exactLocationScope(origin:origin,serverID:base.serverID,spoolID:row.spoolID,rowIdentity:row.rowIdentity))
+        XCTAssertFalse(pending.exactLocationScope(origin:origin,serverID:base.serverID,spoolID:row.spoolID+1,rowIdentity:row.rowIdentity))
+        XCTAssertFalse(pending.exactLocationScope(origin:origin,serverID:base.serverID,spoolID:row.spoolID,rowIdentity:String(repeating:"f",count:64)))
+        XCTAssertFalse(pending.exactLocationScope(origin:"https://other.example.lan",serverID:base.serverID,spoolID:row.spoolID,rowIdentity:row.rowIdentity))
+        XCTAssertFalse(pending.exactLocationScope(origin:origin,serverID:"00000000-0000-4000-8000-000000000000",spoolID:row.spoolID,rowIdentity:row.rowIdentity))
+        XCTAssertEqual(pending.locationDiagnosticCode,"INVENTORY_AUTHORITY_HOLD_503")
+        XCTAssertFalse(pending.hasExactLocationReceipt)
+        XCTAssertEqual(saved.edits.count,1) // GET/timeout never creates or discards an operation
+        XCTAssertFalse(pending.exactLocationScope(origin:origin,serverID:base.serverID,spoolID:row.spoolID,rowIdentity:""))
+        XCTAssertThrowsError(try WorkflowFailure.validateUnavailable(status:503,data:Data(#"{"status":"HOLD"}"#.utf8),operation:job.id,server:base.serverID)) { error in
+            XCTAssertEqual(WorkflowFailure.classify(error),.unavailable)
+        }
+        XCTAssertThrowsError(try WorkflowFailure.validateUnavailable(status:503,data:Data(#"{"status":"HOLD","operation_id":"not-the-original"}"#.utf8),operation:job.id,server:base.serverID)) { error in
+            XCTAssertEqual(WorkflowFailure.classify(error),.invalidResponse)
+        }
+        let receiptJSON = #"{"status":"APPLIED","operation_id":"OP","server_id":"SERVER","spool_id":3,"row_identity":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","revision":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","fields":{"location":"Regal B","comment":null,"lot_nr":"L01"},"replayed":true}"#
+        let receipt=try JSONDecoder().decode(MobileReceipt.self,from:Data(receiptJSON.replacingOccurrences(of:"OP",with:job.id).replacingOccurrences(of:"SERVER",with:base.serverID).utf8))
+        XCTAssertTrue(receipt.matches(job.operation));data.edits[0].matchedReceipt=receipt
+        XCTAssertFalse(data.recordFailure(.timedOut,operation:job.operation,origin:origin))
+        XCTAssertTrue(data.edits[0].hasExactLocationReceipt)
+        XCTAssertEqual(data.edits[0].locationDiagnosticCode,"INVENTORY_LOCATION_READBACK_PENDING")
+        XCTAssertEqual(data.edits.count,1) // even the APPLIED receipt alone must wait for readback
+    }
     func testOfflineConflictsAndRestrictions() throws {
         let origin="https://filament.example.lan",other="https://other.example.lan"
         let base=try mobileBaseline(),row=try XCTUnwrap(base.rows.first)

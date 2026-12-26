@@ -102,6 +102,8 @@ enum BambuPlacementSaveResult:Equatable { case confirmed,pending,rejected }
     @Published private(set) var offlineError=""
     @Published private(set) var dataMutationBusy=false
     @Published private(set) var mobileStatus=""
+    @Published private(set) var inventoryReadFailure:WorkflowFailure?
+    var locationAuthorityHold:Bool {inventoryReadFailure == .unavailable || queuedEdits.contains(where:{$0.failure == .unavailable && !$0.hasExactLocationReceipt && $0.status != .conflict && Set($0.operation.changes.keys)==["location"]})}
     @Published private(set) var cachedAt:Date?
     @Published private(set) var appearanceState:SpoolDesignState?
     @Published private(set) var appearanceStatus="Lokale Darstellung – Server noch nicht geprüft"
@@ -592,8 +594,28 @@ enum BambuPlacementSaveResult:Equatable { case confirmed,pending,rejected }
               let row=slots?.rows?.first(where:{$0.id==job.operation.spoolID}),row.eligible,row.localManualSlot==nil,row.manualBambuSlot==nil,
               slots?.slots.contains(where:{$0.spoolID==row.id})==false,currentBambuManual(row.id)==nil,currentBambuManualConflict(row.id)==nil,
               pending?.spoolID != row.id,!onlineCarrierEdits.contains(where:{$0.operation.fillID==row.id}),!onlineBambuManualEdits.contains(where:{$0.spoolID==row.id}),
-              let mobile=mobileRow(row.id),mobile.allows(.location),mobile.rowIdentity==job.operation.rowIdentity else{return}
+              let mobile=mobileRow(row.id),mobile.allows(.location),mobile.rowIdentity==job.operation.rowIdentity else{mobileStatus="Lagerfreigabe nicht aktuell. Erst denselben Serverstand lesen.";return}
         await replayEdits(ep:ep,serverID:sid,g:generation,epoch:lifecycle.epoch,onlyID:job.id)
+    }
+    // Only read the exact pending role. No new operation and no implicit resend.
+    func recheckGuidedLocationReadOnly(_ job:MobileQueuedEdit) async {
+        let g=generation,epoch=lifecycle.epoch,host=origin,op=job.operation
+        guard let cached=baseline?.inventory,job.exactLocationScope(origin:host,serverID:cached.serverID,spoolID:op.spoolID,rowIdentity:op.rowIdentity),
+              cached.rows.contains(where:{$0.spoolID==op.spoolID && $0.rowIdentity==op.rowIdentity}) else{return}
+        for attempt in 0..<3 {
+            guard generation==g,origin==host,lifecycle.accepts(epoch,cancelled:Task.isCancelled),let current=queuedEdits.first(where:{$0.id==job.id && $0.operation==op && $0.status != .conflict}) else{return}
+            if attempt>0 { do{try await Task.sleep(nanoseconds:UInt64(attempt)*2_000_000_000)}catch{return} }
+            guard generation==g,origin==host,lifecycle.accepts(epoch,cancelled:Task.isCancelled),queuedEdits.contains(where:{$0.id==job.id && $0.operation==op && $0.status != .conflict}) else{return}
+            if busy || mutationBusy || dataMutationBusy{continue}
+            await refresh(allowReplay:false)
+            guard generation==g,origin==host,lifecycle.accepts(epoch,cancelled:Task.isCancelled),let remaining=queuedEdits.first(where:{$0.id==job.id && $0.operation==op && $0.status != .conflict}) else{return}
+            if let sid=verifiedServerID {
+                guard remaining.exactLocationScope(origin:host,serverID:sid,spoolID:op.spoolID,rowIdentity:mobileRow(op.spoolID)?.rowIdentity ?? "") else{return}
+                // No exact stored receipt: a fresh read can enable an explicit same-ID retry, never prove the mutation.
+                if !remaining.hasExactLocationReceipt{return}
+            }
+            if current.hasExactLocationReceipt && !remaining.hasExactLocationReceipt{return}
+        }
     }
     func retryMobileEdit(_ job:MobileQueuedEdit) async {
         guard !busy,!mutationBusy,!dataMutationBusy,job.origin==origin,job.status != .conflict,job.requiresNoCarrier != true,
@@ -636,7 +658,15 @@ enum BambuPlacementSaveResult:Equatable { case confirmed,pending,rejected }
             }else if lifecycle.accepts(epoch,cancelled:Task.isCancelled),after.acceptReceipt(receipt,id:job.id,origin:job.origin),persist(after){
                 mobileStatus="Änderung abgelehnt. Aktuelle Werte in der Rolleninfo prüfen."
             }else{mobileStatus="Beleg passt nicht zur Änderung. Originalvorgang prüfen."}
-        }catch{if generation==g{mobileStatus=WorkflowFailure.pending(error)}}
+        }catch{
+            if generation==g,origin==job.origin {
+                let failure=WorkflowFailure.classify(error)
+                var failed=offline
+                if failed.recordFailure(failure,operation:job.operation,origin:job.origin){_ = persist(failed)}
+                mobileStatus=WorkflowFailure.pending(failure)
+                if failure == .unavailable {inventoryReadFailure=failure;markStale()}
+            }
+        }
     }
     private func closeMobileReadback(_ job:MobileQueuedEdit) {
         guard origin==job.origin,verifiedServerID==job.operation.serverID,
@@ -1802,7 +1832,7 @@ enum BambuPlacementSaveResult:Equatable { case confirmed,pending,rejected }
         guard !mutationBusy,!dataMutationBusy,servers.contains(server), ServerEndpoint(server) != nil else { return }
         mutationStatus=""
         usageEstimate=nil;verifiedEnrollmentResult=nil;reviewState=nil;reviewFetched=nil;reviewStatus="";bambuManual=nil;bambuManualFetched=nil;bambuManualServerID=nil;bambuManualProjectionChecked=false;bambuManualStatus="";generation = UUID();activeReadID=nil;deferredRead=false; origin = server; UserDefaults.standard.set(server, forKey:"server")
-        scan=nil;raw="";suggestions=[];busy=false;mobileStatus="";status="Server gewechselt";restoreVisibleCache()
+        scan=nil;raw="";suggestions=[];busy=false;mobileStatus="";inventoryReadFailure=nil;status="Server gewechselt";restoreVisibleCache()
     }
     func add(_ s: String) -> Bool {
         guard !mutationBusy,!dataMutationBusy,let ep = ServerEndpoint(s) else { status = "Nur eine HTTPS-Serveradresse ohne Pfad oder Zugangsdaten eingeben."; return false }
@@ -1851,6 +1881,7 @@ enum BambuPlacementSaveResult:Equatable { case confirmed,pending,rejected }
                 return
             }
             restoreVisibleCache()
+            inventoryReadFailure=WorkflowFailure.classify(error)
             status=WorkflowFailure.classify(error).explanation+(cachedAt == nil ? " Kein lokaler Bestand.":" Letzter gespeicherter Bestand.")
         }
         if readOK {
@@ -1871,7 +1902,7 @@ enum BambuPlacementSaveResult:Equatable { case confirmed,pending,rejected }
             } catch {
                 guard readCurrent(g:g,host:host,epoch:epoch,id:readID) else{return}
                 if InventoryReadLifecycle.isCancellation(error){markStale();return}
-                readOK=false;status=WorkflowFailure.classify(error).explanation;mobileStatus=status+" Vorgemerkte Änderungen bleiben erhalten."
+                readOK=false;inventoryReadFailure=WorkflowFailure.classify(error);status=WorkflowFailure.classify(error).explanation;mobileStatus=status+" Vorgemerkte Änderungen bleiben erhalten."
             }
         }
         guard readCurrent(g:g,host:host,epoch:epoch,id:readID) else{return}
@@ -1897,7 +1928,7 @@ enum BambuPlacementSaveResult:Equatable { case confirmed,pending,rejected }
             }else{aliasProjection=nil;aliasFetched=nil;aliasOrigin=nil;aliasCapability=nil}
         }
         guard readCurrent(g:g,host:host,epoch:epoch,id:readID) else{return}
-        if readOK,mobile != nil {lastSync=coreStarted;status=Date().timeIntervalSince(coreStarted)<=45 ? "Bestand synchronisiert":"Bestand gelesen, Frische abgelaufen - erneut prüfen"}
+        if readOK,mobile != nil {inventoryReadFailure=nil;lastSync=coreStarted;status=Date().timeIntervalSince(coreStarted)<=45 ? "Bestand synchronisiert":"Bestand gelesen, Frische abgelaufen - erneut prüfen"}
         finishRead(g:g,id:readID)
         if readOK,verifiedServerID != nil,lifecycle.accepts(epoch,cancelled:Task.isCancelled){
             Task{await loadSpoolAppearance()}
@@ -2199,6 +2230,7 @@ struct MainView: View {
         if model.endpoint==nil{return ("wifi.slash",.secondary,"Kein Server ausgewählt")}
         if !model.offlineError.isEmpty{return ("exclamationmark.circle.fill",.red,"Verbindungsfehler")}
         if model.busy{return ("arrow.triangle.2.circlepath",.secondary,"Synchronisierung läuft")}
+        if model.locationAuthorityHold{return ("exclamationmark.triangle.fill",.orange,"Lagerfreigabe offen (503)")}
         if !model.freshPhysical{return ("wifi.exclamationmark",.orange,"Verbindung oder Bestandsstand prüfen")}
         if onlinePendingCount>0 || !model.queuedEdits.isEmpty{return ("clock.fill",.orange,"Verbunden – offene Vorgänge")}
         if model.pending != nil{return ("clock.fill",.orange,"Verbunden – offener Druckerplatzvorgang")}
@@ -2208,6 +2240,7 @@ struct MainView: View {
         if model.endpoint==nil{return ("NO_SERVER","Kein Server ausgewählt. Im Menü einen Server verbinden.")}
         if !model.offlineError.isEmpty{return ("LOCAL_STATE_ERROR","Ein Fehler bei lokalen Daten oder Synchronisierung ist offen. Details prüfen.")}
         if model.busy{return ("SYNC_RUNNING","Bestand wird gerade geprüft. Bitte kurz warten.")}
+        if model.locationAuthorityHold{return ("INVENTORY_AUTHORITY_HOLD_503","Lagerfreigabe voruebergehend abgelehnt (HTTP 503). Keine neue Rolle anlegen; Originalvorgang bleibt offen.")}
         if !model.freshPhysical{return ("CONNECTION_STALE","Der Serverstand ist noch nicht bestätigt. Physische Zuordnungen bleiben gesperrt.")}
         if let job=model.onlineCarrierEdits.first {
             if job.status == .conflict{return ("CARRIER_CONFLICT","Server hat einen Trägervorgang abgelehnt. Im Detail den Originalvorgang prüfen.")}
@@ -2231,7 +2264,7 @@ struct MainView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment:.leading,spacing:8){
-                    DashboardStatus(name:model.serverNames[model.origin] ?? "Filamentlager",fresh:model.freshPhysical,checking:model.busy,count:model.freshPhysical ? model.stock.count:nil,needsReview:model.reviewFresh && model.reviewState?.scopeActive==true ? model.reviewNeedsIDs.count:nil)
+                    DashboardStatus(name:model.serverNames[model.origin] ?? "Filamentlager",fresh:model.freshPhysical && !model.locationAuthorityHold,checking:model.busy,authorityHold:model.locationAuthorityHold,count:model.freshPhysical ? model.stock.count:nil,needsReview:model.reviewFresh && model.reviewState?.scopeActive==true ? model.reviewNeedsIDs.count:nil)
                     Button{
                         nfc.cancel();assignmentInput=AssignmentInput(origin:model.origin,intent:.guided)
                     }label:{

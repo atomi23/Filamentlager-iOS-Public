@@ -142,6 +142,23 @@ public struct MobileQueuedEdit:Codable,Identifiable,Equatable {
     public var status:MobileQueueStatus
     public var message:String?
     public var requiresNoCarrier:Bool?=nil
+    public var failure:WorkflowFailure?=nil
+    public var hasExactLocationReceipt:Bool { matchedReceipt?.matches(operation)==true }
+    public func exactLocationScope(origin:String,serverID:String,spoolID:Int,rowIdentity:String)->Bool {
+        self.origin==origin && operation.serverID==serverID && operation.spoolID==spoolID && operation.rowIdentity==rowIdentity && operation.valid && Set(operation.changes.keys)==["location"]
+    }
+    public var locationDiagnosticCode:String {
+        if status == .conflict{return "INVENTORY_LOCATION_CONFLICT"}
+        if hasExactLocationReceipt{return "INVENTORY_LOCATION_READBACK_PENDING"}
+        switch failure {
+        case .unavailable?:return "INVENTORY_AUTHORITY_HOLD_503"
+        case .timedOut?:return "INVENTORY_LOCATION_TIMEOUT"
+        case .offline?:return "INVENTORY_LOCATION_OFFLINE"
+        case .cancelled?:return "INVENTORY_LOCATION_CANCELLED"
+        case .invalidResponse?:return "INVENTORY_LOCATION_RESPONSE_INVALID"
+        case nil:return "INVENTORY_LOCATION_PENDING"
+        }
+    }
 }
 public struct CachedInventory:Codable {
     public let stock:[Spool]
@@ -208,7 +225,11 @@ public struct OfflineData:Codable {
     }
     public mutating func markAttempt(id:String,origin:String,serverID:String)->Bool {
         guard let index=edits.firstIndex(where:{$0.id==id && $0.origin==origin && $0.operation.serverID==serverID && $0.status != .conflict && $0.operation.valid}) else{return false}
-        edits[index].status = .uncertain;edits[index].message = "Antwort ausstehend – identischer Vorgang bleibt gespeichert.";return true
+        edits[index].status = .uncertain;edits[index].failure=nil;edits[index].message = "Antwort ausstehend – identischer Vorgang bleibt gespeichert.";return true
+    }
+    public mutating func recordFailure(_ failure:WorkflowFailure,operation:MobileEditOperation,origin:String)->Bool {
+        guard let i=edits.firstIndex(where:{$0.origin==origin && $0.operation==operation && $0.status == .uncertain && $0.matchedReceipt==nil}) else{return false}
+        edits[i].failure=failure;edits[i].message=WorkflowFailure.pending(failure);return true
     }
     public mutating func acceptReceipt(_ receipt:MobileReceipt,id:String,origin:String)->Bool {
         guard let idx=edits.firstIndex(where:{$0.id==id && $0.origin==origin}),receipt.operationID==id else{return false}

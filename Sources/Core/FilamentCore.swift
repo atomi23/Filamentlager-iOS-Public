@@ -576,7 +576,7 @@ public struct CatalogSuggestion:Identifiable {
     public var id:String {maker+"|"+row.id}
 }
 /// Transport failures never grant permission to replace a durable operation.
-public enum WorkflowFailure: Error, Equatable {
+public enum WorkflowFailure: String, Error, Codable, Equatable {
     case unavailable, timedOut, cancelled, offline, invalidResponse
 
     private struct Hold: Decodable {
