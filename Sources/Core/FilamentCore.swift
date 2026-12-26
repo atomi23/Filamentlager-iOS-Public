@@ -440,7 +440,8 @@ public struct LabelFacts: Codable, Equatable, Sendable {
         if Set(batchValues).count==1{facts.printedBatch=batchValues.first};facts.noteChoices("batch",batchValues)
         // Only manufacturer product codes. Never consume a carrier QR, URL, serial or pairing payload.
         let safeCodes=(barcodes+textCodes+eanLabels).map{$0.trimmingCharacters(in:.whitespacesAndNewlines)}.filter{candidate in
-            !skus.contains(candidate.uppercased()) && !filamentCodes.contains(candidate.uppercased()) && !batchValues.contains(where:{$0.caseInsensitiveCompare(candidate) == .orderedSame}) &&
+            // The exact recognized maker wordmark can look like a bare alphanumeric article code.
+            captures(strongLogo,in:candidate).isEmpty && !skus.contains(candidate.uppercased()) && !filamentCodes.contains(candidate.uppercased()) && !batchValues.contains(where:{$0.caseInsensitiveCompare(candidate) == .orderedSame}) &&
             !(candidate.count==13 && candidate.allSatisfy{$0.isNumber} && !validEAN(candidate)) &&
             EnrollmentOperation.validCode(candidate) && !printedSNs.contains(where:{$0.caseInsensitiveCompare(candidate) == .orderedSame}) && candidate.range(of:#"^(?:HL|HC|RP)-"#,options:[.regularExpression,.caseInsensitive])==nil && !candidate.contains("://")
         }

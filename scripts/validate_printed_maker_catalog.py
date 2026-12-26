@@ -16,6 +16,6 @@ class PrintedMakerCatalog(unittest.TestCase):
   self.assertIn("makerLookupKey==key",W);self.assertIn("catalogLookupKey==key",W);self.assertIn("makerSearchedKeys.count<16",W);self.assertIn("catalogSearchedKeys.count<16",W)
   self.assertIn("else if canSearchMakerCatalog{findMakerCatalog()}",W)
  def test_printed_batch_and_unclassified_temperature_remain_local(self):
-  self.assertIn("explicitStrong",C);self.assertIn("Stronghero3D",C);self.assertIn("batchValues.contains",C);self.assertIn("unclassifiedTempMin",C);self.assertIn('case "batch":printedBatch=value',E)
+  self.assertIn("explicitStrong",C);self.assertIn("Stronghero3D",C);self.assertIn("batchValues.contains",C);self.assertIn("captures(strongLogo,in:candidate).isEmpty",C);self.assertIn("unclassifiedTempMin",C);self.assertIn('case "batch":printedBatch=value',E)
   self.assertNotIn("unclassifiedTemp",(P/"Sources/Core/LabelEvidence.swift").read_text())
 if __name__=="__main__":unittest.main(verbosity=2)

@@ -2009,6 +2009,8 @@ extension CoreTests {
         XCTAssertEqual(split.printedBatch,"31MAY987");XCTAssertNil(split.articleCode);XCTAssertNil(split.printedLabelSN)
         let negative=LabelFacts.parse("Unrelated maker\nMaterial: PLA 1.75mm\nN2 Gold Forge Red")
         XCTAssertNil(negative.vendor);XCTAssertNil(negative.name)
+        let genuine=LabelFacts.parse(text,barcodes:["SYNTHETIC123","Stronghero3D"])
+        XCTAssertEqual(genuine.articleCode,"SYNTHETIC123");XCTAssertEqual(genuine.articleCandidates,["SYNTHETIC123"])
         let noHeader=LabelFacts.parse("Stronghero3D\nN2 Gold Forge Red\n1.75mm PLA")
         XCTAssertNil(noHeader.name)
     }
