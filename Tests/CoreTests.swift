@@ -1925,3 +1925,24 @@ extension CoreTests {
         XCTAssertEqual(status(true,true,false,false,true),.freshPhotoNeeded)
     }
 }
+
+
+extension CoreTests {
+    func testB28GuardedNFCAsyncPhasesRequireSameUnexpiredSessionIdentity() {
+        let session=UUID(uuidString:"11111111-2222-4333-8444-555555555555")!
+        let other=UUID(uuidString:"22222222-3333-4444-8555-666666666666")!
+        let gate=NFCWriteAuthorizationGate(sessionID:session,deadline:130)
+        // Tag detected while authorized. A stale role before the actual write must not proceed.
+        XCTAssertTrue(gate.permits(sessionID:session,now:101,identityCurrent:true))
+        XCTAssertFalse(gate.permits(sessionID:session,now:102,identityCurrent:false))
+        // A valid write may start, but stale identity before or after NFC readback cannot produce proof.
+        XCTAssertTrue(gate.permits(sessionID:session,now:103,identityCurrent:true))
+        XCTAssertFalse(gate.permits(sessionID:session,now:104,identityCurrent:false))
+        XCTAssertTrue(gate.permits(sessionID:session,now:105,identityCurrent:true))
+        // Cancelled/replaced sessions and expiry fail closed even if the cached identity matches.
+        XCTAssertFalse(gate.permits(sessionID:nil,now:106,identityCurrent:true))
+        XCTAssertFalse(gate.permits(sessionID:other,now:106,identityCurrent:true))
+        XCTAssertFalse(gate.permits(sessionID:session,now:130,identityCurrent:true))
+        XCTAssertFalse(gate.permits(sessionID:session,now:Double.nan,identityCurrent:true))
+    }
+}

@@ -13,8 +13,16 @@ final class NFCController: NSObject, ObservableObject, NFCNDEFReaderSessionDeleg
     private var ending=false
     private var rewriteMatching=false
     private var requireURIRead=false
+    private var guardedSessionID:UUID?
+    private var guardedGate:NFCWriteAuthorizationGate?
+    private var guardedAuthorization:(@MainActor ()->Bool)?
+    var hasGuardedWriteSession:Bool{guardedGate != nil && session != nil && !ending}
     func read(requireURI:Bool=false){start(nil,requireURI:requireURI)}
     func write(_ url:URL,rewriteOwnMatching:Bool=false){start(url,rewriteOwnMatching:rewriteOwnMatching)}
+    @MainActor func writeGuarded(_ url:URL,rewriteOwnMatching:Bool=false,authorization:@escaping @MainActor ()->Bool){
+        guard authorization() else{status="Rollenidentität nicht mehr aktuell. Nichts geschrieben.";return}
+        start(url,rewriteOwnMatching:rewriteOwnMatching,authorization:authorization)
+    }
     // Only called from a freshly verified alias transaction. Never a general foreign-tag overwrite.
     func replaceOwnURI(old:URL,new:URL){
         guard old != new,let parts=URLComponents(url:old,resolvingAgainstBaseURL:false),let host=parts.host,
@@ -23,18 +31,39 @@ final class NFCController: NSObject, ObservableObject, NFCNDEFReaderSessionDeleg
               base.carrierURL(oldID)==old,base.carrierURL(newID)==new else{return}
         start(new,oldReplacement:old)
     }
-    func cancel(){session?.invalidate();session=nil;writeURL=nil;replacementOldURL=nil;result=nil;verifiedWriteURL=nil}
-    private func start(_ url:URL?,rewriteOwnMatching:Bool=false,requireURI:Bool=false,oldReplacement:URL?=nil){
+    func cancel(){session?.invalidate();session=nil;writeURL=nil;replacementOldURL=nil;result=nil;verifiedWriteURL=nil;guardedSessionID=nil;guardedGate=nil;guardedAuthorization=nil}
+    private func start(_ url:URL?,rewriteOwnMatching:Bool=false,requireURI:Bool=false,oldReplacement:URL?=nil,authorization:(@MainActor ()->Bool)?=nil){
         guard Self.available, session==nil else {status="NFC nicht verfügbar oder bereits aktiv";return}
         ending=false;result=nil;verifiedWriteURL=nil;writeURL=url;replacementOldURL=oldReplacement;rewriteMatching=rewriteOwnMatching;requireURIRead=requireURI
         let s=NFCNDEFReaderSession(delegate:self, queue:DispatchQueue.main,invalidateAfterFirstRead:false)
         s.alertMessage=url == nil ? "NFC-Aufkleber an das iPhone halten":"Eigenen leeren oder bereits richtig beschrifteten HC-Tag anhalten"
-        session=s;s.begin()
+        session=s
+        guardedAuthorization=authorization
+        if authorization != nil {
+            let id=UUID();guardedSessionID=id;guardedGate=NFCWriteAuthorizationGate(sessionID:id,deadline:ProcessInfo.processInfo.systemUptime+30)
+            DispatchQueue.main.asyncAfter(deadline:.now()+30){[weak self,weak s] in
+                guard let self,let s,self.session === s,self.guardedSessionID==id,!self.ending else{return}
+                self.revokeGuarded(s,mayHaveWritten:true)
+            }
+        }else{guardedSessionID=nil;guardedGate=nil}
+        s.begin()
     }
     private func finish(_ s:NFCNDEFReaderSession,_ msg:String,ok:Bool=false){
         guard session === s else{return};ending=true;status=msg
         if ok{s.alertMessage=msg;s.invalidate()}else{s.invalidate(errorMessage:msg)}
     }
+    @MainActor private func authorized(_ s:NFCNDEFReaderSession,mayHaveWritten:Bool=false)->Bool {
+        guard session === s,!ending else{return false}
+        guard let gate=guardedGate else{return true} // Existing read/legacy writers retain their own gates.
+        guard let check=guardedAuthorization,gate.permits(sessionID:guardedSessionID,now:ProcessInfo.processInfo.systemUptime,identityCurrent:check()) else{revokeGuarded(s,mayHaveWritten:mayHaveWritten);return false}
+        return true
+    }
+    private func revokeGuarded(_ s:NFCNDEFReaderSession,mayHaveWritten:Bool){
+        guard session === s,!ending,guardedGate != nil else{return}
+        verifiedWriteURL=nil;result=nil
+        finish(s,mayHaveWritten ? "Rollenprüfung abgelaufen. NFC nicht als bestätigt anzeigen; denselben Sticker nach frischer Prüfung erneut lesen.":"Rollenprüfung nicht mehr aktuell. Nichts geschrieben.")
+    }
+    func invalidateGuardedWrite(){if let s=session,hasGuardedWriteSession{revokeGuarded(s,mayHaveWritten:true)}else if guardedGate != nil{verifiedWriteURL=nil;result=nil}}
     private func isZeroLength(_ error:Error)->Bool {
         // Apple documents this exact typed Core NFC error as absence of an NDEF message.
         // Never reinterpret a generic error, missing callback data, or foreign domain as blank.
@@ -77,7 +106,7 @@ final class NFCController: NSObject, ObservableObject, NFCNDEFReaderSessionDeleg
     }
     func readerSession(_ session:NFCNDEFReaderSession,didInvalidateWithError error:Error){
         guard self.session === session else{return}
-        if !ending{status=diagnostic("NFC-Sitzung beendet",error)};self.session=nil;writeURL=nil;replacementOldURL=nil
+        if !ending{status=diagnostic("NFC-Sitzung beendet",error)};self.session=nil;writeURL=nil;replacementOldURL=nil;guardedSessionID=nil;guardedGate=nil;guardedAuthorization=nil
     }
     func readerSession(_ session:NFCNDEFReaderSession,didDetectNDEFs messages:[NFCNDEFMessage]){
         guard self.session === session,!ending,writeURL==nil else{return}
@@ -117,7 +146,11 @@ final class NFCController: NSObject, ObservableObject, NFCNDEFReaderSessionDeleg
                     case .emptyReadOnly:self.finish(s,"NFC-Aufkleber leer, jedoch schreibgeschützt",ok:true)
                     case .readContent:
                         if let msg=message{self.receive([msg],s)}else{self.finish(s,"NDEF-Inhalt nicht eindeutig")}
-                    case .alreadyCorrect:self.verifiedWriteURL=url;self.finish(s,access == .readOnly && self.rewriteMatching ? "Tag ist schreibgeschützt, aber die HC-URI stimmt exakt. Geprüft, nicht überschrieben.":"Dieser eigene HC-Tag ist bereits richtig beschriftet. Geprüft; kein erneutes Schreiben nötig.",ok:true)
+                    case .alreadyCorrect:
+                        Task { @MainActor in
+                            guard self.authorized(s) else{return}
+                            self.verifiedWriteURL=url;self.finish(s,access == .readOnly && self.rewriteMatching ? "Tag ist schreibgeschützt, aber die HC-URI stimmt exakt. Geprüft, nicht überschrieben.":"Dieser eigene HC-Tag ist bereits richtig beschriftet. Geprüft; kein erneutes Schreiben nötig.",ok:true)
+                        }
                     case .refuse:
                         if observed == .unreadable{self.finish(s,self.diagnostic("Tag nicht eindeutig lesbar; nichts geschrieben",error))}
                         else if self.rewriteMatching && (observed == .standardEmpty || observed == .verifiedZeroLength){self.finish(s,"Tag ist leer. Bitte die normale Funktion NFC prüfen / schreiben verwenden.")}
@@ -126,13 +159,21 @@ final class NFCController: NSObject, ObservableObject, NFCNDEFReaderSessionDeleg
                         guard let url=url,let payload=NFCNDEFPayload.wellKnownTypeURIPayload(url:url) else{self.finish(s,"Keine bestätigte Träger-URL; nichts geschrieben");return}
                         let new=NFCNDEFMessage(records:[payload])
                         guard capacity>0,new.length<=capacity else{self.finish(s,"Aufkleber hat zu wenig Speicher");return}
-                        tag.writeNDEF(new){error in
-                            guard self.session === s,!self.ending else{return}
-                            if let error=error{self.finish(s,self.diagnostic("NFC-Schreibvorgang fehlgeschlagen",error));return}
-                            tag.readNDEF{check,error in
-                                guard self.session === s,!self.ending else{return}
-                                if error==nil,check?.records.count==1,check?.records.first?.wellKnownTypeURIPayload()==url{self.verifiedWriteURL=url;self.finish(s,"Eigener NFC geschrieben und geprüft",ok:true)}
-                                else{self.finish(s,self.diagnostic("Schreibkontrolle fehlgeschlagen; erneut lesen",error))}
+                        Task { @MainActor in
+                            // No await or queue hop between the exact authorization and the physical write.
+                            guard self.authorized(s) else{return}
+                            tag.writeNDEF(new){error in
+                                Task { @MainActor in
+                                    guard self.authorized(s,mayHaveWritten:true) else{return}
+                                    if let error=error{self.finish(s,self.diagnostic("NFC-Schreibvorgang fehlgeschlagen",error));return}
+                                    tag.readNDEF{check,error in
+                                        Task { @MainActor in
+                                            guard self.authorized(s,mayHaveWritten:true) else{return}
+                                            if error==nil,check?.records.count==1,check?.records.first?.wellKnownTypeURIPayload()==url{self.verifiedWriteURL=url;self.finish(s,"Eigener NFC geschrieben und geprüft",ok:true)}
+                                            else{self.finish(s,self.diagnostic("Schreibkontrolle fehlgeschlagen; erneut lesen",error))}
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

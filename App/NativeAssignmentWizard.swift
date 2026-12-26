@@ -219,14 +219,15 @@ private enum AssignmentStage {
               GuidedFinishPolicy.shelfVerified(fresh:model.freshPhysical,reportedPlacement:false,eligible:row.eligible,pending:model.hasShelfPendingWork(spoolID:pin.spoolID),stockLocation:model.stock.first(where:{$0.id==pin.spoolID})?.location,mobileLocation:model.mobileRow(pin.spoolID)?.fields.location,expected:value) else{return nil}
         var remembered=pin
         remembered.verifiedShelf=GuidedShelfReturn(origin:pin.origin,serverID:pin.serverID,spoolID:pin.spoolID,rowIdentity:pin.rowIdentity,location:value)
-        savedRole=remembered;return remembered
+        return remembered
     }
     private func resumeActiveNFC(_ pin:SavedRoleContinuation,value:String){
         guard let remembered=rememberedShelf(pin,value:value),let c=model.carriers?.carriers.first(where:{$0.currentFillID==pin.spoolID && $0.active}),let url=model.ownNFC(c),let identity=model.guidedActiveNFCIdentity(url),identity.spoolID==pin.spoolID,identity.rowIdentity==pin.rowIdentity else{return}
-        stage = .activeNFC(remembered,identity)
+        savedRole=remembered;stage = .activeNFC(remembered,identity)
     }
     private func resumeOptionalLabel(_ original:SavedRoleContinuation,value:String){
         guard let pin=rememberedShelf(original,value:value) else{return}
+        savedRole=pin
         if let setup=pin.claimedSetup{stage = .setup(setup);return}
         if let proof=optionalPool,proof.origin==pin.origin,proof.expectedServerID==pin.serverID{
             stage = .claim(proof);return

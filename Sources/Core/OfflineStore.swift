@@ -249,3 +249,14 @@ public enum CarrierNFCPolicy {
         return url
     }
 }
+
+
+/// The session-specific active NFC authorization expires even if the device has not seen a tag.
+public struct NFCWriteAuthorizationGate:Equatable {
+    public let sessionID:UUID
+    public let deadline:TimeInterval
+    public init(sessionID:UUID,deadline:TimeInterval){self.sessionID=sessionID;self.deadline=deadline}
+    public func permits(sessionID:UUID?,now:TimeInterval,identityCurrent:Bool)->Bool {
+        identityCurrent && sessionID==self.sessionID && now.isFinite && deadline.isFinite && now<deadline
+    }
+}

@@ -232,6 +232,14 @@ struct DetailNFCWriter:View {
     @Environment(\.scenePhase) private var phase
     private var exact:Bool{guard let identity else{return false};return origin==model.origin && identity==model.guidedActiveNFCIdentity(url)}
     private func close(){nfc.cancel();if let onFinished{onFinished()}else{dismiss()}}
+    private func beginGuardedWrite(rewrite:Bool=false){
+        guard confirmed,exact,phase == .active else{model.nfcRequiresRefresh();return}
+        confirmed=false;let pin=expectedIdentity
+        nfc.writeGuarded(pin.url,rewriteOwnMatching:rewrite){[weak model] in
+            guard let model,UIApplication.shared.applicationState != .background else{return false}
+            return model.guidedActiveNFCIdentity(pin.url)==pin
+        }
+    }
     var body:some View {
         NavigationStack {
             Form {
@@ -239,13 +247,11 @@ struct DetailNFCWriter:View {
                     Text("Neuer leerer NFC? Wähle die normale Funktion. Ein bereits exakt passender eigener NFC wird dabei geprüft, ohne unnötig neu zu schreiben.")
                     Toggle("Das ist mein leerer oder bereits passender eigener NFC. Falls ersetzt: alter Sticker entfernt. Kein Bambu-Originaltag.",isOn:$confirmed)
                     Button("Eigenen leeren NFC beschreiben / vorhandenen prüfen"){
-                        if confirmed && exact && phase == .active{confirmed=false;nfc.write(url)}
-                        else{model.nfcRequiresRefresh()}
+                        beginGuardedWrite()
                     }.buttonStyle(.borderedProminent).disabled(!confirmed || !exact || phase != .active || !NFCController.available)
                     DisclosureGroup("Erweitert: vorhandenen NFC erneut beschreiben"){
                         Button("Nur vorhandenen exakt passenden NFC erneut beschreiben"){
-                            if confirmed && exact && phase == .active{confirmed=false;nfc.write(url,rewriteOwnMatching:true)}
-                            else{model.nfcRequiresRefresh()}
+                            beginGuardedWrite(rewrite:true)
                         }.buttonStyle(.borderless).disabled(!confirmed || !exact || phase != .active || !NFCController.available)
                     }
                     Text("Die HC-ID bleibt gleich. Halte den NFC erst an, wenn das iPhone die NFC-Anzeige öffnet. Fremde Tags werden niemals überschrieben.").font(.caption)
@@ -257,6 +263,7 @@ struct DetailNFCWriter:View {
             }.navigationTitle("NFC beschreiben")
                 .toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){close()}}}
         }.onAppear{nfc.cancel();identity=expectedIdentity}.onDisappear{nfc.cancel()}
+        .onChange(of:exact){value in if !value{confirmed=false;nfc.invalidateGuardedWrite()}}
         .onChange(of:phase){next in if next == .background{confirmed=false;nfc.cancel()}}
     }
 }

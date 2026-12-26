@@ -2131,7 +2131,9 @@ struct MainView: View {
         AnyView(
         AnyView(basicObservedView)
             .onChange(of:scenePhase){phase in
-                model.setForeground(phase == .active)
+                // CoreNFC can temporarily present as inactive. Keep the bounded guarded writer's
+                // last verified snapshot only during that session; true background always invalidates.
+                if phase != .inactive || !nfc.hasGuardedWriteSession{model.setForeground(phase == .active)}
                 if phase == .active {Task{await model.autoRefreshIfNeeded()}}
                 else if phase == .background {nfc.cancel()}
             }
