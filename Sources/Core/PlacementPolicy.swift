@@ -263,3 +263,33 @@ public struct DeferredLabelScan:Equatable {
         return epoch==nil && fill==nil && (found.isEmpty || (found.first?.currentFillID==spoolID && (found.first?.epoch ?? 0)>0))
     }
 }
+
+
+/// A successful shelf readback carried into a local optional-label round trip. It is not a new edit or proof of current location.
+public struct GuidedShelfReturn:Equatable {
+    public let origin:String,serverID:String
+    public let spoolID:Int
+    public let rowIdentity:String,location:String
+    public init(origin:String,serverID:String,spoolID:Int,rowIdentity:String,location:String){self.origin=origin;self.serverID=serverID;self.spoolID=spoolID;self.rowIdentity=rowIdentity;self.location=location}
+    public func matches(origin:String,serverID:String?,spoolID:Int,rowIdentity:String?)->Bool {
+        self.origin==origin && self.serverID==serverID && self.spoolID==spoolID && self.rowIdentity==rowIdentity && PlacementPolicy.ordinaryShelf(location)
+    }
+}
+/// A local NFC session is tied to an already active legacy carrier and exact physical stock row.
+public struct GuidedActiveNFCIdentity:Equatable {
+    public let origin:String,serverID:String,rowIdentity:String,carrierID:String
+    public let spoolID:Int,epoch:Int
+    public let url:URL
+    public init(origin:String,serverID:String,rowIdentity:String,carrierID:String,spoolID:Int,epoch:Int,url:URL){self.origin=origin;self.serverID=serverID;self.rowIdentity=rowIdentity;self.carrierID=carrierID;self.spoolID=spoolID;self.epoch=epoch;self.url=url}
+}
+
+
+/// The exact permanent QR always offers the optional NFC decision; the pre-unpack foil branch never calls this policy.
+public enum GuidedPermanentReadNext:Equatable {
+    case offerNFC,activate,hold
+    public static func resolve(cameraEvidence:Bool,packaged:Bool,verifiedQR:Bool)->Self {
+        if cameraEvidence{return .offerNFC}
+        if packaged && !verifiedQR{return .hold}
+        return .activate
+    }
+}

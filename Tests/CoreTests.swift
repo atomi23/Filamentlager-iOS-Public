@@ -1873,3 +1873,55 @@ extension LocalLabelAssistTests {
         XCTAssertEqual(LocalLabelAssist.suggestions(text:valid,draft:draft(valid),proposals:[proposal("vendor",0,1,valid)]).first?.value,"SUNLU")
     }
 }
+
+
+extension CoreTests {
+    func testB28VerifiedShelfReturnRequiresSameRoleAndFreshActualReadback() {
+        let origin="https://inventory.example.test",server="11111111-2222-4333-8444-555555555555",row=String(repeating:"a",count:64)
+        let pin=GuidedShelfReturn(origin:origin,serverID:server,spoolID:701,rowIdentity:row,location:"Regal")
+        XCTAssertTrue(pin.matches(origin:origin,serverID:server,spoolID:701,rowIdentity:row))
+        XCTAssertFalse(pin.matches(origin:origin,serverID:nil,spoolID:701,rowIdentity:row))
+        XCTAssertFalse(pin.matches(origin:origin,serverID:server,spoolID:702,rowIdentity:row))
+        XCTAssertFalse(pin.matches(origin:origin,serverID:server,spoolID:701,rowIdentity:String(repeating:"b",count:64)))
+        XCTAssertTrue(GuidedFinishPolicy.shelfVerified(fresh:true,reportedPlacement:false,eligible:true,pending:false,stockLocation:"Regal",mobileLocation:"Regal",expected:pin.location))
+        XCTAssertFalse(GuidedFinishPolicy.shelfVerified(fresh:false,reportedPlacement:false,eligible:true,pending:false,stockLocation:"Regal",mobileLocation:"Regal",expected:pin.location))
+        XCTAssertFalse(GuidedFinishPolicy.shelfVerified(fresh:true,reportedPlacement:true,eligible:true,pending:false,stockLocation:"Regal",mobileLocation:"Regal",expected:pin.location))
+        XCTAssertFalse(GuidedFinishPolicy.shelfVerified(fresh:true,reportedPlacement:false,eligible:true,pending:true,stockLocation:"Regal",mobileLocation:"Regal",expected:pin.location))
+        XCTAssertFalse(GuidedFinishPolicy.shelfVerified(fresh:true,reportedPlacement:false,eligible:true,pending:false,stockLocation:"Lager",mobileLocation:"Regal",expected:pin.location))
+    }
+    func testB28ActiveLegacyNFCIdentityCannotRetargetSameURL() throws {
+        let url=try XCTUnwrap(URL(string:"https://inventory.example.test/carrier/HC-ABCDEF0123456789")),origin="https://inventory.example.test",row=String(repeating:"a",count:64),server="11111111-2222-4333-8444-555555555555"
+        let pin=GuidedActiveNFCIdentity(origin:origin,serverID:server,rowIdentity:row,carrierID:"HC-ABCDEF0123456789",spoolID:701,epoch:1,url:url)
+        XCTAssertEqual(pin,GuidedActiveNFCIdentity(origin:origin,serverID:server,rowIdentity:row,carrierID:pin.carrierID,spoolID:701,epoch:1,url:url))
+        XCTAssertNotEqual(pin,GuidedActiveNFCIdentity(origin:origin,serverID:server,rowIdentity:row,carrierID:pin.carrierID,spoolID:701,epoch:2,url:url))
+        XCTAssertNotEqual(pin,GuidedActiveNFCIdentity(origin:origin,serverID:"22222222-3333-4444-8555-666666666666",rowIdentity:row,carrierID:pin.carrierID,spoolID:701,epoch:1,url:url))
+        XCTAssertNotEqual(pin,GuidedActiveNFCIdentity(origin:origin,serverID:server,rowIdentity:row,carrierID:pin.carrierID,spoolID:702,epoch:1,url:url))
+    }
+    func testB28ActiveLegacyCarrierURLNeedsFreshExactReadback() throws {
+        let active=try XCTUnwrap(try pilotState(active:true).carriers.first)
+        let inactive=try XCTUnwrap(try pilotState(active:false).carriers.first)
+        let url=try XCTUnwrap(endpoint.carrierURL(active.id))
+        XCTAssertEqual(CarrierNFCPolicy.verifiedURL(endpoint:endpoint,carrier:active,fresh:true,busy:false),url)
+        XCTAssertNil(CarrierNFCPolicy.verifiedURL(endpoint:endpoint,carrier:active,fresh:false,busy:false))
+        XCTAssertNil(CarrierNFCPolicy.verifiedURL(endpoint:endpoint,carrier:active,fresh:true,busy:true))
+        XCTAssertNil(CarrierNFCPolicy.verifiedURL(endpoint:endpoint,carrier:inactive,fresh:true,busy:false))
+    }
+    func testB28PermanentQRAlwaysOffersOptionalNFCDecision() {
+        XCTAssertEqual(GuidedPermanentReadNext.resolve(cameraEvidence:true,packaged:false,verifiedQR:false),.offerNFC)
+        XCTAssertEqual(GuidedPermanentReadNext.resolve(cameraEvidence:true,packaged:true,verifiedQR:false),.offerNFC)
+        XCTAssertEqual(GuidedPermanentReadNext.resolve(cameraEvidence:false,packaged:true,verifiedQR:false),.hold)
+        XCTAssertEqual(GuidedPermanentReadNext.resolve(cameraEvidence:false,packaged:true,verifiedQR:true),.activate)
+        XCTAssertEqual(GuidedPermanentReadNext.resolve(cameraEvidence:false,packaged:false,verifiedQR:true),.activate)
+    }
+    func testB28LocalAIStatusNeverTreatsAvailabilityAsUse() {
+        func status(_ available:Bool,_ missing:Bool,_ scope:Bool,_ running:Bool=false,_ attempted:Bool=false,_ accepted:Int=0)->LocalLabelAssistProgress {LocalLabelAssistProgress.resolve(available:available,missing:missing,scopeCurrent:scope,running:running,attempted:attempted,accepted:accepted)}
+        XCTAssertEqual(status(true,true,true),.available)
+        XCTAssertEqual(status(true,false,true),.notNeeded)
+        XCTAssertEqual(status(false,true,true),.unavailable)
+        XCTAssertEqual(status(true,true,false),.freshPhotoNeeded)
+        XCTAssertEqual(status(true,true,true,true,true),.running)
+        XCTAssertEqual(status(true,true,true,false,true),.attempted)
+        XCTAssertEqual(status(true,false,true,false,true,1),.accepted)
+        XCTAssertEqual(status(true,true,false,false,true),.freshPhotoNeeded)
+    }
+}

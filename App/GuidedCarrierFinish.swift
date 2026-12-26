@@ -189,11 +189,11 @@ import Combine
             }else{
                 Text("NFC beschreiben?").font(.largeTitle.bold())
                 Text("Nur eigener leerer oder bereits exakt passender HC-Tag. Halte den Aufkleber erst an, wenn das iPhone die NFC-Leseanzeige öffnet. Wenn iOS außerhalb der Leseanzeige eine Website anbietet, nicht öffnen. Fremde Inhalte werden nicht überschrieben.")
-                big("Eigenen NFC prüfen / schreiben"){startWrite(false)}.disabled(url==nil || !allowedTagRead || !NFCController.available || working || pendingVerifiedWrite != nil)
-                Button("Eigenen passenden Tag erneut beschreiben"){startWrite(true)}.buttonStyle(.bordered).disabled(url==nil || !allowedTagRead || !NFCController.available || working || pendingVerifiedWrite != nil)
+                big("Eigenen leeren NFC beschreiben / vorhandenen prüfen"){startWrite(false)}.disabled(url==nil || !allowedTagRead || !NFCController.available || working || pendingVerifiedWrite != nil)
+                DisclosureGroup("Erweitert: vorhandenen NFC erneut beschreiben"){Button("Nur vorhandenen exakt passenden NFC erneut beschreiben"){startWrite(true)}.buttonStyle(.bordered).disabled(url==nil || !allowedTagRead || !NFCController.available || working || pendingVerifiedWrite != nil)}
                 Text(nfc.status).font(.caption)
                 if pendingVerifiedWrite != nil{ProgressView("NFC stimmt. Serverstand wird geprüft.");Button("Bestätigung prüfen"){Task{await model.refresh(allowReplay:false);advanceVerifiedWriteIfReady()}}.buttonStyle(.bordered).disabled(model.busy || model.mutationBusy || model.dataMutationBusy)}
-                Button("Nur QR verwenden"){nfc.cancel();awaitingWrite=false;pendingVerifiedWrite=nil;page = .read}.buttonStyle(.bordered)
+                Button("Ohne NFC weiter"){nfc.cancel();awaitingWrite=false;pendingVerifiedWrite=nil;if qrProof==url,qrProof != nil,allowedTagRead{proof=qrProof;nfcProof=nil;page = .activate}else{page = .read}}.buttonStyle(.bordered)
             }
         case .read:
             Text(temporaryMode ? "Etikett auf Folie prüfen":"Aufgeklebtes Etikett prüfen").font(.largeTitle.bold())
@@ -202,18 +202,18 @@ import Combine
             }else{
                 Text(packaged ? "Scanne zuerst den dauerhaft angebrachten HC-QR. Danach kannst du denselben NFC separat prüfen.":"Scanne jetzt den tatsächlich angebrachten HC-QR oder lies dessen NFC. Nur exakt diese HC-ID gilt.")
             }
-            big("QR mit Kamera prüfen"){nfc.cancel();awaitingRead=false;proof=nil;pendingReadRaw=nil;readPin=pin;expected=url;cameraResult=nil;camera=true}.disabled(url==nil || !allowedQRCodeRead)
+            big("QR mit Kamera prüfen"){nfc.cancel();awaitingRead=false;proof=nil;qrProof=nil;nfcProof=nil;pendingReadRaw=nil;readPin=pin;expected=url;cameraResult=nil;camera=true}.disabled(url==nil || !allowedQRCodeRead)
             if !temporaryMode{
                 if !packaged{Button("Optional NFC lesen"){nfc.cancel();proof=nil;pendingReadRaw=nil;readPin=pin;expected=url;awaitingRead=true;nfc.read(requireURI:true)}.buttonStyle(.bordered).disabled(url==nil || !allowedTagRead || !NFCController.available)}
-                Button("Optional NFC schreiben"){page = .write}.buttonStyle(.bordered).disabled(!allowedTagRead)
                 Text(nfc.status).font(.caption)
             }
         case .nfcVerify:
-            Text("Dauerhaften NFC prüfen?").font(.largeTitle.bold())
-            Text("Der auf der Rolle angebrachte QR wurde exakt gelesen. Wenn ein NFC vorhanden ist, lies jetzt denselben NFC am endgültigen Ort. QR allein bleibt möglich.")
-            big("NFC am endgültigen Ort lesen"){nfc.cancel();nfcProof=nil;proof=nil;pendingReadRaw=nil;readPin=pin;expected=url;awaitingRead=true;nfc.read(requireURI:true)}.disabled(url==nil || !attached || !NFCController.available)
+            Text("Eigenen NFC beschreiben?").font(.largeTitle.bold())
+            Text("QR auf der Rolle geprüft. NFC ist freiwillig; dieselbe Rolle bleibt erhalten.")
+            big("NFC beschreiben"){page = .write}.disabled(url==nil || qrProof != url || !allowedTagRead || !NFCController.available || working)
+            Button("Vorhandenen NFC am endgültigen Ort prüfen"){nfc.cancel();nfcProof=nil;proof=nil;pendingReadRaw=nil;readPin=pin;expected=url;awaitingRead=true;nfc.read(requireURI:true)}.buttonStyle(.bordered).disabled(url==nil || !attached || !NFCController.available)
             Text(nfc.status).font(.caption)
-            Button("Nur QR, ohne NFC bestätigen"){nfc.cancel();awaitingRead=false;nfcProof=nil;proof=qrProof;page = .activate}.buttonStyle(.bordered).disabled(qrProof==nil)
+            Button("Ohne NFC weiter / später"){guard allowedTagRead,let qr=qrProof,qr==url else{return};nfc.cancel();awaitingRead=false;nfcProof=nil;proof=qr;page = .activate}.buttonStyle(.bordered).disabled(qrProof==nil || qrProof != url)
         case .packagingDone:
             Label("Verpackungsfolie gespeichert",systemImage:"checkmark.circle.fill").font(.title2.bold()).foregroundStyle(.green)
             Text("QR-Code wurde lokal exakt gelesen. Dieselbe HC-ID bleibt inaktiv. NFC erst nach dem Auspacken optional hinzufügen. Beim Auspacken vorhandenen Sticker auf die echte Rolle übertragen oder einen Ersatz derselben HC-ID aus dem Ersatzetiketten-Bogen verwenden. Alte Folie entfernen, danach den dauerhaft angebrachten QR neu prüfen.").fixedSize(horizontal:false,vertical:true)
@@ -260,10 +260,10 @@ import Combine
         guard awaitingWrite,allowedTagRead,let value=pendingVerifiedWrite,value==expected else{return}
         // Busy/readback is temporary, not a failed NFC read. This advances UI only, never activation.
         guard existingIdentityMatches,GuidedFinishPolicy.canAdvanceVerifiedWrite(value:value,expected:expected,currentURL:url,foreground:scenePhase == .active,attached:allowedTagRead,expectedServerID:writeServerID,expectedCarrierID:writeCarrierID,expectedEpoch:writeEpoch,fillID:input.spoolID,currentServerID:model.verifiedServerID,carrier:carrier) else{return}
-        pendingVerifiedWrite=nil;awaitingWrite=false;proof=nil;page = .read
+        pendingVerifiedWrite=nil;awaitingWrite=false;proof=nil;if qrProof==value{page = .nfcVerify}else{page = .read}
         message="NFC mit derselben HC-ID verifiziert. Jetzt auf der Rolle erneut prüfen."
     }
-    private func startWrite(_ rewrite:Bool){guard scenePhase == .active,existingIdentityMatches,allowedTagRead,let e=url,let c=carrier,let sid=model.verifiedServerID else{return};nfc.cancel();pendingVerifiedWrite=nil;writeServerID=sid;writeCarrierID=c.id;writeEpoch=c.epoch;expected=e;proof=nil;qrProof=nil;nfcProof=nil;awaitingRead=false;pendingReadRaw=nil;readPin=nil;awaitingWrite=true;nfc.write(e,rewriteOwnMatching:rewrite)}
+    private func startWrite(_ rewrite:Bool){guard scenePhase == .active,existingIdentityMatches,allowedTagRead,let e=url,let c=carrier,let sid=model.verifiedServerID else{return};nfc.cancel();pendingVerifiedWrite=nil;writeServerID=sid;writeCarrierID=c.id;writeEpoch=c.epoch;expected=e;proof=nil;if qrProof != e{qrProof=nil};nfcProof=nil;awaitingRead=false;pendingReadRaw=nil;readPin=nil;awaitingWrite=true;nfc.write(e,rewriteOwnMatching:rewrite)}
     private func queueAttachmentRead(_ raw:String,_ e:URL,cameraEvidence:Bool){
         guard scenePhase != .background,readPin==pin,pin.expectedCarrierID != nil,raw==e.absoluteString else{pendingReadRaw=nil;proof=nil;message="Nicht die erwartete HC-ID. Bitte denselben Sticker prüfen.";return}
         pendingReadRaw=raw;pendingReadCamera=cameraEvidence;advanceAttachmentReadIfReady()
@@ -281,12 +281,11 @@ import Combine
             page = .packagingDone;message="Exakter QR auf Folie gelesen; Träger bleibt inaktiv.";return
         }
         guard GuidedFinishPolicy.exactAttachment(raw:raw,expected:e,current:url,attached:allowedTagRead) else{proof=nil;message="Nicht die erwartete HC-ID. Bitte denselben Sticker prüfen.";return}
-        if packaged && attached {
-            if cameraEvidence{qrProof=e;nfcProof=nil;page = .nfcVerify;message="Dauerhafter QR exakt gelesen."}
-            else if qrProof==e{nfcProof=e;proof=e;page = .activate;message="Dauerhafter NFC exakt gelesen."}
-            return
+        switch GuidedPermanentReadNext.resolve(cameraEvidence:cameraEvidence,packaged:packaged,verifiedQR:qrProof==e){
+        case .offerNFC:qrProof=e;nfcProof=nil;proof=nil;page = .nfcVerify;message="Dauerhafter QR exakt gelesen."
+        case .activate:nfcProof=e;proof=e;page = .activate;message="Dauerhafter NFC exakt gelesen."
+        case .hold:proof=nil;message="Zuerst den dauerhaft angebrachten QR prüfen."
         }
-        proof=e;page = .activate;message="Exakte HC-ID gelesen."
     }
     private func activate(){
         guard scenePhase == .active,existingIdentityMatches,!working,attached,!temporaryMode,let sid=model.verifiedServerID,let c=carrier,let scanned=proof,scanned==url,model.carriers?.poolActivationPermitted==true else{return}

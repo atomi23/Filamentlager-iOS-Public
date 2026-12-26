@@ -1937,6 +1937,12 @@ enum BambuPlacementSaveResult:Equatable { case confirmed,pending,rejected }
         }
     }
     func canWriteNFC(_ url:URL)->Bool {carriers?.carriers.contains(where:{ownNFC($0)==url}) == true}
+    func guidedActiveNFCIdentity(_ url:URL)->GuidedActiveNFCIdentity? {
+        guard freshPhysical,let sid=verifiedServerID,let holders=carriers?.carriers.filter({ownNFC($0)==url}),holders.count==1,let c=holders.first,c.active,
+              carriers?.carriers.filter({$0.currentFillID==c.currentFillID}).count==1,let row=mobileRow(c.currentFillID),row.valid,
+              let physical=slots?.rows?.first(where:{$0.id==c.currentFillID}),!physical.archived,!physical.rfidProtected,physical.nativeBambuTagged != true else{return nil}
+        return GuidedActiveNFCIdentity(origin:origin,serverID:sid,rowIdentity:row.rowIdentity,carrierID:c.id,spoolID:c.currentFillID,epoch:c.epoch,url:url)
+    }
     func nfcRequiresRefresh(){mutationStatus="NFC-Schreibschutz: Träger zuerst aktuell online bestätigen."}
     func existingLabelForReprint(spoolID:Int)->ExactExistingLabelReprint? {
         guard freshPhysical,!busy,!mutationBusy,!dataMutationBusy,let sid=verifiedServerID,let ep=endpoint,let state=carriers else{return nil}

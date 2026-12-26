@@ -24,9 +24,9 @@ final class ConnectivityObserver:ObservableObject {
 }
 
 private enum MobileDetailSheet:Identifiable {
-    case product(Int),carrier,pack,activeTag(URL),activeQR(ExactExistingLabelReprint),spoolDesign(String)
+    case product(Int),carrier,pack,activeTag(GuidedActiveNFCIdentity),activeQR(ExactExistingLabelReprint),spoolDesign(String)
     var id:String {
-        switch self {case .product(let id):return "product-\(id)";case .carrier:return "carrier";case .pack:return "pack";case .activeTag(let url):return "tag-"+url.absoluteString;case .activeQR(let pin):return "qr-"+pin.label.id;case .spoolDesign:return "spool-design"}
+        switch self {case .product(let id):return "product-\(id)";case .carrier:return "carrier";case .pack:return "pack";case .activeTag(let identity):return "tag-"+identity.url.absoluteString;case .activeQR(let pin):return "qr-"+pin.label.id;case .spoolDesign:return "spool-design"}
     }
 }
 
@@ -134,7 +134,7 @@ struct NativeMobileEditor:View {
                     Button("NFC-Träger einrichten"){detailSheet = .carrier}.buttonStyle(.borderless).disabled(saving)
                 }
                 if let url=existingTagURL {
-                    Button("NFC-Sticker erneuern"){detailSheet = .activeTag(url)}.buttonStyle(.borderless).disabled(saving || !NFCController.available)
+                    Button("Eigenen NFC beschreiben / erneuern"){if let identity=model.guidedActiveNFCIdentity(url),identity.spoolID==input.spool.id{detailSheet = .activeTag(identity)}}.buttonStyle(.borderless).disabled(saving || !NFCController.available || model.guidedActiveNFCIdentity(url)==nil)
                 }
                 if let pin=model.existingLabelForReprint(spoolID:input.spool.id){
                     Button("QR-Sticker nachdrucken"){detailSheet = .activeQR(pin)}.buttonStyle(.borderless).disabled(saving)
@@ -157,7 +157,7 @@ struct NativeMobileEditor:View {
         case .product(let productID):NativeProductEditor(model:model,productID:productID,spoolID:input.spool.id)
         case .carrier:NativeAssignmentWizard(model:model,nfc:nfc,input:AssignmentInput(origin:input.origin,intent:.placement,carrierSetup:CarrierSetupInput(origin:input.origin,spoolID:input.spool.id)))
         case .pack:NativePackSetup(model:model,input:PackSetupInput(origin:input.origin,spoolID:input.spool.id))
-        case .activeTag(let url):DetailNFCWriter(model:model,nfc:nfc,origin:input.origin,url:url)
+        case .activeTag(let identity):DetailNFCWriter(model:model,nfc:nfc,origin:input.origin,url:identity.url,expectedIdentity:identity)
         case .activeQR(let pin):DetailQRReprint(model:model,origin:input.origin,pin:pin)
         }
     }
@@ -225,29 +225,39 @@ struct DetailNFCWriter:View {
     @Environment(\.dismiss) private var dismiss
     let origin:String
     let url:URL
+    let expectedIdentity:GuidedActiveNFCIdentity
+    var onFinished:(()->Void)?=nil
+    @State private var identity:GuidedActiveNFCIdentity?
     @State private var confirmed=false
+    @Environment(\.scenePhase) private var phase
+    private var exact:Bool{guard let identity else{return false};return origin==model.origin && identity==model.guidedActiveNFCIdentity(url)}
+    private func close(){nfc.cancel();if let onFinished{onFinished()}else{dismiss()}}
     var body:some View {
         NavigationStack {
             Form {
-                Section("Permanenter HC-QR & NFC"){
-                    if origin==model.origin && model.canWriteNFC(url){NativeQRLabel(url:url)}
-                    Text(url.absoluteString).font(.caption).textSelection(.enabled)
-                    Toggle("Alter beschädigter Sticker entfernt oder derselbe eigene Sticker. Kein Bambu-Originaltag.",isOn:$confirmed)
-                    Button("Permanente NFC-URL schreiben"){
-                        if confirmed && origin==model.origin && model.canWriteNFC(url){confirmed=false;nfc.write(url)}
+                Section("NFC für dieselbe Rolle"){
+                    Text("Neuer leerer NFC? Wähle die normale Funktion. Ein bereits exakt passender eigener NFC wird dabei geprüft, ohne unnötig neu zu schreiben.")
+                    Toggle("Das ist mein leerer oder bereits passender eigener NFC. Falls ersetzt: alter Sticker entfernt. Kein Bambu-Originaltag.",isOn:$confirmed)
+                    Button("Eigenen leeren NFC beschreiben / vorhandenen prüfen"){
+                        if confirmed && exact && phase == .active{confirmed=false;nfc.write(url)}
                         else{model.nfcRequiresRefresh()}
-                    }.buttonStyle(.borderless).disabled(!confirmed || origin != model.origin || !model.canWriteNFC(url) || !NFCController.available)
-                    Button("Eigenen exakt passenden Tag erneut beschreiben"){
-                        if confirmed && origin==model.origin && model.canWriteNFC(url){confirmed=false;nfc.write(url,rewriteOwnMatching:true)}
-                        else{model.nfcRequiresRefresh()}
-                    }.buttonStyle(.borderless).disabled(!confirmed || origin != model.origin || !model.canWriteNFC(url) || !NFCController.available)
-                    Text("Die HC-ID bleibt gleich. Ersetzten Sticker entfernen, damit nicht zwei Tags dieselbe Rolle markieren. Nur den eigenen leeren oder exakt passenden Sticker prüfen.").font(.caption)
+                    }.buttonStyle(.borderedProminent).disabled(!confirmed || !exact || phase != .active || !NFCController.available)
+                    DisclosureGroup("Erweitert: vorhandenen NFC erneut beschreiben"){
+                        Button("Nur vorhandenen exakt passenden NFC erneut beschreiben"){
+                            if confirmed && exact && phase == .active{confirmed=false;nfc.write(url,rewriteOwnMatching:true)}
+                            else{model.nfcRequiresRefresh()}
+                        }.buttonStyle(.borderless).disabled(!confirmed || !exact || phase != .active || !NFCController.available)
+                    }
+                    Text("Die HC-ID bleibt gleich. Halte den NFC erst an, wenn das iPhone die NFC-Anzeige öffnet. Fremde Tags werden niemals überschrieben.").font(.caption)
+                    if exact{DisclosureGroup("Denselben QR anzeigen"){NativeQRLabel(url:url)}}
                     Text(nfc.status).font(.caption)
-                    if nfc.verifiedWriteURL==url{Text("Exakt zurückgelesen.").foregroundStyle(.green).font(.caption)}
+                    if exact,nfc.verifiedWriteURL==url{Text("Eigener NFC exakt zurückgelesen. Dieselbe Rolle bleibt gespeichert.").foregroundStyle(.green).font(.caption);Button("Fertig"){close()}.buttonStyle(.borderedProminent)}
+                    if !exact{Text("Rollenidentität aktuell nicht bestätigt. Nichts beschreiben; zurück und Serverstand prüfen.").foregroundStyle(.orange).font(.caption)}
                 }
             }.navigationTitle("NFC beschreiben")
-                .toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){nfc.cancel();dismiss()}}}
-        }.onAppear{nfc.cancel()}.onDisappear{nfc.cancel()}
+                .toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){close()}}}
+        }.onAppear{nfc.cancel();identity=expectedIdentity}.onDisappear{nfc.cancel()}
+        .onChange(of:phase){next in if next == .background{confirmed=false;nfc.cancel()}}
     }
 }
 

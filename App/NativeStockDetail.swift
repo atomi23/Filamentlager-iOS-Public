@@ -6,7 +6,7 @@ struct StockDetailInput:Identifiable {
     let spoolID:Int
 }
 private enum StockDetailAction:Identifiable {
-    case edit,placement,carrier,existingCarrier(CarrierSetupInput),label(AssignmentInput),pack,refill(String),qr(ExactExistingLabelReprint),nfc(URL),bambu(String),review,spoolDesign,aliasReplacement
+    case edit,placement,carrier,existingCarrier(CarrierSetupInput),label(AssignmentInput),pack,refill(String),qr(ExactExistingLabelReprint),nfc(GuidedActiveNFCIdentity),bambu(String),review,spoolDesign,aliasReplacement
     var id:String {
         switch self{case .edit:return "edit";case .placement:return "placement";case .carrier:return "carrier";case .existingCarrier:return "existing-carrier";case .label:return "label";case .pack:return "pack";case .refill:return "refill";case .qr:return "qr";case .nfc:return "nfc";case .bambu:return "bambu";case .review:return "review";case .spoolDesign:return "spool-design";case .aliasReplacement:return "alias-replacement"}
     }
@@ -179,7 +179,7 @@ private enum StockDetailAction:Identifiable {
             }
         }
         if let url=ownURL {
-            actionButton("Eigenen NFC-Sticker erneuern",icon:"wave.3.right.circle"){action = .nfc(url)}.disabled(!NFCController.available)
+            actionButton("Eigenen NFC beschreiben / erneuern",icon:"wave.3.right.circle"){if let identity=model.guidedActiveNFCIdentity(url),identity.spoolID==s.id{action = .nfc(identity)}}.disabled(!NFCController.available || model.guidedActiveNFCIdentity(url)==nil)
         }
         if fresh,!protectedOriginal,model.canIssuePack(s.id) || model.carriers?.packs.contains(where:{$0.fillID==s.id && $0.state=="ready"})==true {actionButton("Refill-QR einrichten / anzeigen",icon:"qrcode"){action = .pack}}
         if originalAlias != nil,let sid=model.verifiedServerID {actionButton("Bambu-Rolle kennzeichnen",icon:"tag"){action = .bambu(sid)}}
@@ -205,7 +205,7 @@ private enum StockDetailAction:Identifiable {
                 else{Text("Träger nicht mehr eindeutig; nichts geändert.")}
 
             case .qr(let pin):DetailQRReprint(model:model,origin:input.origin,pin:pin)
-            case .nfc(let url):DetailNFCWriter(model:model,nfc:nfc,origin:input.origin,url:url)
+            case .nfc(let identity):DetailNFCWriter(model:model,nfc:nfc,origin:input.origin,url:identity.url,expectedIdentity:identity)
             case .bambu(let sid):NavigationStack {ScrollView{BambuAliasWizard(model:model,origin:input.origin,serverID:sid,spoolID:s.id,onDone:{action=nil}).padding(18)}.navigationTitle("Bambu-Rolle kennzeichnen").navigationBarTitleDisplayMode(.inline)}
             case .review:
                 if let sid=model.verifiedServerID,let row=model.reviewState?.rows.first(where:{$0.id==s.id && !$0.archived}){NativeInventoryReview(model:model,origin:input.origin,initialSpoolID:s.id,expectedServerID:sid,expectedRowIdentity:row.rowIdentity)}else{Text("Rollenidentität noch nicht eindeutig. Serverstand prüfen.")}

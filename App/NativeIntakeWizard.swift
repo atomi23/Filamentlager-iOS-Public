@@ -48,6 +48,8 @@ private enum IntakePage:Equatable {
     @State private var localLabelTask:Task<Void,Never>?
     @State private var localLabelWatchdog:Task<Void,Never>?
     @State private var localLabelRunning=false
+    @State private var localLabelAcceptedCount=0
+    @State private var localLabelAttempted=false
     @State private var localLabelStatus=""
     @State private var localLabelSuggestions:[LocalLabelSuggestion]=[]
     @State private var camera=false
@@ -329,6 +331,9 @@ private enum IntakePage:Equatable {
         }}
     }
     @ViewBuilder private var localLabelAssistPanel:some View {
+        VStack(alignment:.leading,spacing:6){
+            Label("Lokale Apple Intelligence (freiwillig)",systemImage:"sparkles").font(.caption.bold())
+            Text(localLabelStatusSummary).font(.caption)
         if let capture=localLabelCapture,localCaptureCurrent(capture),LocalLabelModel.available,!LocalLabelAssist.missing(in:draft).isEmpty {
             VStack(alignment:.leading,spacing:6){
                 if localLabelRunning {
@@ -346,6 +351,18 @@ private enum IntakePage:Equatable {
                 if !localLabelStatus.isEmpty{Text(localLabelStatus).font(.caption).foregroundStyle(.secondary)}
                 Text("Nur lokaler Etiketttext. Angaben werden erst nach deiner Auswahl übernommen.").font(.caption2).foregroundStyle(.secondary)
             }
+        }else if !localLabelStatus.isEmpty{Text(localLabelStatus).font(.caption).foregroundStyle(.secondary)}
+        }
+    }
+    private var localLabelStatusSummary:String {
+        switch LocalLabelAssistProgress.resolve(available:LocalLabelModel.available,missing:!LocalLabelAssist.missing(in:draft).isEmpty,scopeCurrent:localLabelCapture.map{localCaptureCurrent($0)}==true,running:localLabelRunning,attempted:localLabelAttempted,accepted:localLabelAcceptedCount){
+        case .accepted:return "\(localLabelAcceptedCount) lokaler Vorschlag übernommen; noch nicht automatisch gespeichert."
+        case .running:return "Lokale KI wird angefragt; du kannst abbrechen."
+        case .notNeeded:return "Nicht benötigt: keine geeigneten fehlenden Namensangaben; keine KI-Nutzung."
+        case .unavailable:return "Lokales Modell derzeit nicht verfügbar. Normale OCR und manuelle Eingabe bleiben möglich."
+        case .freshPhotoNeeded:return "Für lokale KI ein aktuelles Etikettfoto aufnehmen. Noch kein KI-Vorschlag übernommen."
+        case .available:return "Verfügbar, noch nicht verwendet. Nur bei Bedarf antippen."
+        case .attempted:return "Lokale KI angefragt; noch kein Vorschlag übernommen."
         }
     }
     private func localCaptureCurrent(_ capture:LocalLabelCapture)->Bool {
@@ -353,12 +370,12 @@ private enum IntakePage:Equatable {
     }
     private func cancelLocalLabelAssist(clearCapture:Bool){
         localLabelTicket=UUID();localLabelTask?.cancel();localLabelWatchdog?.cancel();localLabelTask=nil;localLabelWatchdog=nil;localLabelRunning=false;localLabelSuggestions=[];localLabelStatus=""
-        if clearCapture{localLabelCapture=nil}
+        if clearCapture{localLabelCapture=nil;localLabelAcceptedCount=0;localLabelAttempted=false}
     }
     private func requestLocalLabelAssist(){
         guard let capture=localLabelCapture,localCaptureCurrent(capture),LocalLabelModel.available,!localLabelRunning else{return}
         let fields=LocalLabelAssist.missing(in:draft);guard !fields.isEmpty else{return}
-        cancelLocalLabelAssist(clearCapture:false);localLabelRunning=true
+        cancelLocalLabelAssist(clearCapture:false);localLabelAttempted=true;localLabelRunning=true
         let ticket=localLabelTicket,expectedDraft=draft
         localLabelTask=Task{
             let proposals=await LocalLabelModel.proposals(text:capture.text,fields:fields)
@@ -376,7 +393,7 @@ private enum IntakePage:Equatable {
     }
     private func acceptLocalLabelSuggestion(_ suggestion:LocalLabelSuggestion){
         guard let capture=localLabelCapture,localCaptureCurrent(capture),localLabelSuggestions.contains(suggestion),LocalLabelAssist.accept(suggestion,text:capture.text,draft:&draft) else{localLabelSuggestions.removeAll{$0.id==suggestion.id};localLabelStatus="Vorschlag nicht mehr eindeutig; bitte manuell prüfen.";return}
-        localLabelSuggestions.removeAll{$0.id==suggestion.id};catalogSearched=false;catalogOptions=[];known=nil;knownRejected=false
+        localLabelAcceptedCount+=1;localLabelSuggestions.removeAll{$0.id==suggestion.id};catalogSearched=false;catalogOptions=[];known=nil;knownRejected=false
     }
     private var photoAdditionalEvidence:some View {VStack(alignment:.leading,spacing:6){
             if let facts=draft.labelFacts{

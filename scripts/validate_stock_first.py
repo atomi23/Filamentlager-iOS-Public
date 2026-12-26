@@ -23,7 +23,7 @@ class StockFirst(unittest.TestCase):
   self.assertIn("case .stockShelf(let pin)",A)
   self.assertIn("stage = .stockShelf(pin)",A)
   self.assertIn("Nächste Rolle",A)
-  self.assertIn("Optional Etikett prüfen",A)
+  self.assertIn("Optional QR / NFC fertigstellen",A);self.assertIn("Optional eigenen NFC beschreiben / prüfen",A)
   self.assertIn("requiresNoCarrier:requiresNoCarrier",A)
   self.assertIn("exactPendingStockLocation(pin)",A)
   self.assertIn("initialShelf && stockPin==nil",A)

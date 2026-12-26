@@ -1310,3 +1310,18 @@ public enum LocalLabelAssist {
         return true
     }
 }
+
+
+/// Transient presentation state only. It never asserts model execution or changes a draft by itself.
+public enum LocalLabelAssistProgress:Equatable {
+    case unavailable,notNeeded,freshPhotoNeeded,available,running,attempted,accepted
+    public static func resolve(available:Bool,missing:Bool,scopeCurrent:Bool,running:Bool,attempted:Bool,accepted:Int)->Self {
+        if accepted>0{return .accepted}
+        if running && scopeCurrent{return .running}
+        if attempted && scopeCurrent{return .attempted}
+        if !missing{return .notNeeded}
+        if !available{return .unavailable}
+        if !scopeCurrent{return .freshPhotoNeeded}
+        return .available
+    }
+}

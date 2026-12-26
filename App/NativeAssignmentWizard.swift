@@ -18,9 +18,9 @@ private struct GuidedRoleInput {
     let spoolID:Int
 }
 private enum GuidedRoleAction {case label,carrier,placement,stock,pack,detail,refill,originalPending,aliasReplacement}
-private struct SavedRoleContinuation:Equatable {let origin:String;let serverID:String;let rowIdentity:String;let spoolID:Int;let newRole:Bool;var claimedSetup:CarrierSetupInput?=nil}
+private struct SavedRoleContinuation:Equatable {let origin:String;let serverID:String;let rowIdentity:String;let spoolID:Int;let newRole:Bool;var claimedSetup:CarrierSetupInput?=nil;var verifiedShelf:GuidedShelfReturn?=nil}
 private enum AssignmentStage {
-    case savedRoleWait(SavedRoleContinuation), stockShelf(SavedRoleContinuation), scan, claim(PoolClaimInput), setup(CarrierSetupInput), location(Int), shelf(Int), intake(IntakeWizardInput), label(Int), pack(Int), guidedRole(GuidedRoleInput), guidedDetail(Int), guidedRefill(RefillSetupInput), guidedAliasReplacement(Int), preprintedAlias(AliasReplacementInput)
+    case savedRoleWait(SavedRoleContinuation), stockShelf(SavedRoleContinuation), scan, claim(PoolClaimInput), setup(CarrierSetupInput), activeNFC(SavedRoleContinuation,GuidedActiveNFCIdentity), location(Int), shelf(Int), intake(IntakeWizardInput), label(Int), pack(Int), guidedRole(GuidedRoleInput), guidedDetail(Int), guidedRefill(RefillSetupInput), guidedAliasReplacement(Int), preprintedAlias(AliasReplacementInput)
 }
 @MainActor struct NativeAssignmentWizard:View {
     @ObservedObject var model:Lager
@@ -69,7 +69,7 @@ private enum AssignmentStage {
             case .stockShelf(let pin):
                 NativePlacementPage(model:model,origin:pin.origin,spoolID:pin.spoolID,onRescan:{returnToRole(pin.spoolID)},initialShelf:true,stockPin:pin,onNextRoll:{
                     savedRole=nil;optionalPool=nil;stage = .intake(IntakeWizardInput(origin:pin.origin))
-                },onOptionalLabel:{resumeOptionalLabel(pin)},onPrinter:{
+                },onOptionalLabel:{value in resumeOptionalLabel(pin,value:value)},onActiveNFC:{value in resumeActiveNFC(pin,value:value)},onPrinter:{
                 guard savedRole==pin,stockShelfPermitted(pin),Self.claimMatches(pin,model:model) else{return}
                 stage = .location(pin.spoolID)
             })
@@ -89,6 +89,8 @@ private enum AssignmentStage {
                     if let pin=savedRole,pin.spoolID==id{stage = .stockShelf(pin)}
                     else{routeExistingRoll(id)}
                 })
+            case .activeNFC(let pin,let identity):
+                DetailNFCWriter(model:model,nfc:nfc,origin:pin.origin,url:identity.url,expectedIdentity:identity,onFinished:{nfc.cancel();stage = .stockShelf(pin)})
             case .guidedRole(let role):
                 GuidedRolePage(model:model,role:role,onAction:{next in routeGuidedAction(role,next)},onBack:{nfc.cancel();returnToRole(role.spoolID)})
             case .guidedDetail(let id):NativeStockDetail(model:model,input:StockDetailInput(origin:input.origin,spoolID:id))
@@ -134,7 +136,8 @@ private enum AssignmentStage {
     private func routeExistingRoll(_ id:Int){
         guard input.origin==model.origin,let sid=model.verifiedServerID,!labelServerChanged,let row=model.mobileRow(id) else{return}
         let identity=model.savedEnrollmentContinuation(spoolID:id)?.rowIdentity ?? row.rowIdentity
-        let pin=pinnedRole(origin:input.origin,serverID:sid,rowIdentity:identity,id:id,newRole:false)
+        var pin=pinnedRole(origin:input.origin,serverID:sid,rowIdentity:identity,id:id,newRole:false)
+        if let prior=savedRole,prior.spoolID==id,prior.origin==pin.origin,prior.serverID==sid,prior.rowIdentity==identity{pin.verifiedShelf=prior.verifiedShelf}
         savedRole=pin;stage = .savedRoleWait(pin)
     }
     private func routeNewRoll(_ id:Int){
@@ -185,6 +188,7 @@ private enum AssignmentStage {
               model.onlinePoolEdits.isEmpty, savedRole==nil || (savedRole?.spoolID==value.spoolID && savedRole?.rowIdentity==rowIdentity && savedRole?.serverID==sid) else{return}
         var pin=SavedRoleContinuation(origin:value.origin,serverID:sid,rowIdentity:rowIdentity,spoolID:value.spoolID,newRole:model.savedEnrollmentContinuation(spoolID:value.spoolID) != nil)
         pin.claimedSetup=value
+        if let prior=savedRole,prior.spoolID==pin.spoolID,prior.serverID==sid,prior.rowIdentity==rowIdentity{pin.verifiedShelf=prior.verifiedShelf}
         guard Self.claimMatches(pin,model:model) else{return}
         optionalPool=nil;savedRole=pin;stage = .stockShelf(pin)
     }
@@ -209,8 +213,20 @@ private enum AssignmentStage {
         let reported=model.slots?.slots.contains(where:{$0.spoolID==pin.spoolID})==true || row.manualBambuSlot != nil || model.currentBambuManual(pin.spoolID) != nil || model.currentBambuManualConflict(pin.spoolID) != nil
         return PlacementPolicy.shelfAllowed(row:row,mobile:model.mobileRow(pin.spoolID),reportedPlacement:reported,pending:model.hasShelfPendingWork(spoolID:pin.spoolID))
     }
-    private func resumeOptionalLabel(_ pin:SavedRoleContinuation){
-        guard savedRole==pin,stockShelfPermitted(pin),Self.claimMatches(pin,model:model) else{return}
+    private func rememberedShelf(_ pin:SavedRoleContinuation,value:String)->SavedRoleContinuation? {
+        guard savedRole==pin,stockShelfPermitted(pin),Self.claimMatches(pin,model:model),
+              let row=model.slots?.rows?.first(where:{$0.id==pin.spoolID}),
+              GuidedFinishPolicy.shelfVerified(fresh:model.freshPhysical,reportedPlacement:false,eligible:row.eligible,pending:model.hasShelfPendingWork(spoolID:pin.spoolID),stockLocation:model.stock.first(where:{$0.id==pin.spoolID})?.location,mobileLocation:model.mobileRow(pin.spoolID)?.fields.location,expected:value) else{return nil}
+        var remembered=pin
+        remembered.verifiedShelf=GuidedShelfReturn(origin:pin.origin,serverID:pin.serverID,spoolID:pin.spoolID,rowIdentity:pin.rowIdentity,location:value)
+        savedRole=remembered;return remembered
+    }
+    private func resumeActiveNFC(_ pin:SavedRoleContinuation,value:String){
+        guard let remembered=rememberedShelf(pin,value:value),let c=model.carriers?.carriers.first(where:{$0.currentFillID==pin.spoolID && $0.active}),let url=model.ownNFC(c),let identity=model.guidedActiveNFCIdentity(url),identity.spoolID==pin.spoolID,identity.rowIdentity==pin.rowIdentity else{return}
+        stage = .activeNFC(remembered,identity)
+    }
+    private func resumeOptionalLabel(_ original:SavedRoleContinuation,value:String){
+        guard let pin=rememberedShelf(original,value:value) else{return}
         if let setup=pin.claimedSetup{stage = .setup(setup);return}
         if let proof=optionalPool,proof.origin==pin.origin,proof.expectedServerID==pin.serverID{
             stage = .claim(proof);return
@@ -613,7 +629,8 @@ private struct NativePlacementPage:View {
     var stockPin:SavedRoleContinuation?=nil
     var placementPin:SavedRoleContinuation?=nil
     var onNextRoll:(()->Void)?=nil
-    var onOptionalLabel:(()->Void)?=nil
+    var onOptionalLabel:((String)->Void)?=nil
+    var onActiveNFC:((String)->Void)?=nil
     var onPrinter:(()->Void)?=nil
     private func completeLocation(next:Bool){
         guard !saving,locationVerified,stockPinMatches else{return}
@@ -674,7 +691,7 @@ private struct NativePlacementPage:View {
             ScrollView{VStack(alignment:.leading,spacing:16){
                 identity
                 if !stockPinMatches {shelfOnlyHoldPage}
-                else if initialShelf && hasReportedPlacement && stockPin != nil && !hasOwnLocationPending{
+                else if initialShelf && hasReportedPlacement && stockPin != nil && stockPin?.verifiedShelf==nil && !hasOwnLocationPending{
                     if let t=target{slotConfirmation(t)}
                     else if showReadOnly{readonlyPage}
                     else{Text("Gemeldeter Platz: "+reportedOwnerDescription+". Kein Lagerort wird überschrieben. Erst tatsächliche Entnahme und bestätigte Freigabe prüfen.").foregroundStyle(.orange);destinationPage}
@@ -695,7 +712,10 @@ private struct NativePlacementPage:View {
                 .toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){dismiss()}.disabled(saving)}}
         }.interactiveDismissDisabled(saving)
         .task{
-            if let job=model.queuedEdits.first(where:{$0.operation.spoolID==spoolID && $0.operation.serverID==model.verifiedServerID && $0.operation.changes.count==1 && $0.operation.changes["location"] != nil && (stockPin==nil || $0.operation.rowIdentity==stockPin?.rowIdentity)}),let value=job.operation.changes["location"]?.value{desiredShelf=value}
+            if let pin=stockPin,let remembered=pin.verifiedShelf,remembered.matches(origin:pin.origin,serverID:pin.serverID,spoolID:pin.spoolID,rowIdentity:pin.rowIdentity){
+                desiredShelf=remembered.location
+            }
+            if let job=model.queuedEdits.first(where:{$0.operation.spoolID==spoolID && $0.operation.serverID==model.verifiedServerID && $0.operation.changes.count==1 && $0.operation.changes["location"] != nil && (stockPin==nil || $0.operation.rowIdentity==stockPin?.rowIdentity)}),let value=job.operation.changes["location"]?.value,desiredShelf==nil{desiredShelf=value}
             if stockPin==nil,let job=model.pending,job.spoolID==spoolID,job.serverID==model.verifiedServerID,job.operation.action == .assign{desiredSlot=job.operation.slot;submittedSlotID=job.operation.operationID}
             await refreshShelfOnly()
         }
@@ -824,16 +844,26 @@ private struct NativePlacementPage:View {
         }
         if model.pending==nil && !model.queuedEdits.contains(where:{$0.operation.spoolID==spoolID}){Button(initialShelf ? "Zurück zur Rollenauswahl":"Zurück zur Ortswahl"){desiredSlot=nil;desiredShelf=nil;showShelf=false;if initialShelf{onRescan()}}.buttonStyle(.bordered)}
     }}
+    private var askOwnNFCAtStockSummary:Bool {
+        guard stockPin != nil,onOptionalLabel != nil,let c=model.carriers?.carriers.first(where:{$0.currentFillID==spoolID}) else{return false}
+        return !c.active && !c.isPackagingFoil
+    }
     private var summary:some View {VStack(alignment:.leading,spacing:15){
         Label(stockPin==nil ? "Standort zentral bestätigt":"Im Bestand / Lagerort bestätigt",systemImage:"checkmark.circle.fill").font(.title2.bold()).foregroundStyle(.green)
         if let slot=desiredSlot,let c=current,c.slot==slot{Text(c.display).font(.headline);Text("Native Spoolman-Projektion: "+(c.nativeDBProjectionStatus ?? "unbekannt")).font(.caption)}
         if let value=desiredShelf{Text(value).font(.headline)}
         if let s=spool,let grams=s.remainingWeight {Text((s.extra?.decodedRemainingProvenance=="user_estimate" ? "Geschätzter Rest: ":"Erfasster Rest: ")+String(format:"%.0f g",grams))}
         Text("Keine Druckerbefehle gesendet.").font(.caption)
-        big("Fertig"){completeLocation(next:false)}.disabled(saving)
-        if stockPin != nil,onNextRoll != nil {
-            Button("Nächste Rolle"){completeLocation(next:true)}.buttonStyle(.bordered).disabled(saving)
+        if askOwnNFCAtStockSummary,let onOptionalLabel {
+            Text("QR zugeordnet. Möchtest du jetzt den eigenen NFC beschreiben?").font(.headline)
+            big("NFC beschreiben"){if let value=desiredShelf{onOptionalLabel(value)}}.disabled(saving || !locationVerified)
+            if onNextRoll != nil{Button("Ohne NFC weiter / nächste Rolle"){completeLocation(next:true)}.buttonStyle(.bordered).disabled(saving || !locationVerified)}
+            Button("Später abschließen"){completeLocation(next:false)}.buttonStyle(.borderless).disabled(saving || !locationVerified)
+        }else{
+            big("Fertig"){completeLocation(next:false)}.disabled(saving)
+            if stockPin != nil,onNextRoll != nil {Button("Nächste Rolle"){completeLocation(next:true)}.buttonStyle(.bordered).disabled(saving)}
         }
+        if stockPin != nil,desiredShelf != nil,shelfAllowed{Button("Lagerort ändern"){desiredShelf=nil;showShelf=true;shelf=spool?.location ?? "Regal"}.buttonStyle(.bordered).disabled(saving)}
         if let pin=model.savedEnrollmentContinuation(spoolID:spoolID),
            GuidedIntakeRecoveryPolicy.firstEvidence(for:pin,jobs:model.onlineLabelEvidence) != nil{
             Button("Etikettwerte speichern"){
@@ -843,7 +873,17 @@ private struct NativePlacementPage:View {
         }
         if stockPin != nil,let onOptionalLabel=onOptionalLabel,
            model.carriers?.carriers.contains(where:{$0.currentFillID==spoolID && $0.active}) != true {
-            Button("Optional Etikett prüfen",action:onOptionalLabel).buttonStyle(.bordered).disabled(saving || !locationVerified)
+            if let carrier=model.carriers?.carriers.first(where:{$0.currentFillID==spoolID}){
+                if carrier.isPackagingFoil {
+                    Text("QR auf Verpackungsfolie – erst nach dem Auspacken NFC.").font(.caption)
+                    Button("Folie / Auspacken prüfen"){if let value=desiredShelf{onOptionalLabel(value)}}.buttonStyle(.bordered).disabled(saving || !locationVerified)
+                }
+            }else{
+                Button("Optional QR / NFC fertigstellen"){if let value=desiredShelf{onOptionalLabel(value)}}.buttonStyle(.bordered).disabled(saving || !locationVerified)
+            }
+        }
+        if stockPin != nil,let onActiveNFC,let c=model.carriers?.carriers.first(where:{$0.currentFillID==spoolID && $0.active}),model.ownNFC(c) != nil {
+            Button("Optional eigenen NFC beschreiben / prüfen"){if let value=desiredShelf{onActiveNFC(value)}}.buttonStyle(.bordered).disabled(saving || !locationVerified)
         }
         if stockPin != nil,let onPrinter,model.carriers?.carriers.contains(where:{$0.currentFillID==spoolID && $0.active})==true{
             Button("Optional am Drucker einsetzen",action:onPrinter).buttonStyle(.bordered).disabled(saving || !locationVerified)
