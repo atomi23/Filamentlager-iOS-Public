@@ -346,6 +346,8 @@ private extension LabelFacts {
     }
 }
 
+public enum LabelTemperatureField:String,CaseIterable {case nozzleMin,nozzleMax,bedMin,bedMax,spoolHeat}
+
 public struct EnrollmentDraft:Codable,Equatable {
     public let draftID:UUID
     public let origin:String
@@ -372,6 +374,9 @@ public struct EnrollmentDraft:Codable,Equatable {
     public var confirmedRemaining:Bool?
     public var labelFacts:LabelFacts?
     public var confirmedLabelEvidence:Bool?
+    // Explicit user edits stay separate from the OCR source and survive draft persistence.
+    public var manualTemperatureInput:[String:String]?
+    public var deferredTemperatureKeys:[String]?
     public var catalogDensityHint:Double?
     public init(origin:String,serverID:String?,code:String="",name:String="",material:String="",labelNet:String="",serial:String="",location:String="",form:EnrollmentForm?=nil,productID:Int?=nil,vendor:String?=nil,color:EnrollmentDraftColor?=nil,diameterText:String?=nil,densityText:String?=nil){
         self.draftID=UUID();self.origin=origin;self.serverID=serverID;self.code=code;self.name=name;self.material=material;self.labelNet=labelNet;self.serial=serial;self.location=location;self.form=form;self.productID=productID;self.vendor=vendor;self.color=color;self.diameterText=diameterText;self.densityText=densityText
@@ -384,6 +389,42 @@ public extension EnrollmentDraft {
         guard let value=value,let number=Double(value.replacingOccurrences(of:",",with:".")) else{return false};return number.isFinite && number>0
     }
     var labelConflicts:[LabelConflict]{labelFacts?.unresolved ?? []}
+    var temperatureInputValid:Bool { reviewedTemperatures().valid }
+    func temperatureInput(_ field:LabelTemperatureField)->String {
+        if let entered=manualTemperatureInput?[field.rawValue]{return entered}
+        let facts=labelFacts
+        let plain=facts?.nozzleBands.filter{$0.speedMin==nil && $0.speedMax==nil} ?? []
+        let fallback=(facts?.nozzleBands.isEmpty ?? true)
+        let skipped=deferredTemperatureKeys ?? []
+        let value:Int?
+        switch field {
+        case .nozzleMin:value=skipped.contains("nozzle") ? nil : (plain.count==1 ? plain.first?.min : (fallback ? facts?.nozzleMin:nil))
+        case .nozzleMax:value=skipped.contains("nozzle") ? nil : (plain.count==1 ? plain.first?.max : (fallback ? facts?.nozzleMax:nil))
+        case .bedMin:value=skipped.contains("bed") ? nil:facts?.bedMin
+        case .bedMax:value=skipped.contains("bed") ? nil:facts?.bedMax
+        case .spoolHeat:value=skipped.contains("spoolHeat") ? nil:facts?.spoolHeatBelow
+        }
+        return value.map{String($0)} ?? ""
+    }
+    mutating func setTemperatureInput(_ field:LabelTemperatureField,_ value:String){
+        // Freeze both endpoints at the first edit; later photos are evidence, not replacements.
+        let related:[LabelTemperatureField]
+        switch field {case .nozzleMin,.nozzleMax:related=[.nozzleMin,.nozzleMax];case .bedMin,.bedMax:related=[.bedMin,.bedMax];case .spoolHeat:related=[.spoolHeat]}
+        let prior=related.map{($0.rawValue,temperatureInput($0))}
+        var fields=manualTemperatureInput ?? [:]
+        for (k,v) in prior where fields[k]==nil{fields[k]=v}
+        fields[field.rawValue]=value;manualTemperatureInput=fields;confirmedLabelEvidence=false
+    }
+    mutating func resetTemperatureInput(){manualTemperatureInput=nil;confirmedLabelEvidence=false}
+    mutating func deferTemperatureConflict(_ key:String){
+        guard key=="bed" || key=="spoolHeat" || key=="unclassifiedTemp" || key=="nozzle" || key.hasPrefix("nozzle "),var facts=labelFacts,let conflict=facts.unresolved?.first(where:{$0.id==key}) else{return}
+        var notes=facts.temperatureContextNotes ?? []
+        for value in conflict.options {let line=LabelFacts.title(key)+": "+value;if !notes.contains(line),notes.count<24{notes.append(line)}}
+        facts.temperatureContextNotes=notes;facts.unresolved?.removeAll{$0.id==key};if facts.unresolved?.isEmpty==true{facts.unresolved=nil};labelFacts=facts
+        var keys=deferredTemperatureKeys ?? [];if !keys.contains(key){keys.append(key)};deferredTemperatureKeys=keys
+        switch key{case "bed":setTemperatureInput(.bedMin,"");setTemperatureInput(.bedMax,"");case "nozzle":setTemperatureInput(.nozzleMin,"");setTemperatureInput(.nozzleMax,"");case "spoolHeat":setTemperatureInput(.spoolHeat,"");default:break}
+        confirmedLabelEvidence=false
+    }
     var labelSourceLines:[String] {
         guard let facts=labelFacts else{return []}
         let sources=facts.fieldSources ?? [:]
@@ -454,6 +495,9 @@ public extension EnrollmentDraft {
             merged.setReading(key,chosen)
             if current[key]==nil,key != "form"{applyLabelValue(key,chosen)}
         }
+        var tempNotes=merged.temperatureContextNotes ?? []
+        for line in facts.temperatureContextNotes ?? [] where !tempNotes.contains(line) && tempNotes.count<24{tempNotes.append(line)}
+        merged.temperatureContextNotes=tempNotes.isEmpty ? nil:tempNotes
         merged.fieldSources=sources;merged.photoCount=photo
         merged.unresolved=conflicts.isEmpty ? nil:conflicts
         merged.alternatives=nil
@@ -466,6 +510,13 @@ public extension EnrollmentDraft {
         facts.unresolved?.removeAll{$0.id==id}
         if facts.unresolved?.isEmpty==true{facts.unresolved=nil}
         facts.fieldSources?[id,default:[]].append("Auswahl bestätigt")
+        deferredTemperatureKeys?.removeAll{$0==id}
+        switch id {
+        case "bed":manualTemperatureInput?.removeValue(forKey:LabelTemperatureField.bedMin.rawValue);manualTemperatureInput?.removeValue(forKey:LabelTemperatureField.bedMax.rawValue)
+        case "nozzle":manualTemperatureInput?.removeValue(forKey:LabelTemperatureField.nozzleMin.rawValue);manualTemperatureInput?.removeValue(forKey:LabelTemperatureField.nozzleMax.rawValue)
+        case "spoolHeat":manualTemperatureInput?.removeValue(forKey:LabelTemperatureField.spoolHeat.rawValue)
+        default:break
+        }
         labelFacts=facts
         confirmedLabelEvidence=false
     }

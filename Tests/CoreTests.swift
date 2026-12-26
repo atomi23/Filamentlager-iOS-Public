@@ -189,6 +189,37 @@ extension CoreTests {
         XCTAssertTrue(restored.edits.isEmpty)
         XCTAssertFalse(restored.acceptReceipt(receipt,id:job.id,origin:origin))
     }
+    func testB30OptionalManualTemperatureReviewAndPersistence() throws {
+        var d=EnrollmentDraft(origin:"https://filament.example.lan",serverID:nil)
+        XCTAssertTrue(d.temperatureInputValid);XCTAssertNil(ProductLabelEvidence.from(d))
+        d.setTemperatureInput(.nozzleMin,"210");XCTAssertFalse(d.temperatureInputValid)
+        d.setTemperatureInput(.nozzleMax,"210");d.setTemperatureInput(.bedMin,"60");d.setTemperatureInput(.bedMax,"65");d.setTemperatureInput(.spoolHeat,"70")
+        XCTAssertTrue(d.temperatureInputValid);XCTAssertEqual(d.confirmedLabelEvidence,Optional<Bool>.some(false));XCTAssertNil(ProductLabelEvidence.from(d))
+        d.confirmedLabelEvidence=true
+        let e=try XCTUnwrap(ProductLabelEvidence.from(d));XCTAssertEqual(e.nozzleBands.first?.minC,210);XCTAssertEqual(e.nozzleBands.first?.maxC,210);XCTAssertEqual(e.bedRange?.minC,60);XCTAssertEqual(e.bedRange?.maxC,65);XCTAssertEqual(e.spoolHeatBelow,70)
+        let wire=try XCTUnwrap(try JSONSerialization.jsonObject(with:JSONEncoder().encode(e)) as? [String:Any]);XCTAssertEqual(Set(wire.keys),Set(["nozzle_bands","bed_range","spool_heat_below_c"]))
+        d=try JSONDecoder().decode(EnrollmentDraft.self,from:JSONEncoder().encode(d));XCTAssertEqual(ProductLabelEvidence.from(d),e)
+        d.absorbLabel(LabelFacts.parse("Printing Temperature: 240-270 C\nNozzle 225-250 C @ 40-80 mm/s\nBed Temp: 50-55 C\nTEMP: 195-215 C"))
+        XCTAssertEqual(d.temperatureInput(.nozzleMin),"210");XCTAssertEqual(d.temperatureInput(.bedMin),"60");XCTAssertEqual(d.confirmedLabelEvidence,Optional<Bool>.some(false))
+        d.confirmedLabelEvidence=true
+        let combined=try XCTUnwrap(ProductLabelEvidence.from(d));XCTAssertEqual(combined.nozzleBands.count,2);XCTAssertTrue(combined.nozzleBands.contains(where:{$0.speedMin==40 && $0.minC==225}));XCTAssertEqual(combined.bedRange?.minC,60)
+        d.setTemperatureInput(.bedMax,"bad");XCTAssertFalse(d.temperatureInputValid);XCTAssertNil(ProductLabelEvidence.from(d))
+        d.setTemperatureInput(.bedMax,"59");XCTAssertFalse(d.temperatureInputValid)
+        d.setTemperatureInput(.bedMax,"65");XCTAssertTrue(d.temperatureInputValid);XCTAssertEqual(d.confirmedLabelEvidence,Optional<Bool>.some(false))
+    }
+    func testB30ExplicitScalarAndAlternativeTemperatureContext() throws {
+        let actualShape=LabelFacts.parse("Midori\nMaterial: PLA\nFarbe: Grün Metallic\nDurchmesser: 1.75mm\nDruck temp: 190-220°C")
+        let wrongUnits=LabelFacts.parse("Druck temp: 190-220 F\nBed Temp: 60-70 F\nNozzle 215 F")
+        XCTAssertNil(wrongUnits.nozzleMin);XCTAssertNil(wrongUnits.bedMin)
+        XCTAssertEqual(actualShape.nozzleMin,Optional<Int>.some(190));XCTAssertEqual(actualShape.nozzleMax,Optional<Int>.some(220));XCTAssertNil(actualShape.bedMin);XCTAssertNil(actualShape.bedMax);XCTAssertEqual(actualShape.colorName,"Grün Metallic")
+        var d=EnrollmentDraft(origin:"https://filament.example.lan",serverID:nil)
+        let facts=LabelFacts.parse("Nozzle: 215 C\nBed: 60 C\nFirst layer nozzle 230-240 C\nTextured PEI plate Bed Temp: 70-80 C\nTEMP: 195-215 C")
+        XCTAssertEqual(facts.nozzleMin,215);XCTAssertEqual(facts.nozzleMax,215);XCTAssertEqual(facts.bedMin,60);XCTAssertEqual(facts.bedMax,60);XCTAssertEqual(facts.nozzleBands.count,1);XCTAssertEqual(facts.temperatureContextNotes?.count,2);XCTAssertEqual(facts.unclassifiedTempMin,195)
+        d.absorbLabel(facts);d.confirmedLabelEvidence=true;let e=try XCTUnwrap(ProductLabelEvidence.from(d));XCTAssertEqual(e.nozzleBands.count,1);XCTAssertEqual(e.bedRange?.minC,60)
+        d.absorbLabel(LabelFacts.parse("Bed Temp: 65-75 C"));XCTAssertFalse(d.labelConflicts.isEmpty)
+        d.deferTemperatureConflict("bed");XCTAssertTrue(d.labelConflicts.isEmpty);XCTAssertTrue(d.temperatureInput(.bedMin).isEmpty);d.confirmedLabelEvidence=true
+        XCTAssertNil(ProductLabelEvidence.from(d)?.bedRange);XCTAssertNotNil(d.labelFacts?.temperatureContextNotes)
+    }
     func testB30LocationHoldPersistsAndExactReadOnlyScope() throws {
         let origin="https://filament.example.lan",base=try mobileBaseline(),row=try XCTUnwrap(base.rows.first)
         var data=OfflineData()

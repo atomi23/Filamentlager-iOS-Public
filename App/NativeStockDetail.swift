@@ -34,15 +34,17 @@ private enum StockDetailAction:Identifiable {
     @State private var carrierKindSaving=false
     @State private var evidenceSaving=false
     @State private var labelEvidence:ProductLabelEvidence?
+    @State private var labelEvidenceRead=false
     private func refreshLabelEvidence() async {
         printedLabel=await model.readPrintedLabelSN(spoolID:input.spoolID)
         carrierKindState=await model.readCarrierKind(spoolID:input.spoolID)
-        labelEvidence=await model.readLabelEvidence(spoolID:input.spoolID)?.evidence
+        let snapshot=await model.readLabelEvidence(spoolID:input.spoolID)
+        labelEvidenceRead=snapshot != nil;labelEvidence=snapshot?.evidence
     }
     private var evidenceSection:some View{VStack(alignment:.leading,spacing:4){
         Text("Etikettwerte · kein Druckprofil").font(.headline)
         if let evidence=labelEvidence{ForEach(evidence.lines,id:\.self){Text($0).font(.caption)}}
-        else{Text("Keine bestätigten Etikettwerte geladen.").font(.caption).foregroundStyle(.secondary)}
+        else{Text(labelEvidenceRead ? "Zentral keine bestätigten Etikettwerte hinterlegt." : "Etikettwerte noch nicht verifiziert oder Server nicht erreichbar.").font(.caption).foregroundStyle(.secondary)}
         if let pending=model.onlineLabelEvidence.first(where:{$0.spoolID==input.spoolID}){Text(pending.conflict ? "Abweichende Etikettwerte – lokal aufbewahrt, nichts überschrieben.":"Etikettwerte lokal gesichert, noch nicht serverbestätigt.").font(.caption).foregroundStyle(.orange);if !pending.conflict{Button("Etikettwerte abgleichen"){
                 guard !evidenceSaving,!model.busy,!model.dataMutationBusy,!model.mutationBusy else{return}
                 evidenceSaving=true

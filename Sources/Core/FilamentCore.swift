@@ -298,6 +298,7 @@ public struct LabelFacts: Codable, Equatable, Sendable {
     public var nozzleMin: Int?, nozzleMax: Int?, bedMin: Int?, bedMax: Int?
     public var nozzleBands:[LabelTemperatureBand] = []
     public var spoolHeatBelow:Int?
+    public var temperatureContextNotes:[String]?
     public var articleCandidates:[String] = []
     public var articleConflict:Bool {articleCandidates.count>1}
     public init() {}
@@ -453,12 +454,22 @@ public struct LabelFacts: Codable, Equatable, Sendable {
         facts.noteChoices("code",uniqueCodes)
         facts.articleCandidates=uniqueCodes
         if uniqueCodes.count==1 {facts.articleCode=uniqueCodes[0]}
+        // Plate/first-layer-specific values cannot be represented by the single ordinary bed range.
+        let contextPattern=#"\b(?:first[ -]?layer|erste\s+schicht|build\s*plate|cool\s*plate|textured|PEI|druckplatte|plate)\b"#
+        let contextLines=lines.filter{!captures(contextPattern,in:$0).isEmpty && !captures(#"\d{2,3}\s*(?:[-\u2013\u2014]\s*\d{2,3}\s*)?(?:\u00b0\s*)?C\b"#,in:$0).isEmpty}
+        facts.temperatureContextNotes=contextLines.isEmpty ? nil:Array(contextLines.prefix(24)).map{String($0.trimmingCharacters(in:.whitespacesAndNewlines).prefix(120))}
+        let ordinaryTemperatureText=lines.filter{captures(contextPattern,in:$0).isEmpty}.joined(separator:"\n")
         // Preserve separate speed-specific nozzle rows. Legacy min/max remain first band for compatibility.
-        for t in captures(#"(?:Print(?:ing)?\s*Temp(?:erature)?|Nozzle(?:\s*Temp(?:erature)?)?|Düse)\s*[:=]?\s*(\d{2,3})\s*[-–—]\s*(\d{2,3})\s*(?:°\s*)?C?\s*(?:[@:]?\s*(\d{1,4})\s*[-–—]\s*(\d{1,4})\s*mm\s*/\s*s)?"#,in:text) {
+        for t in captures(#"(?:Print(?:ing)?\s*Temp(?:erature)?|Druck[ -]*Temp(?:eratur)?|Nozzle(?:\s*Temp(?:erature)?)?|Düse)\s*[:=]?\s*(\d{2,3})\s*[-–—]\s*(\d{2,3})\s*(?:°\s*)?C\b\s*(?:[@:]?\s*(\d{1,4})\s*[-–—]\s*(\d{1,4})\s*mm\s*/\s*s)?"#,in:ordinaryTemperatureText) {
             guard t.count>4,let a=Int(t[1]),let b=Int(t[2]),a>=100,b<=450,a<=b else{continue}
             var low=Int(t[3]),high=Int(t[4])
             if let lo=low,let hi=high,lo>0,lo<=hi,hi<=2000{}else{low=nil;high=nil}
             let band=LabelTemperatureBand(min:a,max:b,speedMin:low,speedMax:high)
+            if !facts.nozzleBands.contains(band){facts.nozzleBands.append(band)}
+        }
+        for t in captures(#"(?m)^\s*(?:Print(?:ing)?\s*Temp(?:erature)?|Druck[ -]*Temp(?:eratur)?|Nozzle(?:\s*Temp(?:erature)?)?|D\u00fcse(?:n[ -]?Temperatur)?)\s*[:=]?\s*(\d{2,3})\s*(?:\u00b0\s*)?C\s*$"#,in:ordinaryTemperatureText) {
+            guard t.count==2,let a=Int(t[1]),(100...450).contains(a) else{continue}
+            let band=LabelTemperatureBand(min:a,max:a,speedMin:nil,speedMax:nil)
             if !facts.nozzleBands.contains(band){facts.nozzleBands.append(band)}
         }
         facts.nozzleMin=facts.nozzleBands.first?.min;facts.nozzleMax=facts.nozzleBands.first?.max
@@ -469,15 +480,17 @@ public struct LabelFacts: Codable, Equatable, Sendable {
         }
         if Set(genericTemps).count==1{facts.unclassifiedTempMin=genericTemps.first?[0];facts.unclassifiedTempMax=genericTemps.first?[1]}
         facts.noteChoices("unclassifiedTemp",genericTemps.map{"\($0[0])–\($0[1])"})
-        let beds=captures(#"(?:Bed\s*Temp(?:erature)?|Bett)\s*[:=]?\s*(\d{2,3})\s*[-–—]\s*(\d{2,3})"#,in:text).compactMap{t->[Int]? in
+        let beds=captures(#"(?:Bed(?:\s*Temp(?:erature)?)?|Druckbett(?:[ -]?Temperatur)?|Bett(?:[ -]?Temperatur)?)\s*[:=]?\s*(\d{2,3})\s*[-–—]\s*(\d{2,3})\s*(?:°\s*)?C\b"#,in:ordinaryTemperatureText).compactMap{t->[Int]? in
             guard t.count>2,let a=Int(t[1]),let b=Int(t[2]),a>=0,b<=150,a<=b else{return nil};return [a,b]
         }
-        if Set(beds).count==1{facts.bedMin=beds.first?[0];facts.bedMax=beds.first?[1]}
+        let scalarBeds=captures(#"(?m)^\s*(?:Bed(?:\s*Temp(?:erature)?)?|Druckbett(?:[ -]?Temperatur)?|Bett(?:[ -]?Temperatur)?)\s*[:=]?\s*(\d{1,3})\s*(?:\u00b0\s*)?C\s*$"#,in:ordinaryTemperatureText).compactMap{t->[Int]? in guard t.count==2,let a=Int(t[1]),(0...150).contains(a) else{return nil};return [a,a]}
+        let ordinaryBeds=beds+scalarBeds
+        if Set(ordinaryBeds).count==1{facts.bedMin=ordinaryBeds.first?[0];facts.bedMax=ordinaryBeds.first?[1]}
         let heats=captures(#"(?:Spool\s*(?:Heat\s*Resistance|Temp(?:erature)?(?:\s*Limit)?)|Spule\s*(?:Hitzebeständigkeit|Temperatur))\s*[:=]?\s*<\s*(\d{2,3})\s*(?:°\s*)?C"#,in:text).compactMap{t->Int? in
             guard t.count>1,let a=Int(t[1]),(20...250).contains(a) else{return nil};return a
         }
         if Set(heats).count==1{facts.spoolHeatBelow=heats.first}
-        facts.noteChoices("bed",beds.map{"\($0[0])–\($0[1])"})
+        facts.noteChoices("bed",ordinaryBeds.map{"\($0[0])–\($0[1])"})
         facts.noteChoices("spoolHeat",heats.map{String($0)})
         let drying=captures(#"\b(?:Drying|Trocknung)(?:\s*(?:Temperature|Temp|Temperatur))?\s*[:=]?\s*(\d{2,3})\s*°?\s*C\s*(?:/|,|for|für|×|x)?\s*(\d{1,2}(?:[.,]\d+)?)\s*(?:hours?|hrs?|h|Std\.?|Stunden)\b"#,in:text)
         var pairs:[String]=[]

@@ -155,7 +155,7 @@ private enum IntakePage:Equatable {
         case .existingRole:return "Vorhandene Rolle auswählen"
         case .condition:return "Ist die Rolle neu oder gebraucht?"
         case .photo:return "Herstelleretikett fotografieren"
-        case .photoReview:return "Etikett erkannt – bitte prüfen"
+        case .photoReview:return "Etikettangaben prüfen"
         case .catalog:return "Passender Katalogartikel?"
         case .form:return "Komplettrolle oder Refill?"
         case .known:return "Stimmt dieses Produkt?"
@@ -325,17 +325,34 @@ private enum IntakePage:Equatable {
                 if let heat=facts.spoolHeatBelow{Text("Spule: <\(heat) °C (keine Düsentemperatur)").font(.caption)}
                 if let density=facts.density{Text("Dichte laut Etikett: \(density) g/cm³").font(.caption)}
             }
+            temperatureReviewFields
             localLabelAssistPanel
             photoAdditionalEvidence
-            Text("Bestätigte Düse/Bett/Spulengrenze werden zentral gespeichert. SKU, Filament-Code, Toleranz, Trocknung, Charge und nicht zugeordnete Temperatur sind nur lokale Hinweise. Kein automatisch eingestelltes Druckprofil.").font(.caption).foregroundStyle(.secondary)
+            Text("Bestätigte Hersteller-/Etikettwerte werden nach erfolgreicher Aufnahme separat abgeglichen. Nur Düse, normales Bett und Spulengrenze sind zentral unterstützt. Kein Druckprofil; abweichende vorhandene Werte werden nicht überschrieben.").font(.caption).foregroundStyle(.secondary)
             big("Angaben prüfen und weiter"){
                 guard draft.labelConflicts.isEmpty else{note="Widersprüchliche Etikettangaben bitte auswählen oder als Entwurf speichern.";return}
+                guard draft.temperatureInputValid else{note="Temperaturen: beide Grenzen in ganzen Grad Celsius eingeben oder beide leer lassen; Reihenfolge und Werte prüfen.";return}
                 if input.forceSpool,draft.condition == .sealed,draft.labelFacts?.isRefill==true{note="Aufdruck meldet Refill. Bitte ohne freien HC-QR als Nachfüllpackung erfassen. Entwurf bleibt erhalten.";return}
                 if (draft.code.isEmpty || EnrollmentOperation.validCode(draft.code)) && PrintedManufacturerLabelSN.valid(draft.printedLabelSN){draft.confirmedLabelEvidence=true;if draft.form==nil{go(.form)}else{afterForm()}}
                 else{note="Artikelcode ungültig. Bitte korrigieren."}
             }
             Button("Weiteres Foto ergänzen"){photo=nil;go(.photo)}.buttonStyle(.borderless)
         }}
+    }
+    private func temperatureField(_ title:String,_ field:LabelTemperatureField,_ focus:Int)->some View {
+        VStack(alignment:.leading,spacing:3){Text(title).font(.caption);TextField(title,text:Binding(get:{draft.temperatureInput(field)},set:{value in draft.setTemperatureInput(field,value);persistDraft()})).keyboardType(.numberPad).textFieldStyle(.roundedBorder).focused($activeField,equals:focus)}
+    }
+    private var temperatureReviewFields:some View {
+        VStack(alignment:.leading,spacing:8){
+            Text("Temperaturangaben (optional, °C)").font(.headline)
+            Text("Nur tatsächlich auf Etikett/Herstellerangaben gelesene Werte. Leer lassen, wenn unbekannt. Einzelwert: Min. und Max. gleich eingeben.").font(.caption)
+            HStack{temperatureField("Düse min.",.nozzleMin,289);temperatureField("Düse max.",.nozzleMax,290)}
+            HStack{temperatureField("Normales Bett min.",.bedMin,291);temperatureField("Normales Bett max.",.bedMax,292)}
+            temperatureField("Spulengrenze: unter",.spoolHeat,293)
+            if draft.manualTemperatureInput != nil{Text("Manuell ergänzt/korrigiert. Foto-Ablesungen bleiben oben erhalten. Bestätigung ist erforderlich.").font(.caption);Button("Manuelle Eingaben auf Foto-Werte zurücksetzen"){draft.resetTemperatureInput();persistDraft()}.buttonStyle(.borderless)}
+            if !draft.temperatureInputValid{Text("Noch nicht gültig: beide Grenzen, ganze °C und richtige Reihenfolge prüfen.").foregroundStyle(.orange).font(.caption)}
+            if let notes=draft.labelFacts?.temperatureContextNotes,!notes.isEmpty{Text("Besondere Platte/erste Schicht oder nicht zugeordnete Varianten: nur lokal, keine automatische Bett-/Düsen-Zuordnung.").font(.caption).foregroundStyle(.orange);ForEach(notes,id:\.self){Text($0).font(.caption)}}
+        }
     }
     @ViewBuilder private var localLabelAssistPanel:some View {
         VStack(alignment:.leading,spacing:6){
@@ -410,7 +427,8 @@ private enum IntakePage:Equatable {
             ForEach(draft.labelConflicts){conflict in
                 VStack(alignment:.leading,spacing:4){
                     Text(conflict.title).font(.caption.bold()).foregroundStyle(.orange)
-                    ForEach(conflict.options,id:\.self){value in Button(value){draft.resolveLabelConflict(conflict.id,choosing:value)}.buttonStyle(.bordered)}
+                    ForEach(conflict.options,id:\.self){value in Button(value){draft.resolveLabelConflict(conflict.id,choosing:value);persistDraft()}.buttonStyle(.bordered)}
+                    if conflict.id=="bed" || conflict.id=="spoolHeat" || conflict.id=="unclassifiedTemp" || conflict.id=="nozzle" || conflict.id.hasPrefix("nozzle "){Button("Nicht zuordnen (nur lokal behalten)"){draft.deferTemperatureConflict(conflict.id);persistDraft()}.buttonStyle(.bordered)}
                 }
             }
     }}
@@ -608,10 +626,11 @@ private enum IntakePage:Equatable {
             Text("Netto laut Etikett: \(draft.labelNet) g")
             Text("Rest: \(draft.remainingText ?? "offen") g · \(remainingName)")
             carrierKindChoice
-            if let facts=draft.labelFacts,!facts.nozzleBands.isEmpty || facts.bedMin != nil || facts.spoolHeatBelow != nil{
-                Text("Etikettwerte werden nach der Aufnahme getrennt vom Druckprofil synchronisiert.").font(.caption)
-                if let evidence=ProductLabelEvidence.from(draft){ForEach(evidence.lines,id:\.self){Text($0).font(.caption)}}else{Text("Etikettwerte nicht vollständig oder nicht plausibel – Foto erneut prüfen.").font(.caption).foregroundStyle(.orange)}
-            }
+            Text("Etikettwerte (kein Druckprofil)").font(.headline)
+            if let evidence=ProductLabelEvidence.from(draft){ForEach(evidence.lines,id:\.self){Text($0).font(.caption)}}
+            else if !draft.temperatureInputValid || draft.reviewedTemperatures().evidence != nil{Text("Temperaturangaben noch nicht gültig oder nicht bestätigt.").font(.caption).foregroundStyle(.orange)}
+            else{Text("Keine zugeordneten Temperaturwerte; Aufnahme trotzdem möglich.").font(.caption)}
+            Button("Etikett-/Temperaturangaben prüfen oder ergänzen"){go(.photoReview)}.buttonStyle(.borderless)
             if known==nil{
                 let automaticSource=IntakeDraftPolicy.automaticDensity(draft)?.source
                 let source=automaticSource?.provenance == draft.densityProvenance ? (automaticSource?.display ?? "Dichte") : (draft.densityProvenance == .manufacturerValue ? "Herstellerwert":"Schätzung")
@@ -702,7 +721,7 @@ private enum IntakePage:Equatable {
             }catch{guard photoTicket==ticket else{return};busy=false;note="Etikett konnte nicht gelesen werden; nochmals fotografieren oder manuell weiter."}
         }
     }
-    private func afterPhoto(){if draft.labelFacts != nil{go(.photoReview)}else if draft.form==nil{go(.form)}else{afterForm()}}
+    private func afterPhoto(){go(.photoReview)}
     private func afterForm(){
         guard !busy else{return}
         if !draft.code.isEmpty && !knownRejected {
@@ -840,6 +859,7 @@ private enum IntakePage:Equatable {
     private func submit(){
         dismissKeyboard()
         guard !busy,!handedOff,input.origin==model.origin,!hasConflict,draft.labelConflicts.isEmpty else{return}
+        guard hasPending || (draft.temperatureInputValid && (draft.reviewedTemperatures().evidence==nil || draft.confirmedLabelEvidence==true)) else{go(.photoReview);note="Temperaturangaben zuerst explizit prüfen und bestätigen.";return}
         finishVerified();guard !handedOff else{return}
         guard chooseDraft(draft) else{return}
         guard hasPending || (intentServerID != nil && intentServerID==model.verifiedServerID && PhysicalRoleIntakePolicy.permitsNew(intent:physicalIntent,physicalConfirmed:newPhysicalConfirmed)) else{note="Bitte ausdrücklich eine weitere physische Rolle bestätigen.";return}
