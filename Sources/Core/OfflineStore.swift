@@ -140,6 +140,7 @@ public struct MobileQueuedEdit:Codable,Identifiable,Equatable {
     public let createdAt:Date
     public var status:MobileQueueStatus
     public var message:String?
+    public var requiresNoCarrier:Bool?=nil
 }
 public struct CachedInventory:Codable {
     public let stock:[Spool]
@@ -163,17 +164,25 @@ public struct OfflineData:Codable {
     public var refillEdits:[PendingRefill]?
     public var enrollmentEdits:[PendingEnrollment]?
     public var enrollmentDrafts:[String:EnrollmentDraft]?
+    public var poolEdits:[PendingPool]?
+    public var newProductEdits:[PendingNewProduct]?
+    public var v5Edits:[PendingV5]?
+    public var reviewEdits:[PendingReview]?
+    public var bambuManualEdits:[PendingBambuManual]?
+    public var labelEvidenceEdits:[PendingLabelEvidence]?
+    public var carrierKindEdits:[PendingCarrierKind]?
+    public var spoolDesignPending:[String:PendingSpoolDesign]?
     public init(){}
     public func queued(origin:String)->[MobileQueuedEdit] {edits.filter{$0.origin==origin}}
     public func replayable(origin:String,serverID:String)->[MobileQueuedEdit] {
         edits.filter{$0.origin==origin && $0.operation.serverID==serverID && $0.status != .conflict && $0.operation.valid}
     }
-    public mutating func enqueue(origin:String,row:MobileRow,proposed:MobileFields,now:Date=Date())->Bool {
+    public mutating func enqueue(origin:String,row:MobileRow,proposed:MobileFields,now:Date=Date(),requiresNoCarrier:Bool=false)->Bool {
         guard ServerEndpoint(origin)?.origin.absoluteString==origin,let base=baselines[origin]?.inventory,base.valid,snapshots[origin]?.serverID==base.serverID,snapshots[origin]?.stock.contains(where:{$0.id==row.spoolID && $0.archived != true}) == true,
               let current=base.rows.first(where:{$0.spoolID==row.spoolID}),current==row,
               !edits.contains(where:{$0.operation.serverID==base.serverID && $0.operation.spoolID==row.spoolID}),
-              let op=MobileEditOperation.make(serverID:base.serverID,row:row,proposed:proposed) else{return false}
-        edits.append(MobileQueuedEdit(origin:origin,operation:op,createdAt:now,status:.queued,message:nil));return true
+              let op=MobileEditOperation.make(serverID:base.serverID,row:row,proposed:proposed),!requiresNoCarrier || Set(op.changes.keys)==["location"] else{return false}
+        edits.append(MobileQueuedEdit(origin:origin,operation:op,createdAt:now,status:.queued,message:nil,requiresNoCarrier:requiresNoCarrier ? true:nil));return true
     }
     public mutating func markAttempt(id:String,origin:String,serverID:String)->Bool {
         guard let index=edits.firstIndex(where:{$0.id==id && $0.origin==origin && $0.operation.serverID==serverID && $0.status != .conflict && $0.operation.valid}) else{return false}

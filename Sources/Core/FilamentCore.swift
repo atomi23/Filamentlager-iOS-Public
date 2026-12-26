@@ -68,7 +68,14 @@ public struct ServerEndpoint: Equatable {
     }
 }
 
-public struct Vendor: Codable { public let name: String? }
+public struct Vendor: Codable { public let name: String?;public let id:Int? }
+public struct FilamentProvenanceExtra:Codable {
+    public let densityProvenance:String?
+    enum CodingKeys:String,CodingKey{case densityProvenance="hl_density_provenance"}
+    public var decodedDensityProvenance:String? {
+        guard let value=densityProvenance else{return nil};return (try? JSONDecoder().decode(String.self,from:Data(value.utf8))) ?? value
+    }
+}
 public struct Filament: Codable {
     public let id: Int?
     public let name: String?
@@ -77,14 +84,20 @@ public struct Filament: Codable {
     public let articleNumber: String?
     public let colorHex:String?
     public let multiColorHexes:String?
+    public let diameter:Double?
+    public let density:Double?
+    public let extra:FilamentProvenanceExtra?
     public var colors:[FilamentColor] {FilamentColor.read(single:colorHex,multi:multiColorHexes)}
-    enum CodingKeys: String, CodingKey { case id,name,vendor,material; case articleNumber="article_number",colorHex="color_hex",multiColorHexes="multi_color_hexes" }
+    enum CodingKeys: String, CodingKey { case id,name,vendor,material,diameter,density,extra; case articleNumber="article_number",colorHex="color_hex",multiColorHexes="multi_color_hexes" }
     public init(from decoder:Decoder)throws {
         let c=try decoder.container(keyedBy:CodingKeys.self)
         id=try c.decodeIfPresent(Int.self,forKey:.id)
         name=try c.decodeIfPresent(String.self,forKey:.name)
         vendor=try c.decodeIfPresent(Vendor.self,forKey:.vendor)
         material=try c.decodeIfPresent(String.self,forKey:.material)
+        diameter=try c.decodeIfPresent(Double.self,forKey:.diameter)
+        density=try c.decodeIfPresent(Double.self,forKey:.density)
+        extra=try c.decodeIfPresent(FilamentProvenanceExtra.self,forKey:.extra)
         articleNumber=try c.decodeIfPresent(String.self,forKey:.articleNumber)
         colorHex=try? c.decode(String.self,forKey:.colorHex)
         // Keep invalid non-null multicolor data distinct from absence, so no guessed fallback is shown.
@@ -93,16 +106,33 @@ public struct Filament: Codable {
         } else {multiColorHexes=nil}
     }
 }
+public struct SpoolIdentityExtra:Codable {
+    public let manufacturerSerial:String?
+    public let packageForm:String?
+    public let remainingProvenance:String?
+    public let condition:String?
+    enum CodingKeys:String,CodingKey{case manufacturerSerial="manufacturer_serial",packageForm="package_form",remainingProvenance="hl_remaining_provenance",condition="spool_condition"}
+    private func decoded(_ raw:String?)->String? {guard let raw=raw else{return nil};return (try? JSONDecoder().decode(String.self,from:Data(raw.utf8))) ?? raw}
+    public var decodedRemainingProvenance:String?{decoded(remainingProvenance)}
+    public var decodedCondition:String?{decoded(condition)}
+    public var decodedSerial:String? {
+        guard let raw=manufacturerSerial else{return nil}
+        return (try? JSONDecoder().decode(String.self,from:Data(raw.utf8))) ?? raw
+    }
+}
 public struct Spool: Codable, Identifiable {
     public let id: Int
     public let filament: Filament?
     public let remainingWeight: Double?
     public let initialWeight:Double?
+    public let usedWeight:Double?
+    public let articleNumber:String?
+    public let extra:SpoolIdentityExtra?
     public let location: String?
     public let archived: Bool?
     public var hl: String { "HL-" + String(repeating: "0", count: max(0, 6 - String(id).count)) + String(id) }
     public var title: String { [filament?.vendor?.name,filament?.name].compactMap{$0}.joined(separator:" · ") }
-    enum CodingKeys: String, CodingKey { case id, filament, location, archived; case remainingWeight = "remaining_weight",initialWeight="initial_weight" }
+    enum CodingKeys: String, CodingKey { case id, filament, location, archived; case remainingWeight = "remaining_weight",initialWeight="initial_weight",usedWeight="used_weight",articleNumber="article_number",extra }
 }
 public struct Slot: Codable, Identifiable {
     public let printerID: Int
@@ -139,12 +169,27 @@ public struct SlotState: Codable {
     }
     enum CodingKeys: String,CodingKey { case revision,slots,errors,authority,fixture,rows; case snapshotToken = "snapshot_token"; case nativeSync = "native_sync",usageSync = "usage_sync",nativeWriter="native_writer" }
 }
-public struct CarrierLabel: Codable {
+public struct CarrierLabel: Codable,Equatable {
     public let url: String?
     public let nfcURL: String?
     public let kind:String?
     public let labelID:String?
     enum CodingKeys: String,CodingKey { case url,kind; case nfcURL = "nfc_url",labelID="id" }
+}
+public struct CarrierPackagingProof:Codable,Equatable {
+    public let operationID:String
+    public let fillID:Int
+    public let epoch:Int
+    public let confirmedAt:String
+    enum CodingKeys:String,CodingKey{case operationID="operation_id",fillID="fill_id",epoch,confirmedAt="confirmed_at"}
+    public func matches(_ carrier:Carrier)->Bool{UUID(uuidString:operationID) != nil && fillID==carrier.currentFillID && epoch==carrier.epoch && !confirmedAt.isEmpty}
+}
+public struct CarrierAttachmentPolicy:Codable {
+    public let schema:String
+    public let canMarkPackaging:Bool
+    public let canActivatePackaged:Bool
+    enum CodingKeys:String,CodingKey{case schema,canMarkPackaging="can_mark_packaging",canActivatePackaged="can_activate_packaged"}
+    public var valid:Bool{schema=="hc-attachment-foil-v1"}
 }
 public struct Carrier: Codable, Identifiable {
     public var id: String { carrierID }
@@ -155,7 +200,11 @@ public struct Carrier: Codable, Identifiable {
     public let history:[CarrierHistoryEntry]?
     public let release:CarrierReleaseProof?
     public let label: CarrierLabel?
-    enum CodingKeys: String,CodingKey { case carrierID="carrier_id", currentFillID="current_fill_id"; case epoch,active,label,history,release }
+    public let attachmentStatus:String?
+    public let packagingFoil:CarrierPackagingProof?
+    public var isPackagingFoil:Bool{!active && attachmentStatus=="PACKAGING_FOIL" && packagingFoil?.matches(self)==true}
+    public var attachmentText:String{isPackagingFoil ? "Auf Verpackungsfolie · inaktiv":active ? "Aktiv":"Noch nicht aktiviert"}
+    enum CodingKeys: String,CodingKey { case carrierID="carrier_id", currentFillID="current_fill_id"; case epoch,active,label,history,release,attachmentStatus="attachment_status",packagingFoil="packaging_foil" }
 }
 public struct RefillPack: Codable, Identifiable {
     public var id: String { packID }
@@ -180,51 +229,120 @@ public struct CarrierState: Codable {
     public let usageSync:String?
     public let nativeWriter:NativeWriterState?
     public let rows:[SlotRow]?
-    enum CodingKeys: String,CodingKey { case carriers,packs,errors,revision,fixture,rows; case carrierErrors="carrier_errors",carrierSnapshotToken="carrier_snapshot_token",carrierAuthority="carrier_authority",nativeSync="native_sync",usageSync="usage_sync",nativeWriter="native_writer" }
+    public let carrierPolicy:CarrierPoolPolicy?
+    public let labelPoolCapability:LabelPoolCapability?
+    public let labelPool:[LabelPoolRow]?
+    public let carrierAttachmentPolicy:CarrierAttachmentPolicy?
+    enum CodingKeys: String,CodingKey { case carriers,packs,errors,revision,fixture,rows; case carrierPolicy="carrier_policy",labelPoolCapability="label_pool_capability",labelPool="label_pool",carrierAttachmentPolicy="carrier_attachment_policy",carrierErrors="carrier_errors",carrierSnapshotToken="carrier_snapshot_token",carrierAuthority="carrier_authority",nativeSync="native_sync",usageSync="usage_sync",nativeWriter="native_writer" }
 }
 
-public struct LabelFacts: Equatable {
+public struct LabelTemperatureBand: Codable, Equatable, Hashable, Sendable {
+    public let min:Int
+    public let max:Int
+    public let speedMin:Int?
+    public let speedMax:Int?
+}
+public struct LabelFacts: Codable, Equatable, Sendable {
     public var name: String?
     public var material: String?
     public var diameter: Double?
     public var netGrams: Double?
     public var articleCode: String?
+    public var printedLabelSN: String?
+    public var printedLabelSNCandidates: [String]?
+    public var vendor:String?
+    public var density:Double?
     public var nozzleMin: Int?, nozzleMax: Int?, bedMin: Int?, bedMax: Int?
+    public var nozzleBands:[LabelTemperatureBand] = []
+    public var spoolHeatBelow:Int?
+    public var articleCandidates:[String] = []
+    public var articleConflict:Bool {articleCandidates.count>1}
     public init() {}
-    public static func parse(_ text: String) -> LabelFacts {
+    public static func parse(_ text: String, barcodes:[String] = []) -> LabelFacts {
         var facts = LabelFacts()
         let lines = text.components(separatedBy: .newlines)
+        // Only explicitly named label fields; no brand/density guesses from packaging color or material.
+        let vendors=lines.compactMap{line->String? in
+            guard let match=captures(#"^(?:Hersteller|Manufacturer|Brand|Marke)\s*[:=]\s*(.{1,64})$"#,in:line.trimmingCharacters(in:.whitespacesAndNewlines)).first,match.count>1 else{return nil}
+            let value=match[1].trimmingCharacters(in:.whitespacesAndNewlines);return value.isEmpty ? nil:value
+        }
+        if Set(vendors).count==1{facts.vendor=vendors.first}
+        let densities=captures(#"(?:Dichte|Density)\s*[:=]\s*(\d+(?:[.,]\d+)?)\s*g\s*/\s*cm(?:3|³)"#,in:text).compactMap{match->Double? in
+            guard match.count>1,let value=number(match[1]),(0.1...30).contains(value) else{return nil};return value
+        }
+        if Set(densities).count==1{facts.density=densities.first}
         let materials = captures(#"(?<![A-Z0-9])(?:PLA\+|PLA|PETG|ABS|ASA|TPU(?:[- ](?:95A|85A))?|HIPS|PVA|PA(?:6|12)?|PC|PP)(?![A-Z0-9+])"#, in:text).compactMap{$0.first?.uppercased()}
         let unique = Set(materials)
         if unique.count == 1 { facts.material=materials.first }
         let diameters = captures(#"(?<![\d.,])((?:1[.,]75|2[.,]85|3[.,]0))\s*mm\b"#, in:text).compactMap { $0.count>1 ? number($0[1]) : nil }
         if Set(diameters).count == 1 { facts.diameter=diameters.first }
-        let weights = captures(#"(?<![\d.,])(\d+(?:[.,]\d+)?)\s*(kg|g)\b"#, in:text).compactMap { x -> Double? in
+        let weights = captures(#"(?<![\d.,])(\d+(?:[.,]\d+)?)\s*(kg|g)\b(?!\s*/)"#, in:text).compactMap { x -> Double? in
             guard x.count>2, let n=number(x[1]) else{return nil}
             let grams=x[2].lowercased()=="kg" ? n*1000 : n
             return grams>0 && grams<=30000 ? grams : nil
         }
         if Set(weights).count == 1 { facts.netGrams=weights.first }
         if let mat=facts.material {
-            for line in lines {
-                let trimmed=line.trimmingCharacters(in:.whitespacesAndNewlines)
-                let upper=trimmed.uppercased()
-                guard upper.hasPrefix(mat+" "), !upper.contains("TEMP"), !upper.contains("PRINT"), !upper.contains("SPOOL") else { continue }
-                var remainder=String(trimmed.dropFirst(mat.count)).trimmingCharacters(in:.whitespaces)
-                if let range=remainder.range(of:#"(?:[Ø⌀]?\s*)?(?:1[.,]75|2[.,]85|3[.,]0)\s*mm\b"#,options:[.regularExpression,.caseInsensitive]) { remainder=String(remainder[..<range.lowerBound]).trimmingCharacters(in:.whitespacesAndNewlines) }
-                if !remainder.isEmpty, remainder.count <= 64, remainder.range(of:#"[A-Za-zÀ-ÿ]"#,options:.regularExpression) != nil { facts.name=remainder;break }
+            var names:[String]=[]
+            let cleanLines=lines.map{$0.trimmingCharacters(in:.whitespacesAndNewlines)}.filter{!$0.isEmpty}
+            func candidate(_ raw:String)->String? {
+                var value=raw.trimmingCharacters(in:.whitespacesAndNewlines)
+                if let range=value.range(of:#"(?:[Ø⌀]?\s*)?(?:1[.,]75|2[.,]85|3[.,]0)\s*mm\b"#,options:[.regularExpression,.caseInsensitive]) {value=String(value[..<range.lowerBound]).trimmingCharacters(in:.whitespacesAndNewlines)}
+                if let range=value.range(of:#"\s+\d+(?:[.,]\d+)?\s*(?:kg|g)\b"#,options:[.regularExpression,.caseInsensitive]) {value=String(value[..<range.lowerBound]).trimmingCharacters(in:.whitespacesAndNewlines)}
+                guard !value.isEmpty,value.count<=64,value.range(of:#"^[\p{L}][\p{L}0-9 +._-]*$"#,options:.regularExpression) != nil,
+                    value.range(of:#"\b(?:TEMP(?:ERATURE)?|PRINT|SPOOL|SPEED|NOZZLE|BED|DENSITY|DICHTE|MADE|MANUFACTURER|BRAND|HERSTELLER|MARK[E]?|BARCODE|LOT|BATCH|NET|WEIGHT|FILAMENT|DIAMETER)\b"#,options:[.regularExpression,.caseInsensitive])==nil,
+                    value.range(of:#"^(?=[A-Z0-9]*\d)[A-Z0-9]{7,20}$"#,options:[.regularExpression,.caseInsensitive])==nil else{return nil}
+                return value
             }
+            for (i,line) in cleanLines.enumerated() {
+                let upper=line.uppercased()
+                if upper.hasPrefix(mat+" "),let v=candidate(String(line.dropFirst(mat.count))){names.append(v)}
+                else if upper==mat,i+1<cleanLines.count,let v=candidate(cleanLines[i+1]){names.append(v)}
+                if let x=captures(#"^(?:Color|Colour|Farbe|Product(?:\s*name)?)\s*[:=]\s*(.+)$"#,in:line).first,x.count>1,let v=candidate(x[1]){names.append(v)}
+            }
+            if Set(names.map(Self.norm)).count==1{facts.name=names.first}
         }
-        let codes=lines.compactMap{ line -> String? in
+        // "S/N" on a manufacturer sticker is raw repeatable label evidence, not a unique HL/HC identity.
+        var printedSNs:[String]=[]
+        let prefix = #"^\s*(?:S\s*/?\s*N|Serial(?:\s*(?:No\.?|Number))?|Seriennummer)(?=\s|[:=]|$)\s*[:=]?\s*(.*)$"#
+        for (index,line) in lines.enumerated() {
+            guard let match=captures(prefix,in:line).first,match.count>1 else{continue}
+            let tail=match[1].trimmingCharacters(in:.whitespacesAndNewlines)
+            let raw=tail.isEmpty && index+1<lines.count ? lines[index+1].trimmingCharacters(in:.whitespacesAndNewlines):tail
+            if !raw.isEmpty,PrintedManufacturerLabelSN.valid(raw),!printedSNs.contains(raw){printedSNs.append(raw)}
+        }
+        facts.printedLabelSNCandidates=printedSNs.isEmpty ? nil:printedSNs
+        if printedSNs.count==1{facts.printedLabelSN=printedSNs[0]}
+        let textCodes=lines.compactMap{ line -> String? in
             let t=line.trimmingCharacters(in:.whitespacesAndNewlines)
-            guard t.range(of:#"^(?=[A-Z0-9]*\d)[A-Z0-9]{7,20}$"#,options:.regularExpression) != nil else{return nil}
+            guard t.range(of:#"^(?=[A-Z0-9]*\d)[A-Z0-9]{7,20}$"#,options:[.regularExpression,.caseInsensitive]) != nil else{return nil}
             return t
         }
-        if Set(codes).count == 1 {facts.articleCode=codes.first}
-        if let t = captures(#"(?:Print\s*Temp(?:erature)?|Nozzle(?:\s*Temp(?:erature)?)?|Düse)\s*[:=]?\s*(\d{2,3})\s*[-–—]\s*(\d{2,3})"#,in:text).first, t.count>2,
-           let a=Int(t[1]), let b=Int(t[2]), a>=100, b<=450, a<=b { facts.nozzleMin=a;facts.nozzleMax=b }
-        if let t = captures(#"(?:Bed\s*Temp(?:erature)?|Bett)\s*[:=]?\s*(\d{2,3})\s*[-–—]\s*(\d{2,3})"#,in:text).first, t.count>2,
-           let a=Int(t[1]),let b=Int(t[2]),a>=0,b<=150,a<=b {facts.bedMin=a;facts.bedMax=b}
+        // Only manufacturer product codes. Never consume a carrier QR, URL, serial or pairing payload.
+        let safeCodes=(barcodes+textCodes).map{$0.trimmingCharacters(in:.whitespacesAndNewlines)}.filter{candidate in
+            EnrollmentOperation.validCode(candidate) && !printedSNs.contains(where:{$0.caseInsensitiveCompare(candidate) == .orderedSame}) && candidate.range(of:#"^(?:HL|HC|RP)-"#,options:[.regularExpression,.caseInsensitive])==nil && !candidate.contains("://")
+        }
+        var uniqueCodes:[String]=[]
+        for code in safeCodes where !uniqueCodes.contains(where:{$0.caseInsensitiveCompare(code) == .orderedSame}) {uniqueCodes.append(code)}
+        facts.articleCandidates=uniqueCodes
+        if uniqueCodes.count==1 {facts.articleCode=uniqueCodes[0]}
+        // Preserve separate speed-specific nozzle rows. Legacy min/max remain first band for compatibility.
+        for t in captures(#"(?:Print\s*Temp(?:erature)?|Nozzle(?:\s*Temp(?:erature)?)?|Düse)\s*[:=]?\s*(\d{2,3})\s*[-–—]\s*(\d{2,3})\s*(?:°\s*)?C?\s*(?:[@:]?\s*(\d{1,4})\s*[-–—]\s*(\d{1,4})\s*mm\s*/\s*s)?"#,in:text) {
+            guard t.count>4,let a=Int(t[1]),let b=Int(t[2]),a>=100,b<=450,a<=b else{continue}
+            var low=Int(t[3]),high=Int(t[4])
+            if let lo=low,let hi=high,lo>0,lo<=hi,hi<=2000{}else{low=nil;high=nil}
+            let band=LabelTemperatureBand(min:a,max:b,speedMin:low,speedMax:high)
+            if !facts.nozzleBands.contains(band){facts.nozzleBands.append(band)}
+        }
+        facts.nozzleMin=facts.nozzleBands.first?.min;facts.nozzleMax=facts.nozzleBands.first?.max
+        let beds=captures(#"(?:Bed\s*Temp(?:erature)?|Bett)\s*[:=]?\s*(\d{2,3})\s*[-–—]\s*(\d{2,3})"#,in:text).compactMap{t->[Int]? in
+            guard t.count>2,let a=Int(t[1]),let b=Int(t[2]),a>=0,b<=150,a<=b else{return nil};return [a,b]
+        }
+        if Set(beds).count==1{facts.bedMin=beds.first?[0];facts.bedMax=beds.first?[1]}
+        let heats=captures(#"(?:Spool\s*(?:Heat\s*Resistance|Temp(?:erature)?(?:\s*Limit)?)|Spule\s*(?:Hitzebeständigkeit|Temperatur))\s*[:=]?\s*<\s*(\d{2,3})\s*(?:°\s*)?C"#,in:text).compactMap{t->Int? in
+            guard t.count>1,let a=Int(t[1]),(20...250).contains(a) else{return nil};return a
+        }
+        if Set(heats).count==1{facts.spoolHeatBelow=heats.first}
         return facts
     }
     private static func captures(_ pattern:String,in text:String)->[[String]] {
@@ -267,7 +385,8 @@ public struct CatalogRow:Decodable {
     public let weight:Double?
     public let density:Double?
     public let isRefill:Bool?
-    enum CodingKeys:String,CodingKey{case id,name,material,diameter,weight,density;case isRefill="is_refill"}
+    public let colorHex:String?
+    enum CodingKeys:String,CodingKey{case id,name,material,diameter,weight,density;case isRefill="is_refill",colorHex="color_hex"}
     var key:String? {guard let n=name,let m=material,let d=diameter,let w=weight else{return nil};return LabelFacts.key(name:n,material:m,diameter:d,net:w)}
 }
 struct CatalogRef:Decodable {
@@ -338,9 +457,11 @@ public struct SlotRow: Codable,Identifiable {
     public let hlID:String
     public let archived:Bool
     public let rfidProtected:Bool
+    public let nativeBambuTagged:Bool?
     public let possiblyDeviceLocation:Bool
     public let nativePrinterID:Int?
     public let localManualSlot:String?
+    public let manualBambuSlot:String?
     public let packageForm:String?
     public let carrierID:String?
     public let carrierActive:Bool?
@@ -350,12 +471,12 @@ public struct SlotRow: Codable,Identifiable {
     public let nativeDBProjectionStatus:String?
     enum CodingKeys:String,CodingKey {
         case id,archived
-        case hlID="hl_id",rfidProtected="rfid_protected",possiblyDeviceLocation="possibly_device_location",nativePrinterID="native_printer_id",localManualSlot="local_manual_slot",packageForm="package_form",carrierID="carrier_id",carrierActive="carrier_active",carrierAssignBlocked="carrier_assign_blocked",nativeFilamentID="native_filament_id",remainingWeight="remaining_weight",nativeDBProjectionStatus="native_db_projection_status"
+        case hlID="hl_id",rfidProtected="rfid_protected",nativeBambuTagged="native_bambu_tagged",possiblyDeviceLocation="possibly_device_location",nativePrinterID="native_printer_id",localManualSlot="local_manual_slot",manualBambuSlot="manual_bambu_slot",packageForm="package_form",carrierID="carrier_id",carrierActive="carrier_active",carrierAssignBlocked="carrier_assign_blocked",nativeFilamentID="native_filament_id",remainingWeight="remaining_weight",nativeDBProjectionStatus="native_db_projection_status"
     }
     public var eligible:Bool { !archived && !rfidProtected && !possiblyDeviceLocation && nativePrinterID == nil }
     public var reference:String { if let c=carrierID,carrierActive==true {return c};return hlID }
     public var assignable:Bool {
-        eligible && localManualSlot==nil && carrierAssignBlocked != true &&
+        eligible && localManualSlot==nil && manualBambuSlot==nil && carrierAssignBlocked != true &&
         (carrierActive == true || (carrierID == nil && packageForm != "refill"))
     }
 }
@@ -469,17 +590,19 @@ public struct ServerPairing: Equatable,Identifiable {
 
 public enum NDEFTagAccess:Equatable { case readWrite, readOnly, unsupported }
 public enum NDEFReadEvidence:Equatable { case standardEmpty, verifiedZeroLength, matchingURI, otherContent, unreadable }
-public enum NDEFAction: Equatable { case emptyWritable, emptyReadOnly, readContent, alreadyCorrect, writeBlank, refuse }
+public enum NDEFAction: Equatable { case emptyWritable, emptyReadOnly, readContent, alreadyCorrect, writeBlank, rewriteMatching, refuse }
 public enum NDEFPolicy {
     // The device-specific adapter alone may supply verifiedZeroLength after a typed Core NFC error.
-    public static func decide(access:NDEFTagAccess,evidence:NDEFReadEvidence,writeRequested:Bool)->NDEFAction {
+    public static func decide(access:NDEFTagAccess,evidence:NDEFReadEvidence,writeRequested:Bool,rewriteMatching:Bool=false)->NDEFAction {
         guard access != .unsupported else{return .refuse}
         switch evidence {
         case .unreadable:return .refuse
         case .standardEmpty,.verifiedZeroLength:
-            if writeRequested{return access == .readWrite ? .writeBlank:.refuse}
+            if writeRequested{return access == .readWrite && !rewriteMatching ? .writeBlank:.refuse}
             return access == .readWrite ? .emptyWritable:.emptyReadOnly
-        case .matchingURI:return writeRequested ? .alreadyCorrect:.readContent
+        case .matchingURI:
+            if writeRequested && rewriteMatching && access == .readWrite{return .rewriteMatching}
+            return writeRequested ? .alreadyCorrect:.readContent
         case .otherContent:return writeRequested ? .refuse:.readContent
         }
     }
@@ -648,6 +771,27 @@ extension LANClient {
 }
 
 extension LANClient {
+    public func carrierKindCapability() async throws->CarrierKindCapability {
+        let cap=try await get("/mobile/api/v1/enroll/v3",as:CarrierKindCapability.self);guard cap.valid else{throw APIError.invalidData};return cap
+    }
+    public func carrierKind(spoolID:Int,original:Bool=false) async throws->CarrierKindSnapshot {
+        guard spoolID>0 else{throw APIError.invalidData}
+        let result=try await get("/mobile/api/v1/spool/\(spoolID)/"+(original ? "carrier-kind-original":"carrier-kind"),as:CarrierKindSnapshot.self)
+        guard result.valid,result.isOriginalScope==original,result.spoolID==spoolID else{throw APIError.invalidData};return result
+    }
+    public func editCarrierKind(_ op:CarrierKindOperation) async throws->CarrierKindReceipt {
+        let request=try op.request(endpoint:endpoint)
+        let (data,response)=try await session.data(for:request)
+        guard let http=response as? HTTPURLResponse,[200,409,422].contains(http.statusCode),let final=http.url,endpoint.owns(final),data.count<=256*1024 else{throw APIError.badResponse}
+        return try JSONDecoder().decode(CarrierKindReceipt.self,from:data)
+    }
+    public func repeatableLabelSNCapability() async throws->RepeatableLabelSNCapability {
+        let cap=try await get("/mobile/api/v1/enroll/v2",as:RepeatableLabelSNCapability.self);guard cap.valid else{throw APIError.invalidData};return cap
+    }
+    public func printedLabelSN(spoolID:Int) async throws->SpoolPrintedLabelSN {
+        guard spoolID>0 else{throw APIError.invalidData}
+        let value=try await get("/mobile/api/v1/spool/\(spoolID)/label-sn",as:SpoolPrintedLabelSN.self);guard value.valid,value.spoolID==spoolID else{throw APIError.invalidData};return value
+    }
     public func enrollmentProduct(_ id:Int) async throws->EnrollmentProduct {
         guard id>0 else{throw APIError.invalidData}
         let product=try await get("/mobile/api/v1/enroll/product/\(id)",as:EnrollmentProduct.self)
@@ -676,5 +820,160 @@ extension LANClient {
         if http.statusCode==200 && receipt.status=="APPLIED"{return receipt}
         if http.statusCode==409 && receipt.status=="CONFLICT"{return receipt}
         throw APIError.badResponse
+    }
+}
+
+public extension LANClient {
+    func editPool(_ operation:PoolOperation) async throws->PoolReceipt {
+        let request=try operation.request(endpoint:endpoint)
+        let (data,response)=try await session.data(for:request)
+        guard let http=response as? HTTPURLResponse,http.statusCode==200,let final=http.url,endpoint.owns(final),data.count<=256*1024 else{throw APIError.badResponse}
+        return try JSONDecoder().decode(PoolReceipt.self,from:data)
+    }
+}
+
+public extension LANClient {
+    func newProductPreflight() async throws->NewProductPreflight {
+        let result=try await get("/mobile/api/v1/enroll/new-product",as:NewProductPreflight.self)
+        guard result.valid else{throw APIError.invalidData};return result
+    }
+    func enrollNewProduct(_ op:NewProductOperation) async throws->NewProductReceipt {
+        let request=try op.request(endpoint:endpoint)
+        let (data,response)=try await session.data(for:request)
+        guard let http=response as? HTTPURLResponse,[200,409,422].contains(http.statusCode),let final=http.url,endpoint.owns(final),data.count<=256*1024 else{throw APIError.badResponse}
+        let receipt=try JSONDecoder().decode(NewProductReceipt.self,from:data)
+        if http.statusCode==422,receipt.status=="INVALID",receipt.operationID==nil || receipt.operationID==op.operationID {
+            return NewProductReceipt(status:"INVALID",operationID:op.operationID,serverID:nil,productID:nil,vendorID:nil,spoolID:nil,rowIdentity:nil,spoolReference:nil,form:nil,initialWeight:nil,remainingWeight:nil,replayed:nil,reason:receipt.reason)
+        }
+        guard receipt.operationID==op.operationID else{throw APIError.invalidData}
+        if http.statusCode==200 && receipt.status=="APPLIED"{return receipt}
+        if http.statusCode==409 && receipt.status=="CONFLICT"{return receipt}
+        throw APIError.badResponse
+    }
+}
+
+public extension LANClient {
+    func intakeV5Preflight(repeatableSN:Bool=false,carrierKind:Bool=false) async throws->V5Preflight {
+        let path=carrierKind ? "/mobile/api/v1/enroll/new-product-v7":(repeatableSN ? "/mobile/api/v1/enroll/new-product-v6":"/mobile/api/v1/enroll/new-product-v5")
+        let r=try await get(path,as:V5Preflight.self);guard r.valid,r.supportsCarrierKind==carrierKind,(carrierKind || r.supportsRepeatableSN==repeatableSN) else{throw APIError.invalidData};return r
+    }
+    func enrollV5(_ op:V5Operation) async throws->V5Receipt {
+        let request=try op.request(endpoint:endpoint),pair=try await session.data(for:request)
+        guard let http=pair.1 as? HTTPURLResponse,[200,409,422].contains(http.statusCode),let final=http.url,endpoint.owns(final),pair.0.count<=256*1024 else{throw APIError.badResponse}
+        let receipt=try JSONDecoder().decode(V5Receipt.self,from:pair.0)
+        if http.statusCode==422,receipt.status=="INVALID",receipt.operationID==nil || receipt.operationID==op.operationID {
+            return V5Receipt(status:"INVALID",operationID:op.operationID,serverID:nil,productID:nil,vendorID:nil,spoolID:nil,rowIdentity:nil,spoolReference:nil,form:nil,initialWeight:nil,remainingWeight:nil,densityProvenance:nil,remainingProvenance:nil,automaticUsageProvenanceOK:nil,replayed:nil,reason:receipt.reason)
+        }
+        guard receipt.operationID==op.operationID else{throw APIError.invalidData}
+        if http.statusCode==200 && receipt.status=="APPLIED"{return receipt};if http.statusCode==409 && receipt.status=="CONFLICT"{return receipt};throw APIError.badResponse
+    }
+}
+
+public extension LANClient {
+    func inventoryReview() async throws->InventoryReviewState {
+        let state=try await get("/mobile/api/v1/inventory-review",as:InventoryReviewState.self);guard state.valid else{throw APIError.invalidData};return state
+    }
+    func confirmInventoryReview(_ op:ReviewOperation) async throws->ReviewReceipt {
+        let request=try op.request(endpoint:endpoint),pair=try await session.data(for:request)
+        guard let http=pair.1 as? HTTPURLResponse,[200,409,422,503].contains(http.statusCode),let final=http.url,endpoint.owns(final),pair.0.count<=256*1024 else{throw APIError.badResponse}
+        let receipt=try JSONDecoder().decode(ReviewReceipt.self,from:pair.0)
+        if http.statusCode==200,receipt.matches(op){return receipt}
+        if http.statusCode==409,receipt.status=="CONFLICT",receipt.operationID==op.operationID,receipt.serverID==nil || receipt.serverID==op.serverID{return receipt}
+        if http.statusCode==422,receipt.status=="INVALID",receipt.operationID==nil || receipt.operationID==op.operationID{return receipt}
+        if http.statusCode==503,receipt.status=="HOLD"{return receipt}
+        throw APIError.badResponse
+    }
+}
+
+public extension LANClient {
+    func bambuManualState() async throws->BambuManualState {
+        let v2=endpoint.url("/slots/bambu-manual/api/v2/state")
+        var request=URLRequest(url:v2);request.httpMethod="GET";request.setValue("application/json",forHTTPHeaderField:"Accept")
+        let pair=try await session.data(for:request)
+        guard let http=pair.1 as? HTTPURLResponse,let final=http.url,endpoint.owns(final),pair.0.count<=12*1024*1024 else{throw APIError.badResponse}
+        if http.statusCode==404 {
+            let legacy=try await get("/slots/bambu-manual/api/state",as:BambuManualState.self);guard legacy.valid,!legacy.isV2 else{throw APIError.invalidData};return legacy
+        }
+        guard http.statusCode==200 else{throw APIError.badResponse}
+        let state=try JSONDecoder().decode(BambuManualState.self,from:pair.0);guard state.valid,state.isV2 else{throw APIError.invalidData};return state
+    }
+    func saveBambuManual(_ operation:BambuManualOperation) async throws->BambuManualReceipt {
+        let req=try operation.request(endpoint:endpoint),pair=try await session.data(for:req)
+        guard let http=pair.1 as? HTTPURLResponse,http.statusCode==200,let final=http.url,endpoint.owns(final),pair.0.count<=256*1024 else{throw APIError.badResponse}
+        return try JSONDecoder().decode(BambuManualReceipt.self,from:pair.0)
+    }
+}
+
+public extension LANClient {
+    func labelEvidence(productID:Int,spoolID:Int) async throws->LabelEvidenceSnapshot {
+        guard productID>0,spoolID>0 else{throw APIError.invalidData}
+        let value=try await get("/mobile/api/v1/product/\(productID)/label-evidence/\(spoolID)",as:LabelEvidenceSnapshot.self)
+        guard value.valid,value.productID==productID,value.spoolID==spoolID else{throw APIError.invalidData};return value
+    }
+    func saveLabelEvidence(_ op:LabelEvidenceOperation) async throws->LabelEvidenceReceipt {
+        let pair=try await session.data(for:op.request(endpoint:endpoint))
+        guard let http=pair.1 as? HTTPURLResponse,[200,409,422].contains(http.statusCode),let final=http.url,endpoint.owns(final),pair.0.count<=256*1024 else{throw APIError.badResponse}
+        let r=try JSONDecoder().decode(LabelEvidenceReceipt.self,from:pair.0)
+        if http.statusCode==200 && r.matches(op){return r}
+        if http.statusCode==409 && r.status=="CONFLICT" && r.operationID==op.operationID{return r}
+        if http.statusCode==422 && r.status=="INVALID" && (r.operationID==nil || r.operationID==op.operationID){return r}
+        throw APIError.badResponse
+    }
+}
+
+
+// Read-only inventory requests are scoped to one active scene/network epoch.
+// Unknown network is not an outage; the exact HTTPS request still decides.
+public struct InventoryReadLifecycle {
+    public private(set) var foreground=true
+    public private(set) var networkReachable:Bool?
+    public private(set) var epoch=UUID()
+    public init(){}
+    public var canRead:Bool{foreground && networkReachable != false}
+    @discardableResult public mutating func setForeground(_ active:Bool)->Bool{
+        guard foreground != active else{return false}
+        foreground=active;epoch=UUID();return true
+    }
+    @discardableResult public mutating func setNetworkReachable(_ reachable:Bool?)->Bool{
+        guard networkReachable != reachable else{return false}
+        networkReachable=reachable;epoch=UUID();return true
+    }
+    public func accepts(_ captured:UUID,cancelled:Bool)->Bool{
+        canRead && !cancelled && epoch==captured
+    }
+    public static func isCancellation(_ error:Error)->Bool{
+        if error is CancellationError{return true}
+        let e=error as NSError
+        return e.domain==NSURLErrorDomain && e.code==NSURLErrorCancelled
+    }
+}
+
+// Additive visual-only capability. Unsupported servers keep the existing local design workflow.
+extension LANClient {
+    public func spoolAppearance() async throws->SpoolDesignState {
+        var request=URLRequest(url:endpoint.url("/mobile/api/v1/spool-appearance"))
+        request.httpMethod="GET";request.setValue("application/json",forHTTPHeaderField:"Accept")
+        let (data,response)=try await session.data(for:request)
+        guard let http=response as? HTTPURLResponse,let final=http.url,endpoint.owns(final),data.count<=256*1024 else{throw SpoolDesignAPIError.invalidResponse}
+        if http.statusCode==404{throw SpoolDesignAPIError.unsupported}
+        if http.statusCode==503{throw SpoolDesignAPIError.hold}
+        guard http.statusCode==200 else{throw SpoolDesignAPIError.invalidResponse}
+        let state=try JSONDecoder().decode(SpoolDesignState.self,from:data)
+        guard state.valid else{throw SpoolDesignAPIError.invalidResponse}
+        return state
+    }
+    public func editSpoolAppearance(_ operation:SpoolDesignOperation) async throws->SpoolDesignReceipt {
+        let request=try operation.request(endpoint:endpoint)
+        let (data,response)=try await session.data(for:request)
+        guard let http=response as? HTTPURLResponse,let final=http.url,endpoint.owns(final),data.count<=256*1024 else{throw SpoolDesignAPIError.invalidResponse}
+        if http.statusCode==404{throw SpoolDesignAPIError.unsupported}
+        if http.statusCode==503{throw SpoolDesignAPIError.hold}
+        guard [200,409,422].contains(http.statusCode) else{throw SpoolDesignAPIError.invalidResponse}
+        let receipt=try JSONDecoder().decode(SpoolDesignReceipt.self,from:data)
+        if http.statusCode==200,receipt.matches(operation){return receipt}
+        if http.statusCode==409,receipt.status=="CONFLICT",receipt.operationID==operation.operationID,
+           receipt.serverID==operation.serverID || receipt.reason=="SERVER_ID_CHANGED" || receipt.reason=="OPERATION_ID_REUSED"{return receipt}
+        if http.statusCode==422,receipt.status=="INVALID",receipt.operationID==nil || receipt.operationID==operation.operationID{return receipt}
+        throw SpoolDesignAPIError.invalidResponse
     }
 }
