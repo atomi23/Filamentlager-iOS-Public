@@ -1790,7 +1790,7 @@ extension CoreTests {
         XCTAssertEqual(d.labelConflicts.count,1);XCTAssertNil(ProductLabelEvidence.from(d))
         let chosen=try XCTUnwrap(conflict.options.first(where:{$0=="240\u{2013}270"}))
         d.resolveLabelConflict(conflict.id,choosing:chosen)
-        XCTAssertTrue(d.labelConflicts.isEmpty);XCTAssertFalse(d.confirmedLabelEvidence)
+        XCTAssertTrue(d.labelConflicts.isEmpty);XCTAssertEqual(d.confirmedLabelEvidence,Optional<Bool>.some(false))
         d.confirmedLabelEvidence=true
         let evidence=try XCTUnwrap(ProductLabelEvidence.from(d))
         XCTAssertEqual(evidence.nozzleBands.first?.minC,240);XCTAssertEqual(evidence.nozzleBands.first?.maxC,270)
