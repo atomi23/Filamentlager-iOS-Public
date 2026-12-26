@@ -22,7 +22,7 @@ public enum RefillAction:String,Codable {case issuePack="issue_pack",confirmRele
 private func isHash64(_ s:String)->Bool {s.range(of:#"^[a-f0-9]{64}$"#,options:.regularExpression) != nil}
 public enum RefillPolicy {
     static func shelf(_ row:SlotRow)->Bool {
-        row.eligible && row.localManualSlot==nil && row.nativeFilamentID.map{$0>0}==true &&
+        row.eligible && row.localManualSlot==nil && row.manualBambuSlot==nil && row.nativeFilamentID.map{$0>0}==true &&
         row.remainingWeight.map{$0.isFinite && $0>=0}==true && (row.nativeDBProjectionStatus==nil || row.nativeDBProjectionStatus=="OFF")
     }
     public static func canIssuePack(state:CarrierState,row:SlotRow)->Bool {
@@ -183,4 +183,18 @@ public struct PendingRefill:Codable,Identifiable,Equatable {
     public let operation:RefillOperation
     public var status:MobileQueueStatus
     public var message:String?
+}
+
+/// A physical confirmation applies to the scanned holder generation, not a later fill of the same HC.
+public struct RefillProofIdentity:Equatable {
+    public let origin:String
+    public let serverID:String
+    public let carrierID:String
+    public let epoch:Int
+    public let fillID:Int
+    public init?(origin:String,serverID:String?,carrierID:String,epoch:Int,fillID:Int) {
+        guard ServerEndpoint(origin) != nil,let serverID,UUID(uuidString:serverID) != nil,
+              ServerEndpoint.validCarrier(carrierID),epoch>0,fillID>0 else{return nil}
+        self.origin=origin;self.serverID=serverID;self.carrierID=carrierID;self.epoch=epoch;self.fillID=fillID
+    }
 }

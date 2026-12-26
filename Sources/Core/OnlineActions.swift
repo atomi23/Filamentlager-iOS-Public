@@ -117,7 +117,7 @@ public struct PendingProductEdit:Codable,Identifiable,Equatable {
     public var status:MobileQueueStatus
     public var message:String?
 }
-public enum CarrierAction:String,Codable {case issue="issue_carrier",activate}
+public enum CarrierAction:String,Codable {case issue="issue_carrier",activate,markPackaging="mark_packaging",activatePackaged="activate_packaged"}
 public struct CarrierOperation:Codable,Equatable {
     public let action:CarrierAction
     public let operationID:String
@@ -127,22 +127,33 @@ public struct CarrierOperation:Codable,Equatable {
     public let fillRef:String?
     public let carrierRef:String?
     public let epoch:Int?
+    public let qrReadback:String?
+    public let nfcReadback:String?
+    public let expectedPackagingOperationID:String?
     public static func makeIssue(state:CarrierState,row:SlotRow,confirmed:Bool)->CarrierOperation? {
         guard confirmed,state.canIssue(row) else{return nil}
         guard let revision=state.revision,let token=state.carrierSnapshotToken else{return nil}
-        return CarrierOperation(action:.issue,operationID:UUID().uuidString.lowercased(),revision:revision,snapshotToken:token,fillID:row.id,fillRef:row.hlID,carrierRef:nil,epoch:nil)
+        return CarrierOperation(action:.issue,operationID:UUID().uuidString.lowercased(),revision:revision,snapshotToken:token,fillID:row.id,fillRef:row.hlID,carrierRef:nil,epoch:nil,qrReadback:nil,nfcReadback:nil,expectedPackagingOperationID:nil)
     }
     public static func makeActivate(state:CarrierState,carrier:Carrier,endpoint:ServerEndpoint,verified:URL?,confirmed:Bool)->CarrierOperation? {
-        guard confirmed,let verified=verified,let expected=state.pilotURL(endpoint:endpoint,carrier:carrier),verified==expected,
+        guard confirmed,carrier.attachmentStatus != "PACKAGING_FOIL",carrier.packagingFoil==nil,state.poolActivationPermitted,let verified=verified,let expected=state.pilotURL(endpoint:endpoint,carrier:carrier),verified==expected,
               let revision=state.revision,let token=state.carrierSnapshotToken else{return nil}
-        return CarrierOperation(action:.activate,operationID:UUID().uuidString.lowercased(),revision:revision,snapshotToken:token,fillID:carrier.currentFillID,fillRef:nil,carrierRef:carrier.id,epoch:carrier.epoch)
+        return CarrierOperation(action:.activate,operationID:UUID().uuidString.lowercased(),revision:revision,snapshotToken:token,fillID:carrier.currentFillID,fillRef:nil,carrierRef:carrier.id,epoch:carrier.epoch,qrReadback:nil,nfcReadback:nil,expectedPackagingOperationID:nil)
+    }
+    public static func makeMarkPackaging(state:CarrierState,carrier:Carrier,endpoint:ServerEndpoint,confirmed:Bool)->CarrierOperation? {
+        guard confirmed,state.carrierAttachmentPolicy?.valid==true,state.carrierAttachmentPolicy?.canMarkPackaging==true,carrier.attachmentStatus=="PENDING",carrier.packagingFoil==nil,state.pilotURL(endpoint:endpoint,carrier:carrier) != nil,let revision=state.revision,let token=state.carrierSnapshotToken else{return nil}
+        return CarrierOperation(action:.markPackaging,operationID:UUID().uuidString.lowercased(),revision:revision,snapshotToken:token,fillID:carrier.currentFillID,fillRef:nil,carrierRef:carrier.id,epoch:carrier.epoch,qrReadback:nil,nfcReadback:nil,expectedPackagingOperationID:nil)
+    }
+    public static func makeActivatePackaged(state:CarrierState,carrier:Carrier,endpoint:ServerEndpoint,qr:URL?,nfc:URL?,confirmed:Bool)->CarrierOperation? {
+        guard confirmed,state.carrierAttachmentPolicy?.valid==true,state.carrierAttachmentPolicy?.canActivatePackaged==true,state.poolActivationPermitted,carrier.attachmentStatus=="PACKAGING_FOIL",carrier.packagingFoil?.matches(carrier)==true,let expected=state.pilotURL(endpoint:endpoint,carrier:carrier),qr==expected,nfc==nil || nfc==expected,let revision=state.revision,let token=state.carrierSnapshotToken else{return nil}
+        return CarrierOperation(action:.activatePackaged,operationID:UUID().uuidString.lowercased(),revision:revision,snapshotToken:token,fillID:carrier.currentFillID,fillRef:nil,carrierRef:carrier.id,epoch:carrier.epoch,qrReadback:expected.absoluteString,nfcReadback:nfc?.absoluteString,expectedPackagingOperationID:carrier.packagingFoil?.operationID)
     }
     public var valid:Bool {
         guard onlineUUID(operationID),operationID==operationID.lowercased(),revision>=0,onlineHash(snapshotToken),fillID>0 else{return false}
-        switch action {
-        case .issue:return fillRef=="HL-"+String(repeating:"0",count:max(0,6-String(fillID).count))+String(fillID) && carrierRef==nil && epoch==nil
-        case .activate:guard let ref=carrierRef,ServerEndpoint.validCarrier(ref),let epoch=epoch,epoch>0 else{return false};return fillRef==nil
-        }
+        if action == .issue{return fillRef=="HL-"+String(repeating:"0",count:max(0,6-String(fillID).count))+String(fillID) && carrierRef==nil && epoch==nil && qrReadback==nil && nfcReadback==nil && expectedPackagingOperationID==nil}
+        guard let ref=carrierRef,ServerEndpoint.validCarrier(ref),let epoch=epoch,epoch>0,fillRef==nil else{return false}
+        if action == .activatePackaged{return qrReadback != nil && expectedPackagingOperationID.map(onlineUUID)==true && (nfcReadback==nil || nfcReadback==qrReadback)}
+        return qrReadback==nil && nfcReadback==nil && expectedPackagingOperationID==nil
     }
     public func request(endpoint:ServerEndpoint)throws->URLRequest {
         guard valid else{throw APIError.invalidData}
@@ -150,6 +161,10 @@ public struct CarrierOperation:Codable,Equatable {
         switch action {
         case .issue:body["fill_ref"]=fillRef!;body["physical_new"]=true
         case .activate:body["carrier_ref"]=carrierRef!;body["expected_epoch"]=epoch!;body["expected_fill"]=fillID;body["physical_label"]=true
+        case .markPackaging:body["carrier_ref"]=carrierRef!;body["expected_epoch"]=epoch!;body["expected_fill"]=fillID;body["physical_packaging"]=true
+        case .activatePackaged:
+            guard let ref=carrierRef,let url=endpoint.carrierURL(ref),qrReadback==url.absoluteString,nfcReadback==nil || nfcReadback==url.absoluteString else{throw APIError.invalidData}
+            body["carrier_ref"]=ref;body["expected_epoch"]=epoch!;body["expected_fill"]=fillID;body["physical_label"]=true;body["physical_unpacked"]=true;body["qr_readback"]=qrReadback!;body["nfc_readback"]=nfcReadback.map{$0 as Any} ?? NSNull()
         }
         var request=URLRequest(url:endpoint.url("/slots/carriers/api/"+action.rawValue))
         request.httpMethod = "POST"
@@ -161,7 +176,7 @@ public struct CarrierOperation:Codable,Equatable {
         return request
     }
 }
-public struct CarrierReceipt:Decodable {
+public struct CarrierReceipt:Codable,Equatable {
     public let status:String
     public let reason:String?
     public let carrierID:String?
@@ -177,16 +192,23 @@ public struct CarrierReceipt:Decodable {
     public let rfidChanged:Bool?
     public let action:CarrierAction?
     public let fixture:Bool?
-    enum CodingKeys:String,CodingKey{case status,reason,epoch,active,revision,label,action,fixture;case carrierID="carrier_id",currentFillID="current_fill_id",nativeSync="native_sync",usageSync="usage_sync",productionNativeChanged="production_native_changed",weightChanged="weight_changed",rfidChanged="rfid_changed"}
+    public let attachmentStatus:String?
+    public let packagingFoil:CarrierPackagingProof?
+    enum CodingKeys:String,CodingKey{case status,reason,epoch,active,revision,label,action,fixture,attachmentStatus="attachment_status",packagingFoil="packaging_foil";case carrierID="carrier_id",currentFillID="current_fill_id",nativeSync="native_sync",usageSync="usage_sync",productionNativeChanged="production_native_changed",weightChanged="weight_changed",rfidChanged="rfid_changed"}
     public func matches(_ op:CarrierOperation,endpoint:ServerEndpoint)->Bool {
         guard status=="CARRIER_SAVED",action==op.action,fixture==false,currentFillID==op.fillID,(revision ?? -1)>op.revision,nativeSync=="OFF",usageSync=="OFF",
               productionNativeChanged==false,weightChanged==false,rfidChanged==false,
               let cid=carrierID,let u=endpoint.carrierURL(cid),label?.kind=="carrier",label?.labelID==cid,label?.url==u.absoluteString,label?.nfcURL==u.absoluteString else{return false}
-        switch op.action {case .issue:return epoch==1 && active==false;case .activate:return cid==op.carrierRef && epoch==op.epoch && active==true}
+        switch op.action {
+        case .issue:return epoch==1 && active==false
+        case .activate:return cid==op.carrierRef && epoch==op.epoch && active==true
+        case .markPackaging:return cid==op.carrierRef && epoch==op.epoch && active==false && attachmentStatus=="PACKAGING_FOIL" && packagingFoil?.operationID==op.operationID && packagingFoil?.fillID==op.fillID && packagingFoil?.epoch==op.epoch && packagingFoil?.confirmedAt.isEmpty==false
+        case .activatePackaged:return cid==op.carrierRef && epoch==op.epoch && active==true && attachmentStatus=="PERMANENT" && packagingFoil?.operationID==op.expectedPackagingOperationID && packagingFoil?.fillID==op.fillID && packagingFoil?.epoch==op.epoch && packagingFoil?.confirmedAt.isEmpty==false
+        }
     }
     public func readback(_ state:CarrierState,endpoint:ServerEndpoint)->Bool {
         guard state.errors==[],state.carrierErrors==[],let cid=carrierID,let c=state.carriers.first(where:{$0.id==cid}),c.epoch==epoch,c.currentFillID==currentFillID,c.active==active,let u=endpoint.carrierURL(cid) else{return false}
-        return c.label?.url==u.absoluteString && c.label?.nfcURL==u.absoluteString
+        return c.label?.url==u.absoluteString && c.label?.nfcURL==u.absoluteString && (attachmentStatus==nil || c.attachmentStatus==attachmentStatus) && (packagingFoil==nil || c.packagingFoil==packagingFoil)
     }
 }
 public struct PendingCarrierEdit:Codable,Identifiable,Equatable {
@@ -196,8 +218,20 @@ public struct PendingCarrierEdit:Codable,Identifiable,Equatable {
     public let operation:CarrierOperation
     public var status:MobileQueueStatus
     public var message:String?
+    public var matchedReceipt:CarrierReceipt?=nil
 }
 extension CarrierState {
+    /// A legacy pending mark may be closed read-only only if the fresh canonical server proof
+    /// itself names the exact original operation, physical fill, epoch and label.
+    public func confirmsPackagingOperation(_ op:CarrierOperation,endpoint:ServerEndpoint)->Bool {
+        guard op.valid,op.action == .markPackaging,canPilot,(revision ?? -1)>op.revision,
+              let cid=op.carrierRef,let epoch=op.epoch,let u=endpoint.carrierURL(cid),
+              carriers.filter({$0.id==cid}).count==1,let c=carriers.first(where:{$0.id==cid}),
+              c.currentFillID==op.fillID,c.epoch==epoch,c.isPackagingFoil,!c.active,
+              c.label?.kind=="carrier",c.label?.labelID==cid,c.label?.url==u.absoluteString,c.label?.nfcURL==u.absoluteString,
+              let proof=c.packagingFoil,proof.operationID==op.operationID,proof.fillID==op.fillID,proof.epoch==epoch,!proof.confirmedAt.isEmpty else{return false}
+        return pilotURL(endpoint:endpoint,carrier:c)==u
+    }
     public var canPilot:Bool {
         guard fixture==false,carrierAuthority=="MANUAL_PILOT_ONLY",errors==[],carrierErrors==[],nativeSync=="OFF",usageSync=="OFF",let r=revision,r>=0,let t=carrierSnapshotToken,onlineHash(t) else{return false}
         if let writer=nativeWriter {
@@ -207,7 +241,7 @@ extension CarrierState {
         return true
     }
     private func verifiedShelf(_ row:SlotRow)->Bool {
-        row.eligible && row.localManualSlot==nil && row.nativeFilamentID.map{$0>0}==true &&
+        row.eligible && row.localManualSlot==nil && row.manualBambuSlot==nil && row.nativeFilamentID.map{$0>0}==true &&
         row.remainingWeight.map{$0.isFinite && $0>=0}==true && (row.nativeDBProjectionStatus==nil || row.nativeDBProjectionStatus=="OFF")
     }
     public func canIssue(_ row:SlotRow)->Bool {
@@ -215,8 +249,13 @@ extension CarrierState {
         verifiedShelf(row) && !(packs.contains{$0.fillID==row.id}) && rows?.contains(where:{$0.id==row.id && $0.hlID==row.hlID && verifiedShelf($0) && $0.carrierID==nil && $0.packageForm=="complete"})==true
     }
     // Issued inactive carrier only, never a generic URL. Actual write still requires blank tag + explicit confirmation + exact readback.
+    public var poolActivationPermitted:Bool {
+        if labelPoolCapability==nil{return true}
+        guard poolAvailable,let policy=carrierPolicy else{return false}
+        return carriers.filter{$0.active}.count<policy.activeLimit
+    }
     public func pilotURL(endpoint:ServerEndpoint,carrier:Carrier)->URL? {
-        guard canPilot,carriers.count==1,let current=carriers.first,current.id==carrier.id,current.epoch==carrier.epoch,current.currentFillID==carrier.currentFillID,!current.active,!carrier.active,
+        guard canPilot,(poolAvailable || carriers.count==1),let current=carriers.first(where:{$0.id==carrier.id}),current.epoch==carrier.epoch,current.currentFillID==carrier.currentFillID,!current.active,!carrier.active,
               let row=rows?.first(where:{$0.id==carrier.currentFillID}),verifiedShelf(row),row.packageForm != "refill",row.carrierID==carrier.id,
               let url=endpoint.carrierURL(carrier.id),current.label?.kind=="carrier",current.label?.labelID==carrier.id,current.label?.url==url.absoluteString,current.label?.nfcURL==url.absoluteString else{return nil}
         return url
