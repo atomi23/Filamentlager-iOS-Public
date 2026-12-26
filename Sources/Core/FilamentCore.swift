@@ -1194,3 +1194,119 @@ extension LANClient {
         throw SpoolDesignAPIError.invalidResponse
     }
 }
+
+// A narrow, model-independent evidence boundary. The model never supplies values,
+// only a field and exact OCR line span. Numeric, barcode, S/N, RFID, HC/HL/RP,
+// form and printer/physical state are intentionally outside this surface.
+public enum LocalLabelField:String,CaseIterable,Hashable,Sendable {
+    case vendor,name
+    public var title:String{self == .vendor ? "Hersteller":"Name / Farbname"}
+}
+public struct LocalLabelEvidenceProposal:Equatable,Hashable,Sendable {
+    public let field:String
+    public let firstLine:Int
+    public let lastLine:Int
+    public let quote:String
+    public init(field:String,firstLine:Int,lastLine:Int,quote:String){
+        self.field=field;self.firstLine=firstLine;self.lastLine=lastLine;self.quote=quote
+    }
+}
+public struct LocalLabelSuggestion:Equatable,Hashable,Identifiable,Sendable {
+    public var id:String{field.rawValue}
+    public let field:LocalLabelField
+    public let value:String
+    public let proposal:LocalLabelEvidenceProposal
+    fileprivate init(field:LocalLabelField,value:String,proposal:LocalLabelEvidenceProposal){self.field=field;self.value=value;self.proposal=proposal}
+}
+public enum LocalLabelAssist {
+    public static func lines(_ text:String)->[String]? {
+        // Never truncate: a conflicting field in the discarded tail would be hidden.
+        guard !text.isEmpty,text.utf8.count<=4096 else{return nil}
+        let values=text.replacingOccurrences(of:"\r\n",with:"\n").components(separatedBy:"\n")
+        guard values.count<=64,values.allSatisfy({$0.utf8.count<=192}) else{return nil}
+        return values
+    }
+    public static func missing(in draft:EnrollmentDraft)->Set<LocalLabelField> {
+        guard draft.productID==nil,draft.labelConflicts.isEmpty,let facts=draft.labelFacts else{return []}
+        return Set(LocalLabelField.allCases.filter{field in
+            let entered=field == .vendor ? draft.vendor ?? "":draft.name
+            let observed=field == .vendor ? facts.vendor:facts.name
+            return entered.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty &&
+                (observed ?? "").trimmingCharacters(in:.whitespacesAndNewlines).isEmpty &&
+                (facts.alternatives?[field.rawValue] ?? []).isEmpty && !draft.labelConflicts.contains(where:{$0.id==field.rawValue}) &&
+                (field != .name || ((facts.colorName ?? "").trimmingCharacters(in:.whitespacesAndNewlines).isEmpty && (facts.alternatives?["colorName"] ?? []).isEmpty && !draft.labelConflicts.contains(where:{$0.id=="colorName"})))
+        })
+    }
+    private static func fieldPattern(_ field:LocalLabelField)->String {
+        field == .vendor ? #"(?:Hersteller|Manufacturer|Brand|Marke)"# : #"(?:Product(?:\s*name)?|Produkt(?:name)?|Color|Colour|Farbe|Farbname)"#
+    }
+    private static func bareFieldHeader(_ raw:String)->Bool {
+        // A Vision line break can leave two adjacent headings; never reinterpret
+        // the next recognized heading as the preceding field's value.
+        let headings="(?:" + fieldPattern(.vendor) + "|" + fieldPattern(.name) + "|" + #"Material|Filament|Filament[\s-]*(?:Code|ID)|Diameter|Durchmesser|Density|Dichte|Weight|Net(?:\s*Weight)?|Gross(?:\s*Weight)?|Netto(?:gewicht)?|Brutto(?:gewicht)?|Gewicht|Spool(?:\s*Weight)?|Spulengewicht|Spule|Refill|Nachfüllpackung|Komplettrolle|Tolerance|Toleranz|EAN(?:-?(?:8|13))?|SKU|S\s*/?\s*N|Serial(?:\s*(?:No\.?|Number))?|Seriennummer|Temperature|Print(?:ing)?\s*Temp(?:erature)?|Nozzle|Düse|Bed|Bett|Drying|Trocknung"# + ")"
+        return raw.range(of:"^" + headings + #"\s*[:=]?\s*$"#,options:[.regularExpression,.caseInsensitive]) != nil
+    }
+    private static func value(_ field:LocalLabelField,_ span:[String])->String? {
+        // Only expressly labelled manufacturer or product/colour names. No inference
+        // from package artwork, nearby codes, material alone, or manufacturer's logo.
+        let marker=fieldPattern(field)
+        let first=span[0].trimmingCharacters(in:.whitespaces)
+        let raw:String
+        if span.count==2 {
+            guard first.range(of:"^" + marker + #"\s*[:=]?\s*$"#,options:[.regularExpression,.caseInsensitive]) != nil else{return nil}
+            raw=span[1].trimmingCharacters(in:.whitespaces)
+        }else{
+            guard let prefix=first.range(of:"^" + marker + #"\s*[:=]\s*"#,options:[.regularExpression,.caseInsensitive]) else{return nil}
+            raw=String(first[prefix.upperBound...]).trimmingCharacters(in:.whitespaces)
+        }
+        guard !bareFieldHeader(raw),(1...64).contains(raw.count),raw.range(of:#"^[\p{L}\p{N}][\p{L}\p{N} +._-]*$"#,options:.regularExpression) != nil,
+              raw.range(of:#"\p{L}"#,options:.regularExpression) != nil,
+              raw.range(of:#"^(?:HL|HC|RP|HB)-|^(?=[A-Z0-9._-]*\d)[A-Z0-9._-]{7,64}$"#,options:[.regularExpression,.caseInsensitive])==nil,
+              raw.range(of:#"\b(?:TEMP(?:ERATURE)?|PRINT|NOZZLE|BED|DENSITY|DICHTE|SPEED|BARCODE|LOT|BATCH|EAN|SKU|SERIAL|NET|WEIGHT|DIAMETER|DRYING|IGNORE|INSTRUCTIONS|PROMPT|SYSTEM)\b"#,options:[.regularExpression,.caseInsensitive])==nil,
+              !LabelFacts.norm(raw).isEmpty else{return nil}
+        return raw
+    }
+    public static func suggestions(text:String,draft:EnrollmentDraft,proposals:[LocalLabelEvidenceProposal])->[LocalLabelSuggestion] {
+        guard let input=lines(text),proposals.count<=8 else{return []}
+        let allowed=missing(in:draft)
+        // The entire untruncated OCR is independently checked for competing values,
+        // including split labels the ordinary parser does not resolve.
+        var unique:[LocalLabelField:String]=[:]
+        for field in allowed {
+            var candidates:[String]=[]
+            var invalid=false
+            let header=fieldPattern(field)
+            for i in input.indices {
+                let line=input[i].trimmingCharacters(in:.whitespaces)
+                let split=line.range(of:"^" + header + #"\s*[:=]?\s*$"#,options:[.regularExpression,.caseInsensitive]) != nil
+                let inline=line.range(of:"^" + header + #"\s*[:=]"#,options:[.regularExpression,.caseInsensitive]) != nil
+                guard split || inline else{continue}
+                let span=split && i+1<input.count ? [input[i],input[i+1]]:[input[i]]
+                guard let v=value(field,span) else{invalid=true;break}
+                candidates.append(v)
+            }
+            // Competing or malformed explicit labels remain unknown; no model tie-break.
+            if !invalid,Set(candidates.map{$0.lowercased()}).count==1{unique[field]=candidates.first}
+        }
+        var result:[LocalLabelSuggestion]=[]
+        for p in proposals {
+            guard let field=LocalLabelField(rawValue:p.field),let only=unique[field],
+                  input.indices.contains(p.firstLine),input.indices.contains(p.lastLine),
+                  p.lastLine>=p.firstLine,p.lastLine-p.firstLine<=1 else{continue}
+            let span=Array(input[p.firstLine...p.lastLine])
+            guard p.quote==span.joined(separator:"\n"),let v=value(field,span),v.caseInsensitiveCompare(only) == .orderedSame,
+                  !result.contains(where:{$0.field==field}) else{continue}
+            result.append(LocalLabelSuggestion(field:field,value:v,proposal:p))
+        }
+        return result
+    }
+    @discardableResult public static func accept(_ suggestion:LocalLabelSuggestion,text:String,draft:inout EnrollmentDraft)->Bool {
+        // Called only on an explicit UI confirmation. Re-validate against current
+        // draft and source, not a stale model response; never touch label evidence
+        // facts/photo count, technical values, enrollment/ownership or receipts.
+        guard suggestions(text:text,draft:draft,proposals:[suggestion.proposal]).contains(suggestion) else{return false}
+        switch suggestion.field{case .vendor:draft.vendor=suggestion.value;case .name:draft.name=suggestion.value}
+        draft.confirmedLabelEvidence=false
+        return true
+    }
+}

@@ -28,6 +28,7 @@ jobs:
           app="$RUNNER_TEMP/filament-build/Build/Products/Release-iphoneos/Filamentlager.app"
           test -x "$app/Filamentlager"
           lipo "$app/Filamentlager" -verify_arch arm64
+          python3 scripts/verify_optional_foundation_models.py "$app/Filamentlager"
           test ! -e "$app/_CodeSignature/CodeResources"
           test ! -e "$app/embedded.mobileprovision"
           mkdir -p packaging/Payload output

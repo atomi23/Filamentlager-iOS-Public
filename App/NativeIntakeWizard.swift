@@ -9,6 +9,14 @@ struct IntakeWizardInput:Identifiable {
     var photoAlreadyCaptured=false
     var forceSpool=false
     var preselectedAdditional=false
+    var localLabelCapture:LocalLabelCapture?=nil // transient OCR text, never persisted
+}
+struct LocalLabelCapture {
+    let text:String;let draftID:UUID;let origin:String;let serverID:String?;let draftServerID:String?
+    static func make(text:String,draft:EnrollmentDraft,origin:String,serverID:String?)->LocalLabelCapture? {
+        guard LocalLabelModel.available,LocalLabelAssist.lines(text) != nil,draft.origin==origin else{return nil}
+        return LocalLabelCapture(text:text,draftID:draft.draftID,origin:origin,serverID:serverID,draftServerID:draft.serverID)
+    }
 }
 private struct IntakeExistingReviewChoice:Identifiable {let id:Int;let serverID:String;let rowIdentity:String;let productID:Int?}
 private enum IntakePage:Equatable {
@@ -34,6 +42,14 @@ private enum IntakePage:Equatable {
     @State private var photo:PhotosPickerItem?
     @State private var photoTicket=UUID()
     @State private var photoTransferTask:Task<Void,Never>?
+    @State private var localLabelCapture:LocalLabelCapture?
+    @State private var localLabelInputConsumed=false
+    @State private var localLabelTicket=UUID()
+    @State private var localLabelTask:Task<Void,Never>?
+    @State private var localLabelWatchdog:Task<Void,Never>?
+    @State private var localLabelRunning=false
+    @State private var localLabelStatus=""
+    @State private var localLabelSuggestions:[LocalLabelSuggestion]=[]
     @State private var camera=false
     @State private var photoBytes:Data?
     @State private var busy=false
@@ -89,17 +105,18 @@ private enum IntakePage:Equatable {
                     ToolbarItem(placement:.primaryAction){if !history.isEmpty{Button("Zurück"){back()}.disabled(busy || hasPending)}}
                 }
         }
-        .onChange(of:page){_ in dismissKeyboard()}
+        .onChange(of:page){next in dismissKeyboard();if next != .photoReview{cancelLocalLabelAssist(clearCapture:true)}}
         .task{begin()}
         .task(id:page){
             if page == .review && !hasPending && draft.form == .spool && input.origin==model.origin{
                 kindCapability=await model.readCarrierKindCapability()
             }
         }
-        .onChange(of:model.verifiedServerID){sid in if let expected=intentServerID,let actual=sid,expected != actual{newPhysicalConfirmed=false;intentServerID=nil};if !busy{finishVerified()}}
+        .onChange(of:model.origin){_ in localLabelInputConsumed=true;cancelLocalLabelAssist(clearCapture:true)}
+        .onChange(of:model.verifiedServerID){sid in if let capture=localLabelCapture,capture.serverID != sid{cancelLocalLabelAssist(clearCapture:true)};if let expected=intentServerID,let actual=sid,expected != actual{newPhysicalConfirmed=false;intentServerID=nil};if !busy{finishVerified()}}
         .onChange(of:model.verifiedEnrollmentResult?.spoolID){_ in if !busy{finishVerified()}}
         .onChange(of:newPhysicalConfirmed){value in intentServerID=value ? model.verifiedServerID:nil}
-        .onChange(of:scenePhase){phase in if phase == .background,!hasPending{newPhysicalConfirmed=false};if phase == .active,!busy{finishVerified()}}
+        .onChange(of:scenePhase){phase in if phase != .active{localLabelInputConsumed=true;cancelLocalLabelAssist(clearCapture:true)};if phase == .background,!hasPending{newPhysicalConfirmed=false};if phase == .active,!busy{finishVerified()}}
         .sheet(item:$existingReviewChoice,onDismiss:finishExistingReview){choice in
             NativeInventoryReview(model:model,origin:input.origin,initialSpoolID:choice.id,expectedServerID:choice.serverID,expectedRowIdentity:choice.rowIdentity,onConfirmedExisting:{id in
                 guard id==choice.id,input.origin==model.origin else{return}
@@ -118,7 +135,7 @@ private enum IntakePage:Equatable {
                 }catch{guard photoTicket==ticket else{return};busy=false;note="Foto konnte nicht geladen werden. Erneut auswählen oder manuell fortfahren."}
             }
         }
-        .onDisappear{photoTransferTask?.cancel();photoTicket=UUID()}
+        .onDisappear{photoTransferTask?.cancel();photoTicket=UUID();cancelLocalLabelAssist(clearCapture:true)}
         .confirmationDialog("Vorhandenen Entwurf ersetzen?",isPresented:$replaceDraft,titleVisibility:.visible){
             Button("Neue Aufnahme beginnen",role:.destructive){guard chooseDraft(draft),model.saveEnrollmentDraft(draft,replacing:true) else{note=model.mobileStatus.isEmpty ? "Entwurf oder QR nicht eindeutig.":model.mobileStatus;return};physicalIntent = .undecided;newPhysicalConfirmed=false;page = .physicalIntent;history=[]}
             Button("Abbrechen",role:.cancel){}
@@ -299,6 +316,7 @@ private enum IntakePage:Equatable {
                 if let heat=facts.spoolHeatBelow{Text("Spule: <\(heat) °C (keine Düsentemperatur)").font(.caption)}
                 if let density=facts.density{Text("Dichte laut Etikett: \(density) g/cm³").font(.caption)}
             }
+            localLabelAssistPanel
             photoAdditionalEvidence
             Text("Bestätigte Düse/Bett/Spulengrenze werden zentral gespeichert. SKU, Filament-Code, Toleranz und Trocknung sind nur lokale Hinweise. Kein automatisch eingestelltes Druckprofil.").font(.caption).foregroundStyle(.secondary)
             big("Angaben prüfen und weiter"){
@@ -309,6 +327,56 @@ private enum IntakePage:Equatable {
             }
             Button("Weiteres Foto ergänzen"){photo=nil;go(.photo)}.buttonStyle(.borderless)
         }}
+    }
+    @ViewBuilder private var localLabelAssistPanel:some View {
+        if let capture=localLabelCapture,localCaptureCurrent(capture),LocalLabelModel.available,!LocalLabelAssist.missing(in:draft).isEmpty {
+            VStack(alignment:.leading,spacing:6){
+                if localLabelRunning {
+                    HStack{ProgressView().accessibilityLabel("Lokaler KI-Etikettvorschlag");Text("Etiketttext wird lokal geprüft …").font(.caption);Spacer();Button("Abbrechen"){cancelLocalLabelAssist(clearCapture:false)}.buttonStyle(.borderless)}
+                }else if localLabelSuggestions.isEmpty{
+                    Button{requestLocalLabelAssist()}label:{Label("Fehlende Namen mit lokaler KI prüfen",systemImage:"sparkles")}.buttonStyle(.bordered)
+                }
+                ForEach(localLabelSuggestions){suggestion in
+                    VStack(alignment:.leading,spacing:3){
+                        Text(suggestion.field.title+": "+suggestion.value).font(.caption.bold())
+                        Text(suggestion.proposal.quote).font(.caption2).foregroundStyle(.secondary)
+                        Button("Vorschlag übernehmen"){acceptLocalLabelSuggestion(suggestion)}.buttonStyle(.bordered)
+                    }
+                }
+                if !localLabelStatus.isEmpty{Text(localLabelStatus).font(.caption).foregroundStyle(.secondary)}
+                Text("Nur lokaler Etiketttext. Angaben werden erst nach deiner Auswahl übernommen.").font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+    }
+    private func localCaptureCurrent(_ capture:LocalLabelCapture)->Bool {
+        page == .photoReview && scenePhase == .active && physicalIntent == .additional && !handedOff && !hasPending && !busy && capture.draftID==draft.draftID && capture.origin==draft.origin && capture.origin==input.origin && input.origin==model.origin && capture.serverID==model.verifiedServerID && capture.draftServerID==draft.serverID
+    }
+    private func cancelLocalLabelAssist(clearCapture:Bool){
+        localLabelTicket=UUID();localLabelTask?.cancel();localLabelWatchdog?.cancel();localLabelTask=nil;localLabelWatchdog=nil;localLabelRunning=false;localLabelSuggestions=[];localLabelStatus=""
+        if clearCapture{localLabelCapture=nil}
+    }
+    private func requestLocalLabelAssist(){
+        guard let capture=localLabelCapture,localCaptureCurrent(capture),LocalLabelModel.available,!localLabelRunning else{return}
+        let fields=LocalLabelAssist.missing(in:draft);guard !fields.isEmpty else{return}
+        cancelLocalLabelAssist(clearCapture:false);localLabelRunning=true
+        let ticket=localLabelTicket,expectedDraft=draft
+        localLabelTask=Task{
+            let proposals=await LocalLabelModel.proposals(text:capture.text,fields:fields)
+            guard !Task.isCancelled,localLabelTicket==ticket else{return}
+            localLabelWatchdog?.cancel();localLabelWatchdog=nil;localLabelTask=nil;localLabelRunning=false
+            guard localCaptureCurrent(capture),draft==expectedDraft else{localLabelStatus="Entwurf geändert; lokale Vorschläge verworfen.";return}
+            localLabelSuggestions=LocalLabelAssist.suggestions(text:capture.text,draft:draft,proposals:proposals)
+            localLabelStatus=localLabelSuggestions.isEmpty ? "Keine eindeutig belegte Ergänzung. Manuell weiter möglich.":""
+        }
+        localLabelWatchdog=Task{
+            do{try await Task.sleep(nanoseconds:8_000_000_000)}catch{return}
+            guard !Task.isCancelled,localLabelTicket==ticket else{return}
+            cancelLocalLabelAssist(clearCapture:false);localLabelStatus="Lokale KI nicht rechtzeitig verfügbar. Manuell weiter möglich."
+        }
+    }
+    private func acceptLocalLabelSuggestion(_ suggestion:LocalLabelSuggestion){
+        guard let capture=localLabelCapture,localCaptureCurrent(capture),localLabelSuggestions.contains(suggestion),LocalLabelAssist.accept(suggestion,text:capture.text,draft:&draft) else{localLabelSuggestions.removeAll{$0.id==suggestion.id};localLabelStatus="Vorschlag nicht mehr eindeutig; bitte manuell prüfen.";return}
+        localLabelSuggestions.removeAll{$0.id==suggestion.id};catalogSearched=false;catalogOptions=[];known=nil;knownRejected=false
     }
     private var photoAdditionalEvidence:some View {VStack(alignment:.leading,spacing:6){
             if let facts=draft.labelFacts{
@@ -579,14 +647,21 @@ private enum IntakePage:Equatable {
         if draft.condition != condition{draft.remainingText=nil;draft.remainingProvenance=nil;draft.confirmedRemaining=false}
         draft.condition=condition
         if condition == .used || input.forceSpool{draft.form = .spool}
-        if input.photoAlreadyCaptured{afterPhoto()}else{go(.photo)}
+        if input.photoAlreadyCaptured{
+            if !localLabelInputConsumed {
+                localLabelInputConsumed=true
+                if let capture=input.localLabelCapture,capture.draftID==draft.draftID,capture.origin==draft.origin,capture.origin==input.origin,input.origin==model.origin,capture.serverID==model.verifiedServerID,capture.draftServerID==draft.serverID,scenePhase == .active,!handedOff,!hasPending{localLabelCapture=capture}
+            }
+            afterPhoto()
+        }else{go(.photo)}
     }
     private func readPhoto(_ bytes:Data){
-        guard !busy,input.origin==model.origin,page == .photo,!handedOff else{return};busy=true;progressText="Etikett wird erkannt .";note=""
+        guard !busy,input.origin==model.origin,page == .photo,!handedOff else{return};cancelLocalLabelAssist(clearCapture:true);busy=true;progressText="Etikett wird erkannt .";note=""
         photoTicket=UUID();let ticket=photoTicket,expectedDraft=draft.draftID
         Task{
             do{let result=try await LabelOCR.recognize(bytes);guard photoTicket==ticket,input.origin==model.origin,page == .photo,draft.draftID==expectedDraft,!handedOff else{return}
                 draft.absorbLabel(result.facts);catalogSearched=false;catalogOptions=[];known=nil;knownRejected=false
+                localLabelCapture=LocalLabelCapture.make(text:result.text,draft:draft,origin:input.origin,serverID:model.verifiedServerID)
                 busy=false;afterPhoto()
             }catch{guard photoTicket==ticket else{return};busy=false;note="Etikett konnte nicht gelesen werden; nochmals fotografieren oder manuell weiter."}
         }

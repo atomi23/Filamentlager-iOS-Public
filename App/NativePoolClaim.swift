@@ -349,7 +349,7 @@ struct NativePoolClaim:View {
             guard poolPhotoCurrent(ticket) else{return}
             var draft=model.makeEnrollmentDraft(facts:result.facts);draft.form = .spool
             photoStatus="Etikett erkannt. Passendes Produkt wählen oder neues Produkt erfassen."
-            readingPhoto=false;openEnrollment(draft,photoAlreadyCaptured:true)
+            readingPhoto=false;openEnrollment(draft,photoAlreadyCaptured:true,localLabelCapture:LocalLabelCapture.make(text:result.text,draft:draft,origin:input.origin,serverID:model.verifiedServerID))
         }catch{guard poolPhotoCurrent(ticket) else{return};readingPhoto=false;photoStatus="Etikett konnte nicht gelesen werden. Nochmals fotografieren oder Rolle auswählen."}
     }
     private func bindChosenDraft(_ draft:EnrollmentDraft)->Bool {
@@ -363,11 +363,11 @@ struct NativePoolClaim:View {
         guard GuidedIntakeRecoveryPolicy.acceptsDraftLink(selected:draft.draftID,prior:prior,otherLinked:other,held:held) else{return false}
         linkedDraftID=draft.draftID;UserDefaults.standard.set(value,forKey:key);return true
     }
-    private func openEnrollment(_ source:EnrollmentDraft,photoAlreadyCaptured:Bool=false){
+    private func openEnrollment(_ source:EnrollmentDraft,photoAlreadyCaptured:Bool=false,localLabelCapture:LocalLabelCapture?=nil){
         guard physicalIntent == .additional,manualScopeMatches,enrollment==nil,verifiedEnrollmentPin==nil else{return}
         invalidatePoolPhoto();var draft=source;draft.form = .spool
         // The child selects/resumes the actual draft before binding its identity to this HC.
-        enrollment=IntakeWizardInput(origin:input.origin,draft:draft,photoAlreadyCaptured:photoAlreadyCaptured,forceSpool:true,preselectedAdditional:true)
+        enrollment=IntakeWizardInput(origin:input.origin,draft:draft,photoAlreadyCaptured:photoAlreadyCaptured,forceSpool:true,preselectedAdditional:true,localLabelCapture:localLabelCapture)
     }
     private func resumeAfterEnrollment(){
         if let id=reviewVerifiedID{
