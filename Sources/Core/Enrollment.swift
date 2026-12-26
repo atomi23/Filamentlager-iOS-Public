@@ -267,6 +267,8 @@ private extension LabelFacts {
         case "colorName":return "Farbname"
         case "code":return "Artikelcode"
         case "printedSN":return "Gedrucktes S/N"
+        case "batch":return "Chargenaufdruck (lokal)"
+        case "unclassifiedTemp":return "Temperatur-Aufdruck (nicht Düse/Bett zugeordnet)"
         case "sku":return "SKU"
         case "ean":return "EAN"
         case "filamentCode":return "Filament-Code"
@@ -295,7 +297,8 @@ private extension LabelFacts {
         add("code",articleCode);add("printedSN",printedLabelSN)
         for v in articleCandidates{add("code",v)}
         for v in printedLabelSNCandidates ?? []{add("printedSN",v)}
-        add("sku",sku);add("ean",ean);add("filamentCode",filamentCode)
+        add("sku",sku);add("ean",ean);add("filamentCode",filamentCode);add("batch",printedBatch)
+        if let a=unclassifiedTempMin,let b=unclassifiedTempMax{add("unclassifiedTemp","\(a)–\(b)")}
         if let isRefill{add("form",isRefill ? "Refill":"Komplettrolle")}
         if let a=bedMin,let b=bedMax{add("bed","\(a)–\(b)")}
         if let a=dryingC,let b=dryingHours{add("drying","\(a) °C / \(b) h")}
@@ -321,6 +324,8 @@ private extension LabelFacts {
         case "tolerance":toleranceMM=Double(value)
         case "code":articleCode=value;articleCandidates=[value]
         case "printedSN":printedLabelSN=value;printedLabelSNCandidates=[value]
+        case "batch":printedBatch=value
+        case "unclassifiedTemp":if let (a,b)=range(value),a>=0,b<=450,a<=b{unclassifiedTempMin=a;unclassifiedTempMax=b}
         case "form":isRefill=(value=="Refill")
         case "sku":sku=value
         case "ean":ean=value
@@ -512,4 +517,15 @@ public struct EnrollmentContinuation:Codable,Equatable {
     public init(origin:String,serverID:String,rowIdentity:String,operationID:String,draftID:UUID,spoolID:Int){self.origin=origin;self.serverID=serverID;self.rowIdentity=rowIdentity;self.operationID=operationID;self.draftID=draftID;self.spoolID=spoolID}
     public var valid:Bool{!origin.isEmpty && UUID(uuidString:serverID) != nil && UUID(uuidString:operationID) != nil && spoolID>0 && rowIdentity.range(of:#"^[a-f0-9]{64}$"#,options:.regularExpression) != nil}
     public func matches(origin:String,serverID:String?,rowIdentity:String?,spoolID:Int)->Bool{valid && self.origin==origin && self.serverID==serverID && self.rowIdentity==rowIdentity && self.spoolID==spoolID}
+}
+
+
+/// One exact read-only catalog attempt per normalized draft signature. No fuzzy matching or identity changes.
+public struct CatalogLookupAttemptKey:Hashable {
+    public let draftID:UUID,origin:String,serverID:String?,key:String,vendor:String
+    public static func make(draft:EnrollmentDraft,origin:String,serverID:String?)->Self? {
+        guard draft.origin==origin,let key=draft.catalogFacts.catalogKey else{return nil}
+        if let expected=draft.serverID,let serverID,expected != serverID{return nil}
+        return Self(draftID:draft.draftID,origin:origin,serverID:serverID,key:key,vendor:LabelFacts.norm(draft.vendor ?? ""))
+    }
 }

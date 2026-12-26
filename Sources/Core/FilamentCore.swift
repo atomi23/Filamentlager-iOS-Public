@@ -260,6 +260,7 @@ public struct LabelFacts: Codable, Equatable, Sendable {
     public var colorName:String?, isRefill:Bool?, toleranceMM:Double?
     public var ean:String?, sku:String?, filamentCode:String?
     public var dryingC:Int?, dryingHours:Double?
+    public var printedBatch:String?, unclassifiedTempMin:Int?, unclassifiedTempMax:Int?
     var alternatives:[String:[String]]?
     var photoCount:Int?
     var fieldSources:[String:[String]]?
@@ -272,6 +273,8 @@ public struct LabelFacts: Codable, Equatable, Sendable {
         if let ean{lines.append("EAN · "+ean)}
         if let sku{lines.append("SKU · "+sku)}
         if let filamentCode{lines.append("Filament-Code · "+filamentCode)}
+        if let printedBatch{lines.append("Chargenaufdruck · "+printedBatch)}
+        if let a=unclassifiedTempMin,let b=unclassifiedTempMax{lines.append("Temperatur-Aufdruck (nicht Düse/Bett zugeordnet) · \(a)–\(b) °C")}
         if let c=dryingC,let hours=dryingHours{
             lines.append("Trocknung · "+String(c)+" °C / "+KnownProductMatchPolicy.displayNumber(hours)+" h")
         }
@@ -310,6 +313,13 @@ public struct LabelFacts: Codable, Equatable, Sendable {
         if !captures(brandPattern,in:text).isEmpty {
             vendors=vendors.filter{norm($0) != "bambu lab"}+["Bambu Lab"]
         }
+        // A known, exactly transcribed manufacturer wordmark is evidence, not a colour/artwork guess.
+        let logoLines=lines.map{$0.trimmingCharacters(in:.whitespacesAndNewlines)}.filter{!$0.isEmpty}
+        let strongLogo=#"^Strong\s*Hero\s*3\s*D$"#
+        let explicitStrong=logoLines.enumerated().contains{index,line in
+            !captures(strongLogo,in:line).isEmpty || (index+1<logoLines.count && !captures(strongLogo,in:line+" "+logoLines[index+1]).isEmpty)
+        }
+        if explicitStrong{vendors=vendors.filter{captures(strongLogo,in:$0).isEmpty}+["Stronghero3D"]}
         if Set(vendors).count==1{facts.vendor=vendors.first}
         facts.noteChoices("vendor",vendors)
         let refill=captures(#"\b(?:Refill|Nachfüllpackung|SPLFREE)\b"#,in:text)
@@ -366,7 +376,7 @@ public struct LabelFacts: Codable, Equatable, Sendable {
                 if let range=value.range(of:#"(?:^|\s+)\(?\b(?:Refill|Nachfüllpackung|with\s+spool|Komplettrolle)\b"#,options:[.regularExpression,.caseInsensitive]){
                     value=String(value[..<range.lowerBound]).trimmingCharacters(in:.whitespacesAndNewlines)
                 }
-                guard !value.isEmpty,value.count<=64,value.range(of:#"^[\p{L}][\p{L}0-9 +._-]*$"#,options:.regularExpression) != nil,
+                guard !value.isEmpty,value.count<=64,value.range(of:#"^[\p{L}][\p{L}0-9² +._-]*$"#,options:.regularExpression) != nil,
                     value.range(of:#"\b(?:TEMP(?:ERATURE)?|PRINT|SPOOL|SPEED|NOZZLE|BED|DENSITY|DICHTE|MADE|MANUFACTURER|BRAND|HERSTELLER|MARK[E]?|BARCODE|LOT|BATCH|NET|WEIGHT|FILAMENT|DIAMETER|DRYING|PRINTING|EAN|SKU|BAMBU)\b"#,options:[.regularExpression,.caseInsensitive])==nil,
                     value.range(of:#"^(?=[A-Z0-9]*\d)[A-Z0-9]{7,20}$"#,options:[.regularExpression,.caseInsensitive])==nil else{return nil}
                 return value
@@ -376,6 +386,22 @@ public struct LabelFacts: Codable, Equatable, Sendable {
                 if upper.hasPrefix(mat+" "),let v=candidate(String(line.dropFirst(mat.count))){names.append(v)}
                 else if upper==mat,i+1<cleanLines.count,let v=candidate(cleanLines[i+1]){names.append(v)}
                 if let x=captures(#"^(?:Color|Colour|Farbe|Product(?:\s*name)?)\s*[:=]\s*(.+)$"#,in:line).first,x.count>1,let v=candidate(x[1]){names.append(v)}
+            }
+            // The Stronghero3D N2/N² series label has a material header followed by its printed colour/name.
+            // Require exact logo + explicit material header + a bounded multiword N2 line ending in a printed colour.
+            // Keep the entire printed name; do not infer a color hex, weight or material from the name.
+            if facts.vendor=="Stronghero3D" {
+                let header=#"^Material\s*[:=]\s*"#+NSRegularExpression.escapedPattern(for:mat)+#"(?:\s+(?:1[.,]75|2[.,]85|3[.,]0)\s*mm)?(?:\s+(.+))?$"#
+                let series=#"^N\s*[2²]\s+[\p{L}][\p{L}0-9 ._+-]{1,48}\s+(?:Orange|Red|Rot|White|Weiß|Weiss|Black|Schwarz|Blue|Blau|Green|Grün|Gruen|Yellow|Gelb|Purple|Violett|Grey|Gray|Grau|Pink|Rosa|Brown|Braun|Beige|Gold|Silver|Silber)$"#
+                var observed:[String]=[]
+                for (i,line) in cleanLines.enumerated(){
+                    guard let headerMatch=captures(header,in:line).first,headerMatch.count==2 else{continue}
+                    let rest=headerMatch[1].trimmingCharacters(in:.whitespacesAndNewlines)
+                    let next=rest.isEmpty && i+1<cleanLines.count ? cleanLines[i+1]:rest
+                    guard !captures(series,in:next).isEmpty,let choice=candidate(next) else{continue}
+                    observed.append(choice)
+                }
+                names += observed;colors += observed
             }
             if Set(names.map(Self.norm)).count==1{facts.name=names.first}
             facts.noteChoices("name",names)
@@ -402,9 +428,19 @@ public struct LabelFacts: Codable, Equatable, Sendable {
             guard t.range(of:#"^(?=[A-Z0-9]*\d)[A-Z0-9]{7,20}$"#,options:[.regularExpression,.caseInsensitive]) != nil else{return nil}
             return t
         }
+        // Printed B.No./Batch/Lot is not a product barcode or an individual serial, even if split by OCR.
+        let batchPattern=#"^\s*(?:B\s*\.?\s*No\.?|Batch(?:\s*(?:No\.?|Number))?|Lot(?:\s*(?:No\.?|Number))?|Charge)(?=\s|[:=]|\d|$)\s*[:=]?\s*(.*)$"#
+        var batchValues:[String]=[]
+        for (i,line) in lines.enumerated(){
+            guard let m=captures(batchPattern,in:line).first,m.count==2 else{continue}
+            let tail=m[1].trimmingCharacters(in:.whitespacesAndNewlines)
+            let raw=tail.isEmpty && i+1<lines.count ? lines[i+1].trimmingCharacters(in:.whitespacesAndNewlines):tail
+            if !raw.isEmpty,PrintedManufacturerLabelSN.valid(raw),!batchValues.contains(raw){batchValues.append(raw)}
+        }
+        if Set(batchValues).count==1{facts.printedBatch=batchValues.first};facts.noteChoices("batch",batchValues)
         // Only manufacturer product codes. Never consume a carrier QR, URL, serial or pairing payload.
         let safeCodes=(barcodes+textCodes+eanLabels).map{$0.trimmingCharacters(in:.whitespacesAndNewlines)}.filter{candidate in
-            !skus.contains(candidate.uppercased()) && !filamentCodes.contains(candidate.uppercased()) &&
+            !skus.contains(candidate.uppercased()) && !filamentCodes.contains(candidate.uppercased()) && !batchValues.contains(where:{$0.caseInsensitiveCompare(candidate) == .orderedSame}) &&
             !(candidate.count==13 && candidate.allSatisfy{$0.isNumber} && !validEAN(candidate)) &&
             EnrollmentOperation.validCode(candidate) && !printedSNs.contains(where:{$0.caseInsensitiveCompare(candidate) == .orderedSame}) && candidate.range(of:#"^(?:HL|HC|RP)-"#,options:[.regularExpression,.caseInsensitive])==nil && !candidate.contains("://")
         }
@@ -425,6 +461,13 @@ public struct LabelFacts: Codable, Equatable, Sendable {
             if !facts.nozzleBands.contains(band){facts.nozzleBands.append(band)}
         }
         facts.nozzleMin=facts.nozzleBands.first?.min;facts.nozzleMax=facts.nozzleBands.first?.max
+        // A bare TEMP field is retained as a local observation, not silently mapped to a nozzle or bed profile.
+        let genericTemps=lines.compactMap{line->[Int]? in
+            guard let m=captures(#"^\s*TEMP(?:ERATURE)?\s*[:=]\s*(\d{2,3})\s*[-–—]\s*(\d{2,3})\s*(?:°\s*)?C\s*$"#,in:line).first,m.count==3,let a=Int(m[1]),let b=Int(m[2]),a>=0,b<=450,a<=b else{return nil}
+            return [a,b]
+        }
+        if Set(genericTemps).count==1{facts.unclassifiedTempMin=genericTemps.first?[0];facts.unclassifiedTempMax=genericTemps.first?[1]}
+        facts.noteChoices("unclassifiedTemp",genericTemps.map{"\($0[0])–\($0[1])"})
         let beds=captures(#"(?:Bed\s*Temp(?:erature)?|Bett)\s*[:=]?\s*(\d{2,3})\s*[-–—]\s*(\d{2,3})"#,in:text).compactMap{t->[Int]? in
             guard t.count>2,let a=Int(t[1]),let b=Int(t[2]),a>=0,b<=150,a<=b else{return nil};return [a,b]
         }
@@ -492,6 +535,40 @@ public struct CatalogRow:Decodable {
 struct CatalogRef:Decodable {
     var maker:Int;var row:Int;var id:String
     init(from decoder:Decoder)throws{var c=try decoder.unkeyedContainer();maker=try c.decode(Int.self);row=try c.decode(Int.self);id=try c.decode(String.self);if !c.isAtEnd {throw APIError.invalidData}}
+}
+/// Bounded, evidence-based maker lookup; no broad fuzzy matching and no assumed spool weight.
+public struct MakerCatalogQuery:Hashable {
+    public let draftID:UUID,origin:String,serverID:String?,maker:String,name:String,material:String
+    public let diameter:Double,weight:Double?,refill:Bool?
+    public static func make(draft:EnrollmentDraft,origin:String,serverID:String?)->Self? {
+        guard draft.origin==origin,let maker=draft.vendor,let diameter=IntakeDraftPolicy.number(draft.diameterText),diameter.isFinite,(1...4).contains(diameter) else{return nil}
+        if let expected=draft.serverID,let serverID,expected != serverID{return nil}
+        let vendor=LabelFacts.norm(maker),name=LabelFacts.norm(draft.name),material=LabelFacts.norm(draft.material)
+        guard !vendor.isEmpty,!material.isEmpty,name.split(separator:" ").count>=2,name.count<=80 else{return nil}
+        let weight=IntakeDraftPolicy.number(draft.labelNet)
+        if let weight,(!weight.isFinite || weight<=0 || weight>50000){return nil}
+        return Self(draftID:draft.draftID,origin:origin,serverID:serverID,maker:vendor,name:name,material:material,diameter:diameter,weight:weight,refill:draft.form.map{$0 == .refillPack})
+    }
+    public func matchesName(_ rowName:String)->Bool {
+        let target=LabelFacts.norm(rowName)
+        if target==name{return true}
+        // Explicit known N2 series wordmark may precede the distinctive printed colour name.
+        // Permit ONLY this maker's exact Silk PLA prefix and a complete three-word (or longer) suffix.
+        guard maker=="stronghero3d",material=="pla" else{return false}
+        var words=name.split(separator:" ").map(String.init)
+        if words.first=="n2"{words.removeFirst()}
+        else if words.starts(with:["n","2"]){words.removeFirst(2)}
+        else{return false}
+        guard words.count>=3,words.allSatisfy({$0.range(of:#"^[a-z]{2,}$"#,options:.regularExpression) != nil}) else{return false}
+        return target==(["silk","pla"]+words).joined(separator:" ")
+    }
+    public func matches(_ item:CatalogSuggestion)->Bool {
+        let row=item.row
+        guard LabelFacts.norm(item.maker)==maker,let n=row.name,matchesName(n),let m=row.material,LabelFacts.norm(m)==material,
+              row.diameter==diameter,let w=row.weight,w.isFinite,w>0,w<=50000,weight==nil || weight==w else{return false}
+        if let refill,let rowRefill=row.isRefill,refill != rowRefill{return false}
+        return true
+    }
 }
 public struct CatalogSuggestion:Identifiable {
     public let maker:String;public let row:CatalogRow
@@ -628,6 +705,20 @@ public final class LANClient {
     public func stock() async throws->[Spool]{try await get("/api/v1/spool",as:[Spool].self)}
     public func slots() async throws->SlotState{try await get("/slots/api/state",as:SlotState.self)}
     public func carriers() async throws->CarrierState{try await get("/slots/carriers/api/state",as:CarrierState.self)}
+    public func makerCatalog(_ query:MakerCatalogQuery) async throws->[CatalogSuggestion] {
+        guard query.origin==endpoint.origin.absoluteString else{return []}
+        let root="/wiegung/scannen/catalog/"
+        let manufacturers=try await get(root+"manufacturers.json",as:[CatalogMaker].self)
+        guard manufacturers.count<=1000 else{throw APIError.tooMany}
+        let exact=manufacturers.filter{LabelFacts.norm($0.name)==query.maker}
+        guard exact.count==1,let maker=exact.first,maker.file.range(of:#"^m\d{3}\.json$"#,options:.regularExpression) != nil else{return []}
+        let rows=try await get(root+maker.file,as:[CatalogRow].self)
+        guard rows.count<=5000 else{throw APIError.tooMany}
+        var seen=Set<String>()
+        let matches=rows.map{CatalogSuggestion(maker:maker.name,row:$0)}.filter{query.matches($0) && seen.insert($0.id).inserted}
+        guard matches.count<=20 else{throw APIError.tooMany}
+        return matches.sorted{($0.row.weight ?? 0)<($1.row.weight ?? 0)}
+    }
     public func catalog(_ facts:LabelFacts) async throws->[CatalogSuggestion] {
         guard let key=facts.catalogKey else{return []}
         let root="/wiegung/scannen/catalog/"

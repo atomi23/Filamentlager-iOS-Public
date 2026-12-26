@@ -75,7 +75,11 @@ private enum IntakePage:Equatable {
     @State private var knownEvidence:ProductLabelEvidence?
     @State private var kindCapability:CarrierKindCapability?
     @State private var knownRejected=false
-    @State private var catalogSearched=false
+    @State private var catalogSearchedKeys:Set<CatalogLookupAttemptKey>=[]
+    @State private var makerSearchedKeys:Set<MakerCatalogQuery>=[]
+    @State private var displayedMakerQuery:MakerCatalogQuery?
+    @State private var makerSuggestedNominal:Double?
+    @State private var selectedMakerItem:CatalogSuggestion?
     @State private var catalogOptions:[CatalogSuggestion]=[]
     @State private var createVendor=false
     @State private var customColor=Color.gray
@@ -187,7 +191,10 @@ private enum IntakePage:Equatable {
         case .color:colorQuestion
         case .customColor:customColorQuestion
         case .diameter:TextField("z. B. 1,75 mm",text:Binding(get:{draft.diameterText ?? ""},set:{draft.diameterText=$0})).keyboardType(.decimalPad).textFieldStyle(.roundedBorder).focused($activeField,equals:170)
-        case .nominal:TextField("Nettogewicht in g",text:$draft.labelNet).keyboardType(.decimalPad).textFieldStyle(.roundedBorder).focused($activeField,equals:171)
+        case .nominal:VStack(alignment:.leading,spacing:9){
+            if let hint=makerSuggestedNominal,let item=selectedMakerItem,makerLookupKey?.matches(item)==true{Text("Kataloghinweis: \(KnownProductMatchPolicy.displayNumber(hint)) g. Tatsächliches Nenngewicht selbst eingeben und bestätigen; kein Etikettbeleg.").font(.caption)}
+            TextField("Nettogewicht in g",text:$draft.labelNet).keyboardType(.decimalPad).textFieldStyle(.roundedBorder).focused($activeField,equals:171)
+        }
         case .remainingSource:remainingSourceQuestion
         case .remainingValue:remainingValueQuestion
         case .densitySource:densitySourceQuestion
@@ -320,7 +327,7 @@ private enum IntakePage:Equatable {
             }
             localLabelAssistPanel
             photoAdditionalEvidence
-            Text("Bestätigte Düse/Bett/Spulengrenze werden zentral gespeichert. SKU, Filament-Code, Toleranz und Trocknung sind nur lokale Hinweise. Kein automatisch eingestelltes Druckprofil.").font(.caption).foregroundStyle(.secondary)
+            Text("Bestätigte Düse/Bett/Spulengrenze werden zentral gespeichert. SKU, Filament-Code, Toleranz, Trocknung, Charge und nicht zugeordnete Temperatur sind nur lokale Hinweise. Kein automatisch eingestelltes Druckprofil.").font(.caption).foregroundStyle(.secondary)
             big("Angaben prüfen und weiter"){
                 guard draft.labelConflicts.isEmpty else{note="Widersprüchliche Etikettangaben bitte auswählen oder als Entwurf speichern.";return}
                 if input.forceSpool,draft.condition == .sealed,draft.labelFacts?.isRefill==true{note="Aufdruck meldet Refill. Bitte ohne freien HC-QR als Nachfüllpackung erfassen. Entwurf bleibt erhalten.";return}
@@ -393,7 +400,7 @@ private enum IntakePage:Equatable {
     }
     private func acceptLocalLabelSuggestion(_ suggestion:LocalLabelSuggestion){
         guard let capture=localLabelCapture,localCaptureCurrent(capture),localLabelSuggestions.contains(suggestion),LocalLabelAssist.accept(suggestion,text:capture.text,draft:&draft) else{localLabelSuggestions.removeAll{$0.id==suggestion.id};localLabelStatus="Vorschlag nicht mehr eindeutig; bitte manuell prüfen.";return}
-        localLabelAcceptedCount+=1;localLabelSuggestions.removeAll{$0.id==suggestion.id};catalogSearched=false;catalogOptions=[];known=nil;knownRejected=false
+        localLabelAcceptedCount+=1;localLabelSuggestions.removeAll{$0.id==suggestion.id};catalogSearchedKeys.removeAll();makerSearchedKeys.removeAll();displayedMakerQuery=nil;makerSuggestedNominal=nil;selectedMakerItem=nil;catalogOptions=[];known=nil;knownRejected=false
     }
     private var photoAdditionalEvidence:some View {VStack(alignment:.leading,spacing:6){
             if let facts=draft.labelFacts{
@@ -414,23 +421,35 @@ private enum IntakePage:Equatable {
     private var catalogQuestion:some View {
         ScrollView{
             VStack(alignment:.leading,spacing:10){
-                Text("Exakter Vergleich von Name, Material, Durchmesser und Nettogewicht. Katalogdaten sind Vorschläge, keine Herstellerbestätigung.").font(.caption)
+                Text(displayedMakerQuery==nil ? "Exakter Vergleich von Name, Material, Durchmesser und Nettogewicht. Katalogdaten sind Vorschläge, keine Herstellerbestätigung.":"Passender Herstellerartikel aus dem Katalog. Variante auswählen; Nenngewicht der echten Rolle danach separat bestätigen. Keine Farb- oder Gewichtsannahme.").font(.caption)
                 ForEach(catalogOptions){item in
                     Button{acceptCatalog(item)}label:{
                         HStack{
                             if let hex=item.row.colorHex,let swatch=EnrollmentDraftColor.custom(name:draft.name,hex:hex,exact:false){RoundedRectangle(cornerRadius:5).fill(colorFor(swatch.hex)).frame(width:30,height:30)}
                             VStack(alignment:.leading){Text(item.maker+" · "+(item.row.name ?? "")).font(.headline)
+                                Text(item.row.weight.map{"Katalogvariante \(KnownProductMatchPolicy.displayNumber($0)) g"} ?? "Nenngewicht offen").font(.caption)
                                 Text(item.row.density.map{"Katalogdichte \($0) g/cm³"} ?? "Dichte offen").font(.caption)
                             };Spacer();Image(systemName:"checkmark.circle")
                         }.frame(maxWidth:.infinity,alignment:.leading)
                     }.buttonStyle(.bordered)
                 }
-                Button("Keiner passt – fehlende Angaben ergänzen"){catalogOptions=[];nextFact()}.buttonStyle(.borderless)
+                Button("Keiner passt – fehlende Angaben ergänzen"){catalogOptions=[];displayedMakerQuery=nil;nextFact()}.buttonStyle(.borderless)
             }
         }
     }
     private func acceptCatalog(_ item:CatalogSuggestion){
+        if let query=displayedMakerQuery {
+            guard query==makerLookupKey,query.matches(item),catalogOptions.contains(where:{$0.id==item.id}),let proposedName=item.row.name else{note="Kataloghinweis passt nicht mehr zur Aufnahme.";return}
+            // Deliberate user selection of the displayed product name; original printed evidence stays in labelFacts.
+            draft.name=proposedName;makerSuggestedNominal=item.row.weight;selectedMakerItem=item
+            if draft.densityText==nil,let hint=item.row.density,hint.isFinite,(0.1...30).contains(hint){draft.catalogDensityHint=hint}
+            displayedMakerQuery=nil;catalogOptions=[];if let next=makerLookupKey{makerSearchedKeys.insert(next)}
+            if let key=catalogLookupKey{catalogSearchedKeys.insert(key)}
+            nextFact();return
+        }
         guard draft.applyCatalog(item) else{note="Katalogdaten passen nicht exakt zur Aufnahme.";return}
+        if let key=catalogLookupKey{catalogSearchedKeys.insert(key)}
+        if let key=makerLookupKey{makerSearchedKeys.insert(key)}
         catalogOptions=[];nextFact()
     }
     private var formQuestion:some View {
@@ -677,7 +696,7 @@ private enum IntakePage:Equatable {
         photoTicket=UUID();let ticket=photoTicket,expectedDraft=draft.draftID
         Task{
             do{let result=try await LabelOCR.recognize(bytes);guard photoTicket==ticket,input.origin==model.origin,page == .photo,draft.draftID==expectedDraft,!handedOff else{return}
-                draft.absorbLabel(result.facts);catalogSearched=false;catalogOptions=[];known=nil;knownRejected=false
+                draft.absorbLabel(result.facts);catalogSearchedKeys.removeAll();makerSearchedKeys.removeAll();displayedMakerQuery=nil;makerSuggestedNominal=nil;selectedMakerItem=nil;catalogOptions=[];known=nil;knownRejected=false
                 localLabelCapture=LocalLabelCapture.make(text:result.text,draft:draft,origin:input.origin,serverID:model.verifiedServerID)
                 busy=false;afterPhoto()
             }catch{guard photoTicket==ticket else{return};busy=false;note="Etikett konnte nicht gelesen werden; nochmals fotografieren oder manuell weiter."}
@@ -703,16 +722,41 @@ private enum IntakePage:Equatable {
             }
         }else{findCatalog()}
     }
+    private var makerLookupKey:MakerCatalogQuery?{MakerCatalogQuery.make(draft:draft,origin:input.origin,serverID:model.verifiedServerID)}
+    private var selectedMakerMatchesExactKey:Bool {
+        guard let item=selectedMakerItem,let key=catalogLookupKey,let query=makerLookupKey else{return false}
+        return item.row.key==key.key && query.matches(item)
+    }
+    private var canSearchMakerCatalog:Bool{
+        guard !busy,let key=makerLookupKey,input.origin==model.origin,model.endpoint != nil else{return false}
+        return !selectedMakerMatchesExactKey && makerSearchedKeys.count<16 && !makerSearchedKeys.contains(key)
+    }
+    private func findMakerCatalog(){
+        guard canSearchMakerCatalog,let key=makerLookupKey,let endpoint=model.endpoint else{nextFact();return}
+        makerSearchedKeys.insert(key);busy=true;progressText="Herstellerartikel werden gesucht …";note=""
+        Task{
+            do{let result=try await LANClient(endpoint).makerCatalog(key)
+                guard input.origin==model.origin,scenePhase == .active,makerLookupKey==key else{busy=false;catalogOptions=[];displayedMakerQuery=nil;note="Etikett oder Serverstand geändert. Bei Bedarf erneut prüfen.";return}
+                catalogOptions=result.filter{key.matches($0)};busy=false
+                if catalogOptions.isEmpty{displayedMakerQuery=nil;nextFact()}else{displayedMakerQuery=key;go(.catalog)}
+            }catch{busy=false;guard input.origin==model.origin,scenePhase == .active,makerLookupKey==key else{return};displayedMakerQuery=nil;nextFact();note="Herstellerkatalog nicht erreichbar. Angaben bleiben erhalten."}
+        }
+    }
+    private var catalogLookupKey:CatalogLookupAttemptKey?{CatalogLookupAttemptKey.make(draft:draft,origin:input.origin,serverID:model.verifiedServerID)}
+    private var canSearchCatalog:Bool {
+        guard !busy,let key=catalogLookupKey,input.origin==model.origin,model.endpoint != nil else{return false}
+        return !selectedMakerMatchesExactKey && catalogSearchedKeys.count<16 && !catalogSearchedKeys.contains(key)
+    }
     private func findCatalog(){
-        guard !catalogSearched,draft.catalogFacts.catalogKey != nil,let endpoint=model.endpoint else{nextFact();return}
-        catalogSearched=true;busy=true;progressText="Passende Katalogprodukte werden gesucht …";note=""
+        guard canSearchCatalog,let key=catalogLookupKey,let endpoint=model.endpoint else{nextFact();return}
+        catalogSearchedKeys.insert(key);busy=true;progressText="Passende Katalogprodukte werden gesucht …";note=""
         let facts=draft.catalogFacts
         Task{
             do{let results=try await LANClient(endpoint).catalog(facts)
-                guard input.origin==model.origin else{busy=false;return}
-                catalogOptions=draft.matchingCatalog(results)
+                guard input.origin==model.origin,scenePhase == .active,catalogLookupKey==key else{busy=false;catalogOptions=[];note="Etikett oder Serverstand geändert. Bei Bedarf erneut prüfen.";return}
+                displayedMakerQuery=nil;catalogOptions=draft.matchingCatalog(results)
                 busy=false;if catalogOptions.isEmpty{nextFact()}else{go(.catalog)}
-            }catch{busy=false;nextFact();note="Katalog nicht erreichbar. Erkanntes bleibt erhalten; offene Daten bitte ergänzen."}
+            }catch{busy=false;guard input.origin==model.origin,scenePhase == .active,catalogLookupKey==key else{return};nextFact();note="Katalog nicht erreichbar. Erkanntes bleibt erhalten; offene Daten bitte ergänzen."}
         }
     }
     private func acceptKnown(_ product:EnrollmentProduct,confirmNameDifference:Bool=false){
@@ -723,8 +767,10 @@ private enum IntakePage:Equatable {
         if IntakeDraftPolicy.remainingValid(draft){afterRemaining()}else{go(.remainingSource)}
     }
     private func nextFact(){
-        if draft.missingFacts.contains(.material){go(.material)}else if draft.missingFacts.contains(.name){go(.name)}else if draft.missingFacts.contains(.diameter){go(.diameter)}else if draft.missingFacts.contains(.weight){go(.nominal)}
-        else if !catalogSearched,draft.catalogFacts.catalogKey != nil,model.endpoint != nil{findCatalog()}
+        if draft.missingFacts.contains(.material){go(.material)}else if draft.missingFacts.contains(.name){go(.name)}else if draft.missingFacts.contains(.diameter){go(.diameter)}
+        else if canSearchCatalog{findCatalog()}
+        else if canSearchMakerCatalog{findMakerCatalog()}
+        else if draft.missingFacts.contains(.weight){go(.nominal)}
         else if draft.missingFacts.contains(.vendor){go(.vendor)}else if draft.missingFacts.contains(.color){go(.color)}
         else{
             if !knownRejected && known==nil {

@@ -1989,3 +1989,53 @@ extension CoreTests {
         XCTAssertFalse(valid(binding(),.foil,120,nil,nil,nil,false));XCTAssertFalse(valid(binding(),.foil,120,nil,nil,nil,true,false));XCTAssertFalse(valid(binding(),.foil,120,nil,nil,nil,true,true,true))
     }
 }
+
+
+extension CoreTests {
+    func testB29PrintedStrongheroSeriesAndUnknownTechnicalValues() throws {
+        let text="Stronghero3D\nMaterial: PLA 1.75mm\nN\u{00B2} Gold Forge Red\nTEMP:195-215 \u{00B0}C\nB.No.31MAY987"
+        let facts=LabelFacts.parse(text)
+        XCTAssertEqual(facts.vendor,"Stronghero3D");XCTAssertEqual(facts.material,"PLA");XCTAssertEqual(facts.diameter,1.75)
+        XCTAssertEqual(facts.name,"N\u{00B2} Gold Forge Red");XCTAssertEqual(facts.colorName,"N\u{00B2} Gold Forge Red")
+        XCTAssertNil(facts.netGrams);XCTAssertNil(facts.articleCode);XCTAssertNil(facts.printedLabelSN)
+        XCTAssertEqual(facts.printedBatch,"31MAY987");XCTAssertEqual(facts.unclassifiedTempMin,195);XCTAssertEqual(facts.unclassifiedTempMax,215)
+        XCTAssertNil(facts.nozzleMin);XCTAssertNil(facts.bedMin)
+        var draft=EnrollmentDraft(origin:endpoint.origin.absoluteString,serverID:nil);draft.absorbLabel(facts);draft.confirmedLabelEvidence=true
+        XCTAssertNil(draft.color);XCTAssertTrue(draft.labelNet.isEmpty);XCTAssertEqual(draft.labelFacts?.printedBatch,"31MAY987")
+        XCTAssertEqual(draft.labelFacts?.unclassifiedTempMin,195);XCTAssertNil(ProductLabelEvidence.from(draft));XCTAssertNil(draft.catalogFacts.catalogKey)
+        let variants=["Strong hero 3 D\nMaterial: PLA 1,75 mm\nN2 Gold Forge Red","Stronghero\n3D\nMaterial: PLA 1.75mm N 2 Gold Forge Red"]
+        for variant in variants{let f=LabelFacts.parse(variant);XCTAssertEqual(f.vendor,"Stronghero3D");XCTAssertNotNil(f.name);XCTAssertNil(f.netGrams)}
+        let split=LabelFacts.parse("Stronghero3D\nMaterial: PLA 1.75mm\nN2 Gold Forge Red\nB.No.\n31MAY987")
+        XCTAssertEqual(split.printedBatch,"31MAY987");XCTAssertNil(split.articleCode);XCTAssertNil(split.printedLabelSN)
+        let negative=LabelFacts.parse("Unrelated maker\nMaterial: PLA 1.75mm\nN2 Gold Forge Red")
+        XCTAssertNil(negative.vendor);XCTAssertNil(negative.name)
+        let noHeader=LabelFacts.parse("Stronghero3D\nN2 Gold Forge Red\n1.75mm PLA")
+        XCTAssertNil(noHeader.name)
+    }
+    func testB29MakerLookupKeepsBothWeightVariantsAndRejectsWeakMatches() throws {
+        let origin=endpoint.origin.absoluteString
+        var draft=EnrollmentDraft(origin:origin,serverID:nil);draft.absorbLabel(LabelFacts.parse("Stronghero3D\nMaterial: PLA 1.75mm\nN2 Gold Forge Red"));draft.form = .spool
+        let q=try XCTUnwrap(MakerCatalogQuery.make(draft:draft,origin:origin,serverID:nil));XCTAssertNil(q.weight)
+        func item(_ id:String,_ name:String,_ weight:Int,_ maker:String="Stronghero3D",_ material:String="PLA",_ diameter:Double=1.75)throws->CatalogSuggestion {
+            let json:[String:Any]=["id":id,"name":name,"material":material,"diameter":diameter,"weight":weight,"color_hex":NSNull(),"is_refill":false]
+            return CatalogSuggestion(maker:maker,row:try JSONDecoder().decode(CatalogRow.self,from:JSONSerialization.data(withJSONObject:json)))
+        }
+        let a=try item("synthetic-1","Silk PLA Gold Forge Red",200),b=try item("synthetic-2","Silk PLA Gold Forge Red",1000)
+        XCTAssertTrue(q.matches(a));XCTAssertTrue(q.matches(b));XCTAssertNil(a.row.colorHex);XCTAssertTrue(draft.labelNet.isEmpty)
+        XCTAssertFalse(q.matches(try item("synthetic-3","Silk PLA Gold Forge Blue",1000)))
+        XCTAssertFalse(q.matches(try item("synthetic-4","Silk PLA Gold Forge Red",1000,"Other Maker")))
+        XCTAssertFalse(q.matches(try item("synthetic-5","Silk PLA Gold Forge Red",1000,"Stronghero3D","PETG")))
+        XCTAssertFalse(q.matches(try item("synthetic-6","Silk PLA Gold Forge Red",1000,"Stronghero3D","PLA",2.85)))
+        draft.labelNet="1000";let exactWeight=try XCTUnwrap(MakerCatalogQuery.make(draft:draft,origin:origin,serverID:nil));XCTAssertFalse(exactWeight.matches(a));XCTAssertTrue(exactWeight.matches(b));XCTAssertNotEqual(q,exactWeight)
+        draft.name="N2 Red";let weak=try XCTUnwrap(MakerCatalogQuery.make(draft:draft,origin:origin,serverID:nil));XCTAssertFalse(weak.matches(b));XCTAssertNil(MakerCatalogQuery.make(draft:draft,origin:"https://other.example.test",serverID:nil))
+        draft.name="Red";XCTAssertNil(MakerCatalogQuery.make(draft:draft,origin:origin,serverID:nil))
+    }
+    func testB29CatalogAttemptUsesExactEditedSignature() throws {
+        let origin=endpoint.origin.absoluteString
+        var draft=EnrollmentDraft(origin:origin,serverID:nil);draft.absorbLabel(LabelFacts.parse("Stronghero3D\nMaterial: PLA 1.75mm\nN2 Gold Forge Red"));XCTAssertNil(CatalogLookupAttemptKey.make(draft:draft,origin:origin,serverID:nil))
+        draft.labelNet="1000";let a=try XCTUnwrap(CatalogLookupAttemptKey.make(draft:draft,origin:origin,serverID:nil))
+        draft.name="Silk PLA Gold Forge Red";let b=try XCTUnwrap(CatalogLookupAttemptKey.make(draft:draft,origin:origin,serverID:nil));XCTAssertNotEqual(a,b);XCTAssertEqual(Set([a,b,a]).count,2)
+        draft.labelNet="200";let c=try XCTUnwrap(CatalogLookupAttemptKey.make(draft:draft,origin:origin,serverID:nil));XCTAssertNotEqual(b,c)
+        XCTAssertNil(CatalogLookupAttemptKey.make(draft:draft,origin:"https://other.example.test",serverID:nil))
+    }
+}
