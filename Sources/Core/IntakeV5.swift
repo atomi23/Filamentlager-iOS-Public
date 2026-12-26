@@ -118,7 +118,7 @@ public struct V5Operation:Codable,Equatable {
         let path=base.carrierKind != nil ? "/mobile/api/v1/enroll/new-product-v7":(base.manufacturerLabelSN == nil ? "/mobile/api/v1/enroll/new-product-v5":"/mobile/api/v1/enroll/new-product-v6");var r=URLRequest(url:ep.url(path));r.httpMethod = "POST";r.setValue(ep.origin.absoluteString,forHTTPHeaderField:"Origin");r.setValue("application/json",forHTTPHeaderField:"Content-Type");r.setValue("application/json",forHTTPHeaderField:"Accept");r.httpBody=try JSONSerialization.data(withJSONObject:body,options:[.sortedKeys]);return r
     }
 }
-public struct V5Receipt:Decodable {
+public struct V5Receipt:Codable,Equatable {
     public let status:String
     public let operationID:String?
     public let serverID:String?
@@ -156,6 +156,7 @@ public struct PendingV5:Codable,Identifiable,Equatable {
     public var status:MobileQueueStatus
     public var message:String?
     public var kindSupersession:EnrollmentKindSupersession?=nil
+    public var matchedReceipt:V5Receipt?=nil
 }
 
 /// One explicit user confirmation either starts one operation or rechecks its durable original.
@@ -167,5 +168,59 @@ public enum IntakeSubmitDecision:Equatable {
         if let status=enrollment{return status == .uncertain ? .retryEnrollment:.blocked}
         if let status=v5{return status == .uncertain ? .retryV5:.blocked}
         return remainingValid ? .newOperation:.blocked
+    }
+}
+
+
+/// Product identity is not physical-spool identity. No barcode/S/N can choose a role.
+public enum IntakePhysicalRoleIntent:Equatable {case undecided,existing,additional}
+public enum ExistingPhysicalRoleRoute:Equatable {case hold,review,unbound,existingCarrier,protectedOriginal}
+public enum PhysicalRoleIntakePolicy {
+    public static func permitsNew(intent:IntakePhysicalRoleIntent,physicalConfirmed:Bool)->Bool {
+        intent == .additional && physicalConfirmed
+    }
+    public static func visibleExistingIDs(stock:[Spool],productID:Int?=nil,expectedIDs:[Int]?=nil)->[Int] {
+        let eligible=stock.filter{s in
+            s.id>0 && s.archived != true && (productID==nil || s.filament?.id==productID) &&
+            (expectedIDs==nil || expectedIDs?.contains(s.id)==true)
+        }
+        // Duplicate rows are not selectable until the actual identity is clarified.
+        let counts=stock.reduce(into:[Int:Int]()){$0[$1.id,default:0]+=1}
+        return eligible.filter{counts[$0.id]==1}.map(\.id).sorted()
+    }
+    public static func route(spoolID:Int,stock:[Spool],review:InventoryReviewState?,carriers:CarrierState?,fresh:Bool,serverID:String?)->ExistingPhysicalRoleRoute {
+        guard fresh,let sid=serverID,let review=review,review.valid,review.serverID==sid,
+              visibleExistingIDs(stock:stock).contains(spoolID),let row=review.rows.first(where:{$0.spoolID==spoolID && !$0.archived}),
+              let state=carriers,state.fixture==false,state.errors==[],state.carrierErrors==[] else{return .hold}
+        if row.reviewStatus=="NEEDS_REVIEW"{return .review}
+        guard row.reviewStatus=="NOT_SCOPED" || (row.reviewStatus=="CONFIRMED" && row.markerValid) else{return .hold}
+        if row.rfidProtected{return .protectedOriginal}
+        let current=state.carriers.filter{$0.currentFillID==spoolID}
+        if current.count==1{return .existingCarrier}
+        guard current.isEmpty,!state.packs.contains(where:{$0.fillID==spoolID}) else{return .hold}
+        return .unbound
+    }
+}
+
+
+/// The physical wizard keeps the actual selected draft and ignores superseded async results.
+public enum GuidedIntakeRecoveryPolicy {
+    public static func acceptsDraftLink(selected:UUID,prior:UUID?,otherLinked:Set<UUID>,held:Set<UUID>)->Bool {
+        !otherLinked.contains(selected) && (prior==nil || prior==selected || !held.contains(prior!))
+    }
+    public static func clearClaimedDraftLink(stored:UUID?,selected:UUID?,expectedSpool:Int?,actualSpool:Int,expectedRow:String?,actualRow:String?,expectedServer:String?,actualServer:String?,canonicalBound:Bool,pending:Bool)->Bool {
+        guard let stored=stored,let selected=selected,stored==selected,expectedSpool==actualSpool,actualSpool>0,
+              let row=expectedRow,row==actualRow,!row.isEmpty,let server=expectedServer,server==actualServer else{return false}
+        return canonicalBound && !pending
+    }
+    public static func acceptsPhoto(ticket:UUID,current:UUID,additional:Bool,scope:Bool,sheetOpen:Bool,completed:Bool)->Bool {
+        ticket==current && additional && scope && !sheetOpen && !completed
+    }
+    public static func needsLocationRead(shelfAllowed:Bool,reportedPlacement:Bool,verifiedFresh:Bool)->Bool {
+        !shelfAllowed && !(reportedPlacement && verifiedFresh)
+    }
+    public static func firstEvidence(for pin:EnrollmentContinuation,jobs:[PendingLabelEvidence])->PendingLabelEvidence? {
+        let matches=jobs.filter{$0.spoolID==pin.spoolID && $0.serverID==pin.serverID && $0.origin==pin.origin && $0.enrollmentRowIdentity==pin.rowIdentity && !$0.conflict && $0.operation==nil}
+        return matches.count==1 ? matches.first:nil
     }
 }

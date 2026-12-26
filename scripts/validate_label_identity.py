@@ -17,8 +17,8 @@ w=(r/'App/NativeIntakeWizard.swift').read_text(encoding='utf-8')
 e=(r/'Sources/Core/Enrollment.swift').read_text(encoding='utf-8')
 m=(r/'App/FilamentlagerApp.swift').read_text(encoding='utf-8')
 assert 'normalizedName' in e and 'Altbestand' in e and 'if !draft.code.isEmpty && !exactCode{return .hardConflict}' in e
-assert 'reviewStatus=="NEEDS_REVIEW"' in w and 'reviewStatus=="CONFIRMED"' in w and 'p.existingSpoolIDs.contains(id)' in w
-assert 'model.dropEnrollmentDraft(draft);handedOff=true;onVerified(id)' in w
+assert 'reviewStatus=="NEEDS_REVIEW"' in (r/'Sources/Core/IntakeV5.swift').read_text(encoding='utf-8') and 'reviewStatus=="CONFIRMED"' in w and 'expectedIDs:product?.existingSpoolIDs' in w and 'existingSpools(product:product).contains' in w
+assert 'model.dropEnrollmentDraft(draft)' in w and 'onExisting(pin.id)' in w and 'rowIdentity==pin.rowIdentity' in w
 assert 'manufacturerLabelSN == nil ? "/mobile/api/v1/enroll":"/mobile/api/v1/enroll/v2"' in e
 assert 'encodeIfPresent(manufacturerLabelSN' in e and 'manufacturerSerial!.caseInsensitiveCompare(manufacturerLabelSN!)' in e
 assert 'result.matches(serverID:serverID,spoolID:id,rowIdentity:identity,raw:raw)' in m

@@ -21,7 +21,7 @@ class FoilRecovery(unittest.TestCase):
   self.assertIn("receipt.matches(stored.operation,endpoint:ep) && receipt.readback(state,endpoint:ep)",M)
   self.assertIn('case .markPackaging:actionName="Verpackungsfolie (inaktiv)"',M)
  def test_refresh_not_post(self):
-  refresh=section(M,"func refresh(allowReplay:Bool=true)","func accept(")
+  refresh=section(M,"func refresh(allowReplay:Bool=false)","func accept(")
   self.assertIn("closeCarrierReadback(job,endpoint:ep,generation:g)",refresh)
   self.assertNotIn("retryCarrier(",refresh)
   self.assertNotIn("submitCarrier(",refresh)

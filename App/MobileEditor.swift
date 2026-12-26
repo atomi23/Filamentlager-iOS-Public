@@ -87,11 +87,12 @@ struct NativeMobileEditor:View {
                             Text("Ein Vorgang für diese Spule ist bereits offen: "+pending.status.rawValue).font(.caption)
                         }
                         Button(model.lastSync == nil ? "Offline vormerken":"Änderungen speichern"){
-                            saving=true
+                            let values=proposed;saving=true
+                            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),to:nil,from:nil,for:nil)
                             Task {
-                                let ok=await model.queueEdit(input,proposed:proposed)
+                                let ok=await model.queueEdit(input,proposed:values)
                                 saving=false
-                                if ok{dismiss()}
+                                if ok && !model.queuedEdits.contains(where:{$0.operation.spoolID==input.spool.id}){dismiss()}
                             }
                         }.disabled(!canSave)
                         Text("Nur freigegebene Spulendaten, keine geschützten Bambu-Tags, kein Verbrauch und keine Druckerbefehle. Offline vorgemerkte Änderungen werden mit der ursprünglichen Vorgangs-ID und exakt den alten Feldwerten synchronisiert.").font(.caption)
@@ -108,8 +109,9 @@ struct NativeMobileEditor:View {
                 if !model.mobileStatus.isEmpty{Text(model.mobileStatus).font(.caption)}
                 if !model.offlineError.isEmpty{Text(model.offlineError).font(.caption).foregroundStyle(.red)}
             }
+            .disabled(saving)
             .navigationTitle("Spulendetails")
-            .toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){dismiss()}.disabled(saving)}}
+            .toolbar{ToolbarItemGroup(placement:.keyboard){Spacer();Button("Fertig"){UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),to:nil,from:nil,for:nil)}};ToolbarItem(placement:.cancellationAction){Button("Schließen"){dismiss()}.disabled(saving)}}
         }.sheet(item:$detailSheet,onDismiss:{nfc.cancel()}){sheet in detailContent(sheet)}.interactiveDismissDisabled(saving)
     }
     private var locationSuggestions:some View {
@@ -280,7 +282,7 @@ struct LabelInventoryChooser:View {
         case .spool(let sid):id=sid
         case .carrier(let ref):
             if let row=model.carriers?.labelPool?.first(where:{$0.id==ref && $0.state=="reserved"}),let url=row.exactURL(ep),raw==url.absoluteString,model.carriers?.poolAvailable==true {
-                pendingPoolScan=PoolClaimInput(origin:model.origin,hc:ref,scannedURL:url,preferredSpoolID:selectedID);status="Freier HC-QR erkannt. Jetzt bekannte Rolle zuordnen.";return
+                pendingPoolScan=PoolClaimInput(origin:model.origin,hc:ref,scannedURL:url,preferredSpoolID:nil,expectedServerID:model.verifiedServerID);status="Freier HC-QR erkannt. Jetzt bekannte Rolle zuordnen.";return
             }
             id=model.carriers?.carriers.first(where:{$0.id==ref})?.currentFillID
         case .pack(let ref):id=model.carriers?.packs.first(where:{$0.id==ref && $0.state=="ready"})?.fillID

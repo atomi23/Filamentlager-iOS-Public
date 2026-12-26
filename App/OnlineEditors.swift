@@ -1,5 +1,6 @@
 import SwiftUI
 import Combine
+import UIKit
 
 struct NativeProductEditor:View {
     @ObservedObject var model:Lager
@@ -48,8 +49,9 @@ struct NativeProductEditor:View {
                         Section("Auswirkung ausdrücklich bestätigen") {
                             Toggle("Ich bestätige die Änderung für alle \(row.affectedCount) Rollen.",isOn:$confirmed)
                             Button("Gemeinsame Produktdaten online speichern") {
-                                saving=true
-                                Task{await model.saveProduct(row:row,spoolID:spoolID,proposed:proposed,confirmed:confirmed);saving=false;dismiss()}
+                                let submitted=proposed,approval=confirmed;saving=true
+                                UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),to:nil,from:nil,for:nil)
+                                Task{let ok=await model.saveProduct(row:row,spoolID:spoolID,proposed:submitted,confirmed:approval);saving=false;if ok{dismiss()}else{confirmed=false}}
                             }.disabled(!confirmed || saving || model.verifiedServerID != row.serverID || ProductEditOperation.make(row:row,proposed:proposed,confirmed:confirmed)==nil)
                             Text("Nur online. Kein Gewicht, kein Verbrauch, keine Druckerbefehle. Der Server prüft die exakten alten Werte und die gemeinsame Rollenanzahl.").font(.caption)
                         }
@@ -58,8 +60,9 @@ struct NativeProductEditor:View {
                 else {Text("Produktdaten nicht online verfügbar. Bestand zuerst synchronisieren.")}
                 if !model.mobileStatus.isEmpty{Text(model.mobileStatus).font(.caption)}
             }
+            .disabled(saving)
             .navigationTitle("Gemeinsames Produkt")
-            .toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){dismiss()}.disabled(saving)}}
+            .toolbar{ToolbarItemGroup(placement:.keyboard){Spacer();Button("Fertig"){UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),to:nil,from:nil,for:nil)}};ToolbarItem(placement:.cancellationAction){Button("Schließen"){dismiss()}.disabled(saving)}}
         }.task{
             row=await model.loadProduct(productID,spoolID:spoolID)
             if let row=row{values=row.fields.mapValues(\.display)}

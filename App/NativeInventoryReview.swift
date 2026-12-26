@@ -5,6 +5,8 @@ import Combine
     @ObservedObject var model:Lager
     let origin:String
     var initialSpoolID:Int?=nil
+    var expectedServerID:String?=nil
+    var expectedRowIdentity:String?=nil
     var onConfirmedExisting:((Int)->Void)?=nil
     @StateObject private var nfc=NFCController()
     @Environment(\.dismiss) private var dismiss
@@ -17,14 +19,17 @@ import Combine
     @State private var notice=""
     @State private var sending=false
     private var selected:InventoryReviewRow? {model.reviewState?.rows.first(where:{$0.id==selectedID})}
+    private var boundRoleMatches:Bool{guard let id=initialSpoolID else{return true};return expectedServerID != nil && model.verifiedServerID==expectedServerID && expectedRowIdentity != nil && model.reviewState?.rows.contains(where:{$0.id==id && $0.rowIdentity==expectedRowIdentity && !$0.archived})==true}
     private var active:Bool{model.reviewFresh && model.reviewState?.scopeActive==true}
     private var needs:[Spool]{model.stock.filter{model.reviewNeedsIDs.contains($0.id) && (query.isEmpty || $0.hl.localizedCaseInsensitiveContains(query) || $0.title.localizedCaseInsensitiveContains(query))}}
     var body:some View {
         NavigationStack {
             VStack(alignment:.leading,spacing:16){
                 if origin != model.origin{Text("Server gewechselt. Bitte neu öffnen.")}
+                else if !boundRoleMatches{Text("Vorausgewählte Rollenidentität nicht frisch bestätigt. Nichts geändert.");Button("Zur Rollenauswahl"){dismiss()}.buttonStyle(.bordered)}
                 else if !model.onlineReviewEdits.isEmpty{recovery}
                 else if let row=selected{confirmation(row)}
+                else if initialSpoolID != nil{Text("Dieselbe vorausgewählte Rolle wird geprüft. Zur Auswahl einer anderen Rolle zurückgehen.");Button("Zur Rollenauswahl"){dismiss()}.buttonStyle(.bordered)}
                 else if list{listPage}
                 else{start}
                 if sending || model.busy{ProgressView()}
@@ -35,7 +40,7 @@ import Combine
             }.padding(20).navigationTitle("Bestand prüfen").navigationBarTitleDisplayMode(.inline).toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){nfc.cancel();dismiss()}.disabled(sending)}}
         }.sheet(isPresented:$camera,onDismiss:{if let v=cameraValue{cameraValue=nil;scan(v)}}){CodeScanner{value in cameraValue=value;camera=false}}
         .onReceive(nfc.$result.compactMap{$0}){raw in guard awaiting else{return};awaiting=false;scan(raw)}
-        .task{await model.refresh(allowReplay:false);if let id=initialSpoolID,model.reviewState?.rows.contains(where:{$0.id==id && !$0.archived})==true{selectedID=id}}.onDisappear{nfc.cancel()}.interactiveDismissDisabled(sending)
+        .task{await model.refresh(allowReplay:false);if boundRoleMatches,let id=initialSpoolID,model.reviewState?.rows.contains(where:{$0.id==id && !$0.archived})==true{selectedID=id}}.onDisappear{nfc.cancel()}.interactiveDismissDisabled(sending)
     }
     private var start:some View {VStack(alignment:.leading,spacing:12){
         Text("Vorhandene Rollen bestätigen").font(.largeTitle.bold())
@@ -56,12 +61,12 @@ import Combine
         if let s=model.stock.first(where:{$0.id==row.id}){Text(s.hl+" · "+s.title).font(.headline);MaterialColorSwatches(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name,spoolDesign:model.spoolDesign(for:s));Text(RollInfoPolicy.weightDescription(s)).font(.caption)}
         if row.reviewStatus=="CONFIRMED"{Label("Bestehende Rolle bestÃ¤tigt",systemImage:"checkmark.circle.fill").font(.title2.bold()).foregroundStyle(.green);if let onConfirmedExisting{big("Mit dieser vorhandenen Rolle weiter"){continueConfirmedExisting(row,onComplete:onConfirmedExisting)}}else{big("NÃ¤chste Rolle prÃ¼fen"){selectedID=nil;notice=""}}}
         else {Text("Ist genau diese vorhandene Rolle tatsächlich da?").font(.largeTitle.bold());Text("Die vorhandene HL-ID, Gewicht und Druckerzuordnung bleiben gleich.")
-            big("Ja, diese vorhandene Rolle bestätigen"){sending=true;Task{await model.confirmReview(row,confirmed:true);sending=false}}.disabled(!model.reviewFresh || row.reviewStatus != "NEEDS_REVIEW" || sending)
-            Button("Andere Rolle wählen"){selectedID=nil}.buttonStyle(.bordered)
+            big("Ja, diese vorhandene Rolle bestätigen"){guard boundRoleMatches,initialSpoolID==nil || initialSpoolID==row.id else{return};sending=true;Task{guard boundRoleMatches else{sending=false;return};await model.confirmReview(row,confirmed:true);sending=false}}.disabled(!model.reviewFresh || row.reviewStatus != "NEEDS_REVIEW" || sending)
+            Button("Andere Rolle wählen"){if initialSpoolID != nil{dismiss()}else{selectedID=nil}}.buttonStyle(.bordered)
         }
     }}
     private func continueConfirmedExisting(_ row:InventoryReviewRow,onComplete:@escaping(Int)->Void){
-        guard !sending,!model.busy,origin==model.origin,let sid=model.verifiedServerID,row.markerValid,!row.archived else{notice="Serverstand noch nicht sicher. Bitte dieselbe Rolle prüfen.";return}
+        guard boundRoleMatches,!sending,!model.busy,origin==model.origin,initialSpoolID==nil || initialSpoolID==row.id,let sid=model.verifiedServerID,row.markerValid,!row.archived else{notice="Serverstand noch nicht sicher. Bitte dieselbe Rolle prüfen.";return}
         sending=true;notice=""
         Task{
             await model.refresh(allowReplay:false);sending=false
@@ -74,7 +79,7 @@ import Combine
     }
     private var recovery:some View {VStack(alignment:.leading,spacing:12){
         Text("Offener Prüfvorgang").font(.title2.bold())
-        ForEach(model.onlineReviewEdits){job in Text(job.message ?? "Antwort nicht eindeutig").font(.caption)
+        ForEach(model.onlineReviewEdits.filter{initialSpoolID==nil || ($0.operation.spoolID==initialSpoolID && $0.operation.serverID==expectedServerID && $0.operation.rowIdentity==expectedRowIdentity)}){job in Text(job.message ?? "Antwort nicht eindeutig").font(.caption)
             if job.status == .uncertain{big("Denselben Vorgang online prüfen"){sending=true;Task{await model.refresh(allowReplay:false);await model.retryReview(job);sending=false}}.disabled(sending)}
             else{Button("Abgelehnten Vorgang abschließen"){model.discardReview(job);selectedID=nil;Task{await model.refresh(allowReplay:false)}}.buttonStyle(.bordered).disabled(sending)}
         }
@@ -85,7 +90,7 @@ import Combine
         let result=RollInfoPolicy.resolve(raw,endpoint:ep,stock:model.stock,carriers:model.carriers)
         let id:Int?
         switch result{case .spool(let sid),.carrier(_,let sid,_),.pack(_,let sid,false):id=sid;default:id=nil}
-        guard let id=id,model.reviewState?.rows.contains(where:{$0.id==id && !$0.archived})==true else{notice="Keine eindeutige vorhandene Rolle. Kein neuer Bestand angelegt.";return}
+        guard let id=id,initialSpoolID==nil || initialSpoolID==id,model.reviewState?.rows.contains(where:{$0.id==id && !$0.archived})==true else{notice="Keine eindeutige vorhandene Rolle. Kein neuer Bestand angelegt.";return}
         selectedID=id;notice=""
     }
 }

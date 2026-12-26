@@ -23,7 +23,9 @@ public struct EnrollmentProduct:Decodable {
     public let existingSpoolIDs:[Int]
     public let eligible:Bool
     public let reason:String?
-    enum CodingKeys:String,CodingKey{case schema,product,eligible,reason;case serverID="server_id",productID="product_id",productRowIdentity="product_row_identity",existingSpoolIDs="existing_spool_ids"}
+    public var densityProvenance:String?=nil
+    public var densityValue:Double?=nil
+    enum CodingKeys:String,CodingKey{case schema,product,eligible,reason;case densityProvenance="density_provenance",densityValue="density_value";case serverID="server_id",productID="product_id",productRowIdentity="product_row_identity",existingSpoolIDs="existing_spool_ids"}
     public var valid:Bool {
         schema=="mobile-inventory-edit-v1" && UUID(uuidString:serverID) != nil && productID>0 &&
         productRowIdentity.range(of:#"^[a-f0-9]{64}$"#,options:.regularExpression) != nil &&
@@ -74,6 +76,16 @@ public enum KnownProductMatchPolicy {
         return f.string(from:NSNumber(value:value)) ?? "-"
     }
 }
+public struct KnownUsedEnrollmentCapability:Decodable {
+    public let schema:String,serverID:String,capability:String
+    public let carrierKinds:[CarrierKind],conditions:[IntakeCondition],remainingProvenances:[RemainingProvenance]
+    public let maxLength:Int
+    public let retirementEnabled:Bool,ownershipChanged:Bool
+    enum CodingKeys:String,CodingKey{case schema,capability,conditions;case serverID="server_id",carrierKinds="carrier_kinds",remainingProvenances="remaining_provenances",maxLength="manufacturer_label_sn_max_length",retirementEnabled="retirement_enabled",ownershipChanged="ownership_changed"}
+    public var valid:Bool {schema=="mobile-carrier-kind-v1" && capability=="confirmed-existing-product-v4-condition-provenance" && UUID(uuidString:serverID) != nil && carrierKinds.count==3 && Set(carrierKinds)==Set(CarrierKind.allCases) && conditions.count==2 && conditions.contains(.sealed) && conditions.contains(.used) && remainingProvenances.count==3 && remainingProvenances.contains(.labelNominal) && remainingProvenances.contains(.userEstimate) && remainingProvenances.contains(.measuredNet) && maxLength==64 && !retirementEnabled && !ownershipChanged}
+    public static func usedWeightMatches(nominal:Double,remaining:Double,used:Double?)->Bool{guard nominal.isFinite,remaining.isFinite,let used=used,used.isFinite,nominal>=remaining,remaining>=0,used>=0 else{return false};return abs(used-(nominal-remaining))<=0.000001}
+    public static func densityValid(_ value:String?)->Bool{["manufacturer_value","user_approved_material_estimate","legacy_unknown"].contains(value ?? "")}
+}
 public struct EnrollmentOperation:Codable,Equatable {
     public let operationID:String
     public let serverID:String
@@ -89,45 +101,60 @@ public struct EnrollmentOperation:Codable,Equatable {
     public let carrierKind:CarrierKind?
     public let confirmedCarrierKind:Bool?
     public let location:String?
+    public var condition:IntakeCondition?=nil
+    public var remainingGrams:Double?=nil
+    public var remainingProvenance:RemainingProvenance?=nil
+    public var confirmedRemaining:Bool?=nil
+    public var expectedDensityProvenance:String?=nil
+    public var expectedDensityValue:Double?=nil
     enum CodingKeys:String,CodingKey {
-        case operationID="operation_id",serverID="server_id",productID="product_id",productRowIdentity="product_row_identity",expectedExistingSpoolIDs="expected_existing_spool_ids",confirmedNewPhysical="confirmed_new_physical",confirmedLabelNetGrams="confirmed_label_net_grams",articleNumber="article_number",manufacturerSerial="manufacturer_serial",manufacturerLabelSN="manufacturer_label_sn",carrierKind="carrier_kind",confirmedCarrierKind="confirmed_carrier_kind";case form,location
+        case operationID="operation_id",serverID="server_id",productID="product_id",productRowIdentity="product_row_identity",expectedExistingSpoolIDs="expected_existing_spool_ids",confirmedNewPhysical="confirmed_new_physical",confirmedLabelNetGrams="confirmed_label_net_grams",articleNumber="article_number",manufacturerSerial="manufacturer_serial",manufacturerLabelSN="manufacturer_label_sn",carrierKind="carrier_kind",confirmedCarrierKind="confirmed_carrier_kind";case form,location,condition;case remainingGrams="remaining_grams",remainingProvenance="remaining_provenance",confirmedRemaining="confirmed_remaining",expectedDensityProvenance="expected_density_provenance",expectedDensityValue="expected_density_value"
     }
     public static func validCode(_ code:String?)->Bool {
         guard let c=code else{return true}
         return c.range(of:#"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}$"#,options:.regularExpression) != nil &&
         c.range(of:#"^HL-[0-9]+$"#,options:[.regularExpression,.caseInsensitive]) == nil
     }
-    public static func make(product p:EnrollmentProduct,confirmed:Bool,labelNet:Double,form:EnrollmentForm,article:String?,serial:String?,location:String?,manufacturerLabelSN:String?=nil,carrierKind:CarrierKind?=nil)->EnrollmentOperation? {
+    public static func make(product p:EnrollmentProduct,confirmed:Bool,labelNet:Double,form:EnrollmentForm,article:String?,serial:String?,location:String?,manufacturerLabelSN:String?=nil,carrierKind:CarrierKind?=nil,condition:IntakeCondition?=nil,remainingGrams:Double?=nil,remainingProvenance:RemainingProvenance?=nil,confirmedRemaining:Bool?=nil)->EnrollmentOperation? {
         guard p.valid,p.eligible,confirmed,labelNet.isFinite,labelNet==p.product.netGrams,
               p.product.packageForm==nil || p.product.packageForm==form,
               validCode(article),validCode(serial),PrintedManufacturerLabelSN.valid(manufacturerLabelSN),CarrierKind.valid(carrierKind,confirmed:carrierKind?.confirmed,form:form),MobileEditOperation.validValue(location,field:.location) else{return nil}
         if let article=article {guard let known=p.product.articleNumber,article.caseInsensitiveCompare(known) == .orderedSame else{return nil}}
         if let serial=serial,let code=article ?? p.product.articleNumber,serial.caseInsensitiveCompare(code) == .orderedSame{return nil}
-        let op=EnrollmentOperation(operationID:UUID().uuidString.lowercased(),serverID:p.serverID,productID:p.productID,productRowIdentity:p.productRowIdentity,expectedExistingSpoolIDs:p.existingSpoolIDs,confirmedNewPhysical:true,confirmedLabelNetGrams:labelNet,form:form,articleNumber:article,manufacturerSerial:serial,manufacturerLabelSN:manufacturerLabelSN,carrierKind:carrierKind,confirmedCarrierKind:carrierKind?.confirmed,location:location)
+        var op=EnrollmentOperation(operationID:UUID().uuidString.lowercased(),serverID:p.serverID,productID:p.productID,productRowIdentity:p.productRowIdentity,expectedExistingSpoolIDs:p.existingSpoolIDs,confirmedNewPhysical:true,confirmedLabelNetGrams:labelNet,form:form,articleNumber:article,manufacturerSerial:serial,manufacturerLabelSN:manufacturerLabelSN,carrierKind:carrierKind,confirmedCarrierKind:carrierKind?.confirmed,location:location)
+        if let condition=condition{op.condition=condition;op.remainingGrams=remainingGrams;op.remainingProvenance=remainingProvenance;op.confirmedRemaining=confirmedRemaining;op.expectedDensityProvenance=p.densityProvenance;op.expectedDensityValue=p.densityValue}
         return op.valid ? op:nil
+    }
+    public var conditionValid:Bool {
+        guard let condition=condition else{return remainingGrams==nil && remainingProvenance==nil && confirmedRemaining==nil && expectedDensityProvenance==nil && expectedDensityValue==nil}
+        guard KnownUsedEnrollmentCapability.densityValid(expectedDensityProvenance),let density=expectedDensityValue,density.isFinite,(0.1...30).contains(density),carrierKind != nil,confirmedRemaining==true,let grams=remainingGrams,grams.isFinite,grams>=0,grams<=confirmedLabelNetGrams else{return false}
+        switch condition{case .sealed:return remainingProvenance == .labelNominal && grams==confirmedLabelNetGrams
+        case .used:return form == .spool && (remainingProvenance == .userEstimate || remainingProvenance == .measuredNet)
+        case .unknown:return false}
     }
     public var valid:Bool {
         UUID(uuidString:operationID) != nil && operationID==operationID.lowercased() && UUID(uuidString:serverID) != nil && productID>0 &&
         productRowIdentity.range(of:#"^[a-f0-9]{64}$"#,options:.regularExpression) != nil &&
         expectedExistingSpoolIDs.count<=10000 && expectedExistingSpoolIDs.allSatisfy{$0>0} && Set(expectedExistingSpoolIDs).count==expectedExistingSpoolIDs.count &&
-        confirmedNewPhysical && confirmedLabelNetGrams.isFinite && confirmedLabelNetGrams>0 &&
+        conditionValid && confirmedNewPhysical && confirmedLabelNetGrams.isFinite && confirmedLabelNetGrams>0 &&
         Self.validCode(articleNumber) && Self.validCode(manufacturerSerial) && PrintedManufacturerLabelSN.valid(manufacturerLabelSN) && CarrierKind.valid(carrierKind,confirmed:confirmedCarrierKind,form:form) && (manufacturerSerial == nil || manufacturerLabelSN == nil || manufacturerSerial!.caseInsensitiveCompare(manufacturerLabelSN!) != .orderedSame) && MobileEditOperation.validValue(location,field:.location)
     }
     public func encode(to encoder:Encoder)throws {
         var c=encoder.container(keyedBy:CodingKeys.self)
         try c.encode(operationID,forKey:.operationID);try c.encode(serverID,forKey:.serverID);try c.encode(productID,forKey:.productID);try c.encode(productRowIdentity,forKey:.productRowIdentity)
         try c.encode(expectedExistingSpoolIDs,forKey:.expectedExistingSpoolIDs);try c.encode(confirmedNewPhysical,forKey:.confirmedNewPhysical);try c.encode(confirmedLabelNetGrams,forKey:.confirmedLabelNetGrams);try c.encode(form,forKey:.form)
-        try c.encode(articleNumber,forKey:.articleNumber);try c.encode(manufacturerSerial,forKey:.manufacturerSerial);if let carrierKind{try c.encode(manufacturerLabelSN,forKey:.manufacturerLabelSN);try c.encode(carrierKind,forKey:.carrierKind);try c.encode(confirmedCarrierKind,forKey:.confirmedCarrierKind)}else{try c.encodeIfPresent(manufacturerLabelSN,forKey:.manufacturerLabelSN)};try c.encode(location,forKey:.location)
+        try c.encode(articleNumber,forKey:.articleNumber);try c.encode(manufacturerSerial,forKey:.manufacturerSerial);if let carrierKind{try c.encode(manufacturerLabelSN,forKey:.manufacturerLabelSN);try c.encode(carrierKind,forKey:.carrierKind);try c.encode(confirmedCarrierKind,forKey:.confirmedCarrierKind)}else{try c.encodeIfPresent(manufacturerLabelSN,forKey:.manufacturerLabelSN)};try c.encode(location,forKey:.location);try c.encodeIfPresent(condition,forKey:.condition);try c.encodeIfPresent(remainingGrams,forKey:.remainingGrams);try c.encodeIfPresent(remainingProvenance,forKey:.remainingProvenance);try c.encodeIfPresent(confirmedRemaining,forKey:.confirmedRemaining);try c.encodeIfPresent(expectedDensityProvenance,forKey:.expectedDensityProvenance);try c.encodeIfPresent(expectedDensityValue,forKey:.expectedDensityValue)
     }
     public func request(endpoint:ServerEndpoint)throws->URLRequest {
         guard valid else{throw APIError.invalidData}
-        let path=carrierKind != nil ? "/mobile/api/v1/enroll/v3":(manufacturerLabelSN == nil ? "/mobile/api/v1/enroll":"/mobile/api/v1/enroll/v2")
+        let path=condition != nil ? "/mobile/api/v1/enroll/v4":(carrierKind != nil ? "/mobile/api/v1/enroll/v3":(manufacturerLabelSN == nil ? "/mobile/api/v1/enroll":"/mobile/api/v1/enroll/v2"))
         var request=URLRequest(url:endpoint.url(path))
         request.httpMethod = "POST"
         request.setValue(endpoint.origin.absoluteString,forHTTPHeaderField:"Origin")
         request.setValue("application/json",forHTTPHeaderField:"Content-Type")
         request.setValue("application/json",forHTTPHeaderField:"Accept")
-        let encoder=JSONEncoder();encoder.outputFormatting=[.sortedKeys];request.httpBody=try encoder.encode(self)
+        let encoder=JSONEncoder();encoder.outputFormatting=[.sortedKeys];let data=try encoder.encode(self)
+        if condition != nil {guard var body=try JSONSerialization.jsonObject(with:data) as? [String:Any] else{throw APIError.invalidData};body.removeValue(forKey:"expected_density_provenance");body.removeValue(forKey:"expected_density_value");request.httpBody=try JSONSerialization.data(withJSONObject:body,options:[.sortedKeys])}else{request.httpBody=data}
         return request
     }
 }
@@ -149,7 +176,7 @@ public struct SpoolPrintedLabelSN:Decodable {
     public var valid:Bool {schema=="mobile-maker-label-sn-v1" && UUID(uuidString:serverID) != nil && spoolID>0 && rowIdentity.range(of:#"^[a-f0-9]{64}$"#,options:.regularExpression) != nil && PrintedManufacturerLabelSN.valid(manufacturerLabelSN) && manufacturerLabelSNProvenance==(manufacturerLabelSN == nil ? nil:"printed_label_repeatable")}
     public func matches(serverID:String,spoolID:Int,rowIdentity:String,raw:String)->Bool {valid && self.serverID==serverID && self.spoolID==spoolID && self.rowIdentity==rowIdentity && manufacturerLabelSN==raw && manufacturerLabelSNProvenance=="printed_label_repeatable"}
 }
-public struct EnrollmentReceipt:Decodable {
+public struct EnrollmentReceipt:Codable,Equatable {
     public let status:String
     public let operationID:String?
     public let serverID:String?
@@ -167,11 +194,16 @@ public struct EnrollmentReceipt:Decodable {
     public var carrierKind:CarrierKind?=nil
     public var carrierKindSource:String?=nil
     public var carrierKindRevision:String?=nil
-    enum CodingKeys:String,CodingKey {case status,form,replayed,reason;case manufacturerLabelSN="manufacturer_label_sn",manufacturerLabelSNProvenance="manufacturer_label_sn_provenance",carrierKind="carrier_kind",carrierKindSource="carrier_kind_source",carrierKindRevision="carrier_kind_revision",operationID="operation_id",serverID="server_id",productID="product_id",spoolID="spool_id",rowIdentity="row_identity",spoolReference="spool_reference",initialWeight="initial_weight",remainingWeight="remaining_weight"}
+    public var condition:IntakeCondition?=nil
+    public var densityProvenance:String?=nil
+    public var densityValue:Double?=nil
+    public var remainingProvenance:RemainingProvenance?=nil
+    public var automaticUsageProvenanceOK:Bool?=nil
+    enum CodingKeys:String,CodingKey {case status,form,replayed,reason,condition;case densityProvenance="density_provenance",densityValue="density_value",remainingProvenance="remaining_provenance",automaticUsageProvenanceOK="automatic_usage_provenance_ok";case manufacturerLabelSN="manufacturer_label_sn",manufacturerLabelSNProvenance="manufacturer_label_sn_provenance",carrierKind="carrier_kind",carrierKindSource="carrier_kind_source",carrierKindRevision="carrier_kind_revision",operationID="operation_id",serverID="server_id",productID="product_id",spoolID="spool_id",rowIdentity="row_identity",spoolReference="spool_reference",initialWeight="initial_weight",remainingWeight="remaining_weight"}
     public func matches(_ op:EnrollmentOperation)->Bool {
         guard status=="APPLIED",operationID==op.operationID,serverID==op.serverID,productID==op.productID,
               let sid=spoolID,sid>0,!op.expectedExistingSpoolIDs.contains(sid),let identity=rowIdentity,identity.range(of:#"^[a-f0-9]{64}$"#,options:.regularExpression) != nil,
-              form==op.form,initialWeight==op.confirmedLabelNetGrams,remainingWeight==op.confirmedLabelNetGrams,replayed != nil,manufacturerLabelSN==op.manufacturerLabelSN,manufacturerLabelSNProvenance==(op.manufacturerLabelSN == nil ? nil:"printed_label_repeatable"),carrierKind==op.carrierKind,carrierKindSource==op.carrierKind.flatMap(CarrierKind.source),carrierKindRevision==(op.carrierKind == nil ? nil:op.operationID) else{return false}
+              form==op.form,initialWeight==op.confirmedLabelNetGrams,remainingWeight==(op.remainingGrams ?? op.confirmedLabelNetGrams),condition==op.condition,densityProvenance==op.expectedDensityProvenance,densityValue==op.expectedDensityValue,remainingProvenance==op.remainingProvenance,automaticUsageProvenanceOK==(op.condition==nil ? nil:(op.expectedDensityProvenance=="manufacturer_value" && op.remainingProvenance != .userEstimate)),replayed != nil,manufacturerLabelSN==op.manufacturerLabelSN,manufacturerLabelSNProvenance==(op.manufacturerLabelSN == nil ? nil:"printed_label_repeatable"),carrierKind==op.carrierKind,carrierKindSource==op.carrierKind.flatMap(CarrierKind.source),carrierKindRevision==(op.carrierKind == nil ? nil:op.operationID) else{return false}
         return spoolReference=="HL-"+String(repeating:"0",count:max(0,6-String(sid).count))+String(sid)
     }
 }
@@ -183,6 +215,7 @@ public struct PendingEnrollment:Codable,Identifiable,Equatable {
     public var status:MobileQueueStatus
     public var message:String?
     public var kindSupersession:EnrollmentKindSupersession?=nil
+    public var matchedReceipt:EnrollmentReceipt?=nil
 }
 public struct EnrollmentDraftColor:Codable,Equatable,Identifiable {
     public var id:String{name+"|"+hex}
@@ -310,4 +343,15 @@ public extension EnrollmentDraft {
             }
         }
     }
+}
+
+
+/// Successful enrollment handoff retained locally, never a new write authorization.
+public struct EnrollmentContinuation:Codable,Equatable {
+    public let origin:String,serverID:String,rowIdentity:String,operationID:String
+    public let draftID:UUID
+    public let spoolID:Int
+    public init(origin:String,serverID:String,rowIdentity:String,operationID:String,draftID:UUID,spoolID:Int){self.origin=origin;self.serverID=serverID;self.rowIdentity=rowIdentity;self.operationID=operationID;self.draftID=draftID;self.spoolID=spoolID}
+    public var valid:Bool{!origin.isEmpty && UUID(uuidString:serverID) != nil && UUID(uuidString:operationID) != nil && spoolID>0 && rowIdentity.range(of:#"^[a-f0-9]{64}$"#,options:.regularExpression) != nil}
+    public func matches(origin:String,serverID:String?,rowIdentity:String?,spoolID:Int)->Bool{valid && self.origin==origin && self.serverID==serverID && self.rowIdentity==rowIdentity && self.spoolID==spoolID}
 }

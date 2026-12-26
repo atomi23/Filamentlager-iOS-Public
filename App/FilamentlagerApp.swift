@@ -21,14 +21,13 @@ import UIKit
     @Published var lastSync: Date?
     @Published private(set) var usageEstimate:UsageEstimate?
     @Published private(set) var verifiedEnrollmentResult:VerifiedEnrollmentResult?
-    private var deferredWizardEvidenceIDs:Set<UUID>=[]
-    func finishGuidedEvidence() async {
-        let ids=deferredWizardEvidenceIDs
-        deferredWizardEvidenceIDs.removeAll()
-        for id in ids {
-            // Only already confirmed evidence from this guided flow; scope and mutation gates remain in retry.
-            await retryLabelEvidence(id)
-        }
+    /// The explicitly finished role may send its own previously confirmed, never-attempted label evidence once.
+    /// A readback or unrelated sheet dismissal never calls this path; uncertain originals require explicit retry.
+    func finishGuidedEvidenceForCompletedRole(_ spoolID:Int) async {
+        guard let pin=savedEnrollmentContinuation(spoolID:spoolID),enrollmentContinuationReady(pin),
+              !busy,!mutationBusy,!dataMutationBusy else{return}
+        guard let job=GuidedIntakeRecoveryPolicy.firstEvidence(for:pin,jobs:onlineLabelEvidence) else{return}
+        await retryLabelEvidence(job.id,onlyUnattempted:true)
     }
     @Published private(set) var reviewState:InventoryReviewState?
     @Published private(set) var reviewStatus=""
@@ -523,7 +522,7 @@ import UIKit
         mobileStatus="Änderung sicher vorgemerkt. Sie wird mit exakt derselben Vorgangs-ID abgeglichen."
         if guidedOnly {
             if let job=queuedEdits.first(where:{$0.operation.spoolID==row.spoolID}){await retryGuidedLocation(job)}
-        }else if !busy {Task{await refresh()}}
+        }else if let job=queuedEdits.first(where:{$0.operation.spoolID==row.spoolID}){await retryMobileEdit(job)}
         return true
     }
     func discardEdit(_ job:MobileQueuedEdit) {
@@ -547,9 +546,14 @@ import UIKit
               let mobile=mobileRow(row.id),mobile.allows(.location),mobile.rowIdentity==job.operation.rowIdentity else{return}
         await replayEdits(ep:ep,serverID:sid,g:generation,epoch:lifecycle.epoch,onlyID:job.id)
     }
-    private func replayEdits(ep:ServerEndpoint,serverID:String,g:UUID,epoch:UUID,onlyID:String?=nil) async {
+    func retryMobileEdit(_ job:MobileQueuedEdit) async {
+        guard !busy,!mutationBusy,!dataMutationBusy,job.origin==origin,job.status != .conflict,job.requiresNoCarrier != true,
+              let ep=endpoint,let sid=verifiedServerID,sid==job.operation.serverID,queuedEdits.contains(where:{$0.id==job.id && $0.operation==job.operation && $0.status != .conflict}) else{mobileStatus="Vorgang bleibt gespeichert. Serverstand zuerst prüfen.";return}
+        await replayEdits(ep:ep,serverID:sid,g:generation,epoch:lifecycle.epoch,onlyID:job.id)
+    }
+    private func replayEdits(ep:ServerEndpoint,serverID:String,g:UUID,epoch:UUID,onlyID:String) async {
         guard lifecycle.accepts(epoch,cancelled:Task.isCancelled),storageReady,!mutationBusy,!dataMutationBusy,origin==ep.origin.absoluteString,generation==g else{return}
-        let jobs=offline.replayable(origin:origin,serverID:serverID).filter{!aliasPendingForRole($0.operation.spoolID) && (onlyID==nil || $0.id==onlyID) && ($0.requiresNoCarrier != true || onlyID==$0.id)}
+        let jobs=offline.replayable(origin:origin,serverID:serverID).filter{!aliasPendingForRole($0.operation.spoolID) && ($0.id==onlyID) && ($0.requiresNoCarrier != true || onlyID==$0.id)}
         guard !jobs.isEmpty else{return}
         dataMutationBusy=true
         defer{dataMutationBusy=false}
@@ -600,14 +604,16 @@ import UIKit
             return row
         }catch{guard auxReadCurrent(g:g,epoch:epoch),!InventoryReadLifecycle.isCancellation(error) else{return nil};mobileStatus="Produktdaten nicht online verfügbar: "+error.localizedDescription;return nil}
     }
-    func saveProduct(row:ProductRow,spoolID:Int,proposed:[String:ProductValue],confirmed:Bool) async {
+    func saveProduct(row:ProductRow,spoolID:Int,proposed:[String:ProductValue],confirmed:Bool) async->Bool {
         guard storageReady,let sid=verifiedServerID,sid==row.serverID,row.affectedSpoolIDs.contains(spoolID),!busy,!dataMutationBusy,!mutationBusy,onlineCarrierEdits.isEmpty,onlineRefillEdits.isEmpty,!queuedEdits.contains(where:{row.affectedSpoolIDs.contains($0.operation.spoolID)}),
               !(offline.productEdits ?? []).contains(where:{$0.operation.serverID==sid && $0.operation.productID==row.productID}),
-              let op=ProductEditOperation.make(row:row,proposed:proposed,confirmed:confirmed) else{mobileStatus="Produktzuordnung nicht aktuell oder nicht eindeutig.";return}
+              let op=ProductEditOperation.make(row:row,proposed:proposed,confirmed:confirmed) else{mobileStatus="Produktzuordnung nicht aktuell oder nicht eindeutig.";return false}
         let job=PendingProductEdit(origin:origin,operation:op,status:.uncertain,message:"Noch nicht bestätigt; dieselbe ID bleibt gespeichert.")
         var next=offline;next.productEdits=(next.productEdits ?? [])+[job]
-        guard persist(next) else{return}
+        guard persist(next) else{return false}
         await submitProduct(job)
+        guard origin==job.origin,verifiedServerID==sid,!onlineProductEdits.contains(where:{$0.id==job.id}),let actual=await loadProduct(row.productID,spoolID:spoolID),actual.serverID==sid,actual.fields==proposed else{return false}
+        return true
     }
     func retryProduct(_ job:PendingProductEdit) async {
         guard !busy,!mutationBusy,!dataMutationBusy,job.status == .uncertain else{return}
@@ -650,8 +656,8 @@ import UIKit
         guard confirmed,canReservePool,let state=carriers,let sid=verifiedServerID,let op=PoolOperation.makeReserve(state:state) else{mutationStatus="Vordruck-Bogen aktuell nicht freigegeben.";return}
         await enqueuePool(op,serverID:sid)
     }
-    func claimPool(hc:String,spoolID:Int,scan:URL,confirmed:Bool,manualBinding:ManualPoolClaimBinding?=nil) async {
-        guard confirmed,eligiblePoolSpool(spoolID),let sid=verifiedServerID,let ep=endpoint,let state=carriers,
+    func claimPool(hc:String,spoolID:Int,scan:URL,confirmed:Bool,physicalIntent:IntakePhysicalRoleIntent,manualBinding:ManualPoolClaimBinding?=nil) async {
+        guard physicalIntent == .existing,confirmed,eligiblePoolSpool(spoolID),let sid=verifiedServerID,let ep=endpoint,let state=carriers,
               let label=state.labelPool?.first(where:{$0.id==hc}),let row=state.rows?.first(where:{$0.id==spoolID}),
               let op=PoolOperation.makeClaim(state:state,carrier:label,row:row,endpoint:ep,scan:scan,confirmed:confirmed) else{mutationStatus="HC-QR oder Rolle nicht genau freigegeben. Keine Zuordnung.";return}
         if let manualBinding {
@@ -951,10 +957,34 @@ import UIKit
         if let facts=facts{draft.absorbLabel(facts)}
         return draft
     }
-    func saveEnrollmentDraft(_ draft:EnrollmentDraft)->Bool {
+    var savedEnrollmentContinuations:[EnrollmentContinuation] {
+        guard let sid=verifiedServerID else{return []}
+        return offline.continuations(origin:origin,serverID:sid)
+    }
+    func savedEnrollmentContinuation(spoolID:Int,draftID:UUID?=nil)->EnrollmentContinuation? {
+        let pins=savedEnrollmentContinuations.filter{$0.spoolID==spoolID && (draftID==nil || $0.draftID==draftID)}
+        return pins.count==1 ? pins.first:nil
+    }
+    func enrollmentContinuationReady(_ pin:EnrollmentContinuation)->Bool {
+        freshPhysical && savedEnrollmentContinuation(spoolID:pin.spoolID,draftID:pin.draftID)==pin && pin.matches(origin:origin,serverID:verifiedServerID,rowIdentity:mobileRow(pin.spoolID)?.rowIdentity,spoolID:pin.spoolID) && stock.filter{$0.id==pin.spoolID && $0.archived != true}.count==1
+    }
+    func finishEnrollmentContinuation(spoolID:Int){
+        guard let pin=savedEnrollmentContinuation(spoolID:spoolID),enrollmentContinuationReady(pin) else{return}
+        var next=offline;next.removeContinuation(pin);_ = persist(next)
+    }
+    private func captureEnrollmentContinuation(_ next:inout OfflineData,origin:String,serverID:String,rowIdentity:String?,operationID:String,draftID:UUID,spoolID:Int)->Bool{
+        guard let row=rowIdentity else{return false}
+        let pin=EnrollmentContinuation(origin:origin,serverID:serverID,rowIdentity:row,operationID:operationID,draftID:draftID,spoolID:spoolID)
+        return next.recordContinuation(pin)
+    }
+    func saveEnrollmentDraft(_ draft:EnrollmentDraft,replacing:Bool=false)->Bool {
         guard storageReady,draft.origin==origin,!origin.isEmpty,
               draft.serverID==nil || draft.serverID==baseline?.inventory.serverID else{return false}
-        var next=offline;var values=next.enrollmentDrafts ?? [:];values[origin]=draft;next.enrollmentDrafts=values
+        var next=offline;var values=next.enrollmentDrafts ?? [:]
+        if let prior=values[origin],prior.draftID != draft.draftID{
+            guard replacing,!onlineEnrollments.contains(where:{$0.draftID==prior.draftID}),!onlineV5Edits.contains(where:{$0.draftID==prior.draftID}),!onlineNewProductEdits.contains(where:{$0.draftID==prior.draftID}) else{mobileStatus="Ein anderer Entwurf ist bereits gespeichert. Erst ausdrücklich ersetzen oder fortsetzen.";return false}
+        }
+        values[origin]=draft;next.enrollmentDrafts=values
         if persist(next){mobileStatus="Lokaler Artikelentwurf gespeichert. Kein Servereintrag und keine automatische Übernahme.";return true};return false
     }
     func dropEnrollmentDraft(_ draft:EnrollmentDraft) {
@@ -1005,6 +1035,15 @@ import UIKit
         }catch{guard auxReadCurrent(g:g,epoch:epoch),!InventoryReadLifecycle.isCancellation(error) else{return []};mobileStatus="Keine eindeutige serverseitige Artikelzuordnung."}
         return []
     }
+    func loadKnownUsedEnrollmentProduct(_ id:Int) async->EnrollmentProduct? {
+        guard foreground,freshPhysical,let ep=endpoint,let sid=verifiedServerID else{return nil}
+        let g=generation,epoch=lifecycle.epoch
+        do{let cap=try await LANClient(ep).knownUsedEnrollmentCapability()
+            guard auxReadCurrent(g:g,epoch:epoch),cap.serverID==sid,verifiedServerID==sid else{return nil}
+            let value=try await LANClient(ep).knownUsedEnrollmentProduct(id)
+            guard auxReadCurrent(g:g,epoch:epoch),value.serverID==sid,verifiedServerID==sid else{return nil};return value
+        }catch{return nil}
+    }
     func loadEnrollmentProduct(_ id:Int) async->EnrollmentProduct? {
         guard let sid=verifiedServerID,!busy,!mutationBusy,!dataMutationBusy,let ep=endpoint else{return nil}
         let g=generation;let epoch=lifecycle.epoch
@@ -1033,8 +1072,8 @@ import UIKit
         let g=generation
         do{let result=try await LANClient(ep).labelEvidence(productID:pid,spoolID:spoolID);guard generation==g,origin==ep.origin.absoluteString,result.serverID==sid,verifiedServerID==sid else{return nil};return result}catch{return nil}
     }
-    func retryLabelEvidence(_ id:UUID) async {
-        guard !busy,!dataMutationBusy,!mutationBusy,storageReady,let job=onlineLabelEvidence.first(where:{$0.id==id && !$0.conflict}) else{return}
+    func retryLabelEvidence(_ id:UUID,onlyUnattempted:Bool=false) async {
+        guard !busy,!dataMutationBusy,!mutationBusy,storageReady,let job=onlineLabelEvidence.first(where:{$0.id==id && !$0.conflict && (!onlyUnattempted || $0.operation==nil)}) else{return}
         dataMutationBusy=true;defer{dataMutationBusy=false};await submitLabelEvidence(job.id)
     }
     private func submitLabelEvidence(_ id:UUID) async {
@@ -1067,8 +1106,8 @@ import UIKit
         do{let result=try await LANClient(ep).intakeV5Preflight(repeatableSN:PrintedManufacturerLabelSN.clean(printedLabelSN) != nil,carrierKind:carrierKind != nil);guard auxReadCurrent(g:g,epoch:epoch),result.serverID==sid else{return nil};return result}
         catch{guard auxReadCurrent(g:g,epoch:epoch),!InventoryReadLifecycle.isCancellation(error) else{return nil};mobileStatus="Aufnahme mit Restmengen-/Dichteherkunft auf diesem Server noch nicht freigegeben.";return nil}
     }
-    func saveV5(preflight:V5Preflight,draft:EnrollmentDraft,productConfirmed:Bool,physicalConfirmed:Bool,createVendor:Bool,deferEvidence:Bool=false) async {
-        guard newProductReady,onlineV5Edits.isEmpty,draft.origin==origin,verifiedServerID==preflight.serverID,
+    func saveV5(preflight:V5Preflight,draft:EnrollmentDraft,productConfirmed:Bool,physicalConfirmed:Bool,physicalIntent:IntakePhysicalRoleIntent,createVendor:Bool,deferEvidence:Bool=false) async {
+        guard PhysicalRoleIntakePolicy.permitsNew(intent:physicalIntent,physicalConfirmed:physicalConfirmed),newProductReady,onlineV5Edits.isEmpty,draft.origin==origin,verifiedServerID==preflight.serverID,
               let op=V5Operation.make(preflight:preflight,draft:draft,productConfirmed:productConfirmed,physicalConfirmed:physicalConfirmed,createVendor:createVendor) else{mobileStatus="Neue Rolle oder Herkunft der Angaben nicht vollständig bestätigt.";return}
         let job=PendingV5(origin:origin,draftID:draft.draftID,operation:op,status:.uncertain,message:"Aufnahme noch nicht bestätigt.")
         var next=offline;next.v5Edits=(next.v5Edits ?? [])+[job];var drafts=next.enrollmentDrafts ?? [:];drafts[origin]=draft;next.enrollmentDrafts=drafts
@@ -1088,7 +1127,20 @@ import UIKit
         dataMutationBusy=true;let g=generation
         defer{dataMutationBusy=false}
         do {
-            let receipt=try await LANClient(ep).enrollV5(job.operation)
+            let receipt:V5Receipt
+            if let matched=job.matchedReceipt{
+                guard matched.matches(job.operation) else{mobileStatus="Gespeicherter Aufnahmebeleg widerspricht dem Original. Kein erneuter Versand.";return}
+                receipt=matched
+            }else{
+                receipt=try await LANClient(ep).enrollV5(job.operation)
+                guard generation==g,origin==job.origin else{return}
+                if receipt.matches(job.operation){
+                    var received=offline
+                    guard let index=received.v5Edits?.firstIndex(where:{$0.id==job.id && $0.operation==job.operation && $0.status == .uncertain && $0.matchedReceipt==nil}) else{return}
+                    received.v5Edits?[index].matchedReceipt=receipt
+                    guard persist(received) else{return}
+                }
+            }
             guard generation==g else{return}
             if receipt.matches(job.operation),let id=receipt.spoolID {
                 await refresh(allowReplay:false)
@@ -1117,12 +1169,12 @@ import UIKit
                     }
                 }
                 guard generation==g,origin==job.origin,verifiedServerID==job.operation.serverID else{return}
-                var next=offline;next.v5Edits=(next.v5Edits ?? []).filter{$0.id != job.id}
+                var next=offline;guard captureEnrollmentContinuation(&next,origin:job.origin,serverID:job.operation.serverID,rowIdentity:receipt.rowIdentity,operationID:job.id,draftID:job.draftID,spoolID:id) else{mobileStatus="Aufnahmebeleg lokal nicht eindeutig. Originalvorgang bleibt offen.";return};next.v5Edits=(next.v5Edits ?? []).filter{$0.id != job.id}
                 if let pid=receipt.productID{captureEvidence(&next,draftID:job.draftID,serverID:job.operation.serverID,productID:pid,spoolID:id,rowIdentity:receipt.rowIdentity,host:job.origin)}
                 if next.enrollmentDrafts?[job.origin]?.draftID==job.draftID{next.enrollmentDrafts?.removeValue(forKey:job.origin)}
                 if persist(next){
                     if let evidenceJob=onlineLabelEvidence.first(where:{$0.spoolID==id && $0.serverID==job.operation.serverID && !$0.conflict}){
-                        if deferEvidence{deferredWizardEvidenceIDs.insert(evidenceJob.id)}else{await submitLabelEvidence(evidenceJob.id)}
+                        if !deferEvidence{await submitLabelEvidence(evidenceJob.id)}
                     }
                     guard generation==g,origin==job.origin,verifiedServerID==job.operation.serverID else{return}
                     verifiedEnrollmentResult=VerifiedEnrollmentResult(origin:job.origin,serverID:job.operation.serverID,draftID:job.draftID,spoolID:id)
@@ -1233,7 +1285,7 @@ import UIKit
         return slots?.rows?.contains(where:{$0.id==id && $0.packageForm==expectedForm})==true && baseline?.inventory.rows.contains(where:{$0.spoolID==id && $0.rowIdentity==receipt.rowIdentity})==true
     }
     func discardV5Conflict(_ job:PendingV5){
-        guard !dataMutationBusy,job.origin==origin,job.status == .conflict,job.kindSupersession==nil else{return}
+        guard !dataMutationBusy,job.origin==origin,job.status == .conflict,job.kindSupersession==nil,job.matchedReceipt==nil else{return}
         var next=offline;next.v5Edits=(next.v5Edits ?? []).filter{$0.id != job.id};_ = persist(next)
     }
     var onlineNewProductEdits:[PendingNewProduct] {(offline.newProductEdits ?? []).filter{$0.origin==origin}}
@@ -1248,8 +1300,8 @@ import UIKit
         do{let result=try await LANClient(ep).newProductPreflight();guard auxReadCurrent(g:g,epoch:epoch),result.serverID==sid else{return nil};return result}
         catch{guard auxReadCurrent(g:g,epoch:epoch),!InventoryReadLifecycle.isCancellation(error) else{return nil};mobileStatus="Neue Produktanlage auf diesem Server noch nicht freigegeben. Entwurf bleibt lokal.";return nil}
     }
-    func saveNewProduct(preflight:NewProductPreflight,draft:EnrollmentDraft,productConfirmed:Bool,physicalConfirmed:Bool,createVendor:Bool) async {
-        guard newProductReady,draft.origin==origin,verifiedServerID==preflight.serverID,
+    func saveNewProduct(preflight:NewProductPreflight,draft:EnrollmentDraft,productConfirmed:Bool,physicalConfirmed:Bool,physicalIntent:IntakePhysicalRoleIntent,createVendor:Bool) async {
+        guard PhysicalRoleIntakePolicy.permitsNew(intent:physicalIntent,physicalConfirmed:physicalConfirmed),newProductReady,draft.origin==origin,verifiedServerID==preflight.serverID,
               let op=NewProductOperation.make(preflight:preflight,draft:draft,productConfirmed:productConfirmed,physicalConfirmed:physicalConfirmed,createVendor:createVendor) else{mobileStatus="Neue Produktdaten oder physische Rolle nicht vollständig bestätigt.";return}
         let job=PendingNewProduct(origin:origin,draftID:draft.draftID,operation:op,status:.uncertain,message:"Neue Produktaufnahme noch nicht bestätigt.")
         var next=offline;next.newProductEdits=(next.newProductEdits ?? [])+[job]
@@ -1259,17 +1311,31 @@ import UIKit
     func retryNewProduct(_ job:PendingNewProduct) async {
         guard !busy,!mutationBusy,!dataMutationBusy,job.status == .uncertain else{return};await submitNewProduct(job)
     }
-    private func submitNewProduct(_ job:PendingNewProduct) async {
+    private func submitNewProduct(_ original:PendingNewProduct) async {
+        guard let job=onlineNewProductEdits.first(where:{$0.id==original.id && $0.operation==original.operation && $0.status == .uncertain}) else{return}
         guard foreground,job.origin==origin,verifiedServerID==job.operation.serverID,let ep=endpoint,!mutationBusy,!dataMutationBusy else{mobileStatus="Produktaufnahme bleibt offen: erst denselben Server bestätigen.";return}
         dataMutationBusy=true;let g=generation
         defer{dataMutationBusy=false}
         do {
-            let receipt=try await LANClient(ep).enrollNewProduct(job.operation)
+            let receipt:NewProductReceipt
+            if let matched=job.matchedReceipt{
+                guard matched.matches(job.operation) else{mobileStatus="Gespeicherter Aufnahmebeleg widerspricht dem Original. Kein erneuter Versand.";return}
+                receipt=matched
+            }else{
+                receipt=try await LANClient(ep).enrollNewProduct(job.operation)
+                guard generation==g,origin==job.origin else{return}
+                if receipt.matches(job.operation){
+                    var received=offline
+                    guard let index=received.newProductEdits?.firstIndex(where:{$0.id==job.id && $0.operation==job.operation && $0.status == .uncertain && $0.matchedReceipt==nil}) else{return}
+                    received.newProductEdits?[index].matchedReceipt=receipt
+                    guard persist(received) else{return}
+                }
+            }
             guard generation==g else{return}
             if receipt.matches(job.operation),let id=receipt.spoolID {
                 await refresh(allowReplay:false)
                 guard generation==g,origin==job.origin,verifiedServerID==job.operation.serverID,lastSync != nil,newProductReadback(receipt,operation:job.operation,id:id) else{mobileStatus="Produktaufnahme bestätigt, Readback noch nicht exakt. Original-ID bleibt offen.";return}
-                var next=offline;next.newProductEdits=(next.newProductEdits ?? []).filter{$0.id != job.id}
+                var next=offline;guard captureEnrollmentContinuation(&next,origin:job.origin,serverID:job.operation.serverID,rowIdentity:receipt.rowIdentity,operationID:job.id,draftID:job.draftID,spoolID:id) else{mobileStatus="Aufnahmebeleg lokal nicht eindeutig. Originalvorgang bleibt offen.";return};next.newProductEdits=(next.newProductEdits ?? []).filter{$0.id != job.id}
                 if let pid=receipt.productID{captureEvidence(&next,draftID:job.draftID,serverID:job.operation.serverID,productID:pid,spoolID:id,rowIdentity:receipt.rowIdentity,host:job.origin)}
                 if next.enrollmentDrafts?[job.origin]?.draftID==job.draftID{next.enrollmentDrafts?.removeValue(forKey:job.origin)}
                 if persist(next){if let evidenceJob=onlineLabelEvidence.first(where:{$0.spoolID==id && $0.serverID==job.operation.serverID && !$0.conflict}){await submitLabelEvidence(evidenceJob.id)};guard generation==g,origin==job.origin,verifiedServerID==job.operation.serverID else{return};verifiedEnrollmentResult=VerifiedEnrollmentResult(origin:job.origin,serverID:job.operation.serverID,draftID:job.draftID,spoolID:id);mobileStatus="Neues Produkt und neue Rolle exakt aufgenommen: "+(receipt.spoolReference ?? "#\(id)")}
@@ -1295,13 +1361,21 @@ import UIKit
         guard !dataMutationBusy,job.origin==origin,job.status == .conflict else{return}
         var next=offline;next.newProductEdits=(next.newProductEdits ?? []).filter{$0.id != job.id};_ = persist(next)
     }
-    func saveEnrollment(product:EnrollmentProduct,draft:EnrollmentDraft,confirmed:Bool,deferEvidence:Bool=false) async {
-        guard storageReady,!busy,!mutationBusy,!dataMutationBusy,draft.origin==origin,verifiedServerID==product.serverID,
+    func saveEnrollment(product:EnrollmentProduct,draft:EnrollmentDraft,confirmed:Bool,physicalIntent:IntakePhysicalRoleIntent,deferEvidence:Bool=false) async {
+        let isUsed=draft.condition == .used
+        guard !isUsed || (KnownUsedEnrollmentCapability.densityValid(product.densityProvenance) && IntakeDraftPolicy.remainingValid(draft) && draft.form == .spool) else{mobileStatus="Gebrauchte Rolle: aktuelle Produktfreigabe und Restgewicht erforderlich. Entwurf bleibt erhalten.";return}
+
+        guard PhysicalRoleIntakePolicy.permitsNew(intent:physicalIntent,physicalConfirmed:confirmed),storageReady,!busy,!mutationBusy,!dataMutationBusy,draft.origin==origin,verifiedServerID==product.serverID,
               onlineCarrierEdits.isEmpty,onlineRefillEdits.isEmpty,onlineProductEdits.isEmpty,onlineNewProductEdits.isEmpty,onlineV5Edits.isEmpty,
               !(offline.enrollmentEdits ?? []).contains(where:{$0.origin==origin && ($0.operation.productID==product.productID || $0.draftID==draft.draftID)}),
               let net=Double(draft.labelNet.replacingOccurrences(of:",",with:".")),let form=draft.form,
-              let op=EnrollmentOperation.make(product:product,confirmed:confirmed,labelNet:net,form:form,article:draft.code.isEmpty ? nil:draft.code,serial:draft.serial.isEmpty ? nil:draft.serial,location:draft.location.isEmpty ? nil:draft.location,manufacturerLabelSN:PrintedManufacturerLabelSN.clean(draft.printedLabelSN),carrierKind:draft.carrierKind) else{mobileStatus="Neue Rolle nicht eindeutig bestätigt. Produkt, Packungsart, Nettogewicht und bestehende Rollen prüfen.";return}
-        if op.carrierKind != nil {
+              let op=EnrollmentOperation.make(product:product,confirmed:confirmed,labelNet:net,form:form,article:draft.code.isEmpty ? nil:draft.code,serial:draft.serial.isEmpty ? nil:draft.serial,location:draft.location.isEmpty ? nil:draft.location,manufacturerLabelSN:PrintedManufacturerLabelSN.clean(draft.printedLabelSN),carrierKind:isUsed ? (draft.carrierKind ?? .unknown):draft.carrierKind,condition:isUsed ? .used:nil,remainingGrams:isUsed ? IntakeDraftPolicy.number(draft.remainingText):nil,remainingProvenance:isUsed ? draft.remainingProvenance:nil,confirmedRemaining:isUsed ? draft.confirmedRemaining:nil) else{mobileStatus="Neue Rolle nicht eindeutig bestätigt. Produkt, Packungsart, Nettogewicht und bestehende Rollen prüfen.";return}
+        if isUsed {
+            guard let ep=endpoint,foreground else{return};let g=generation;let sid=op.serverID;let host=origin
+            do{let cap=try await LANClient(ep).knownUsedEnrollmentCapability()
+                guard generation==g,origin==host,verifiedServerID==sid,foreground,!busy,!mutationBusy,!dataMutationBusy,onlineEnrollments.isEmpty,onlineV5Edits.isEmpty,onlineNewProductEdits.isEmpty,onlineCarrierEdits.isEmpty,onlineRefillEdits.isEmpty,onlineProductEdits.isEmpty,cap.serverID==sid else{mobileStatus="Server oder Vorgang hat sich geändert. Entwurf bleibt erhalten.";return}
+            }catch{mobileStatus="Gebrauchte Rollen sind auf diesem Server noch nicht freigegeben. Entwurf bleibt erhalten.";return}
+        }else if op.carrierKind != nil {
             guard let ep=endpoint,foreground else{return};let g=generation;let sid=op.serverID;let host=origin
             do{let cap=try await LANClient(ep).carrierKindCapability()
                 guard generation==g,origin==host,verifiedServerID==sid,foreground,!busy,!mutationBusy,!dataMutationBusy,onlineEnrollments.isEmpty,onlineV5Edits.isEmpty,onlineNewProductEdits.isEmpty,onlineCarrierEdits.isEmpty,onlineRefillEdits.isEmpty,onlineProductEdits.isEmpty,cap.serverID==sid else{mobileStatus="Server oder Vorgang hat sich geändert. Entwurf bleibt erhalten.";return}
@@ -1331,7 +1405,20 @@ import UIKit
         dataMutationBusy=true;let g=generation
         defer{dataMutationBusy=false}
         do{
-            let receipt=try await LANClient(ep).enroll(job.operation)
+            let receipt:EnrollmentReceipt
+            if let matched=job.matchedReceipt{
+                guard matched.matches(job.operation) else{mobileStatus="Gespeicherter Aufnahmebeleg widerspricht dem Original. Kein erneuter Versand.";return}
+                receipt=matched
+            }else{
+                receipt=try await LANClient(ep).enroll(job.operation)
+                guard generation==g,origin==job.origin else{return}
+                if receipt.matches(job.operation){
+                    var received=offline
+                    guard let index=received.enrollmentEdits?.firstIndex(where:{$0.id==job.id && $0.operation==job.operation && $0.status == .uncertain && $0.matchedReceipt==nil}) else{return}
+                    received.enrollmentEdits?[index].matchedReceipt=receipt
+                    guard persist(received) else{return}
+                }
+            }
             guard generation==g else{return}
             if receipt.matches(job.operation),let id=receipt.spoolID {
                 await refresh(allowReplay:false)
@@ -1339,6 +1426,11 @@ import UIKit
                 guard generation==g,origin==job.origin,verifiedServerID==job.operation.serverID,lastSync != nil,stock.contains(where:{$0.id==id && $0.filament?.id==job.operation.productID && $0.initialWeight==receipt.initialWeight && $0.remainingWeight==receipt.remainingWeight}),
                       slots?.rows?.contains(where:{$0.id==id && $0.packageForm==expectedForm})==true,
                       baseline?.inventory.rows.contains(where:{$0.spoolID==id && $0.rowIdentity==receipt.rowIdentity})==true else{mobileStatus="Neue Rolle serverseitig bestätigt, erneuter Bestandscheck noch uneindeutig; dieselbe ID bleibt offen.";return}
+                if job.operation.condition != nil {
+                    guard let native=stock.first(where:{$0.id==id}),let nominal=receipt.initialWeight,let rest=receipt.remainingWeight,
+                          KnownUsedEnrollmentCapability.usedWeightMatches(nominal:nominal,remaining:rest,used:native.usedWeight),native.filament?.density==receipt.densityValue,native.extra?.decodedRemainingProvenance==job.operation.remainingProvenance?.rawValue,
+                          native.extra?.decodedCondition==(job.operation.condition == .sealed ? "Neu":rest==0 ? "Leer":"Angebrochen") else{mobileStatus="Restgewicht oder Herkunft noch nicht exakt zurückgelesen. Originalvorgang bleibt offen.";return}
+                }
                 guard await verifyPrintedLabelSN(job.operation.manufacturerLabelSN,id:id,rowIdentity:receipt.rowIdentity,serverID:job.operation.serverID,host:job.origin,g:g) else{mobileStatus="Gedrucktes S/N noch nicht genau zurueckgelesen; derselbe Vorgang bleibt offen.";return}
                 if let kind=job.operation.carrierKind{
                     guard let identity=receipt.rowIdentity,let state=await enrollmentCarrierKindSnapshot(id:id,rowIdentity:identity,serverID:job.operation.serverID,host:job.origin,g:g) else{
@@ -1363,12 +1455,12 @@ import UIKit
                     }
                 }
                 guard generation==g,origin==job.origin,verifiedServerID==job.operation.serverID else{return}
-                var next=offline;next.enrollmentEdits=(next.enrollmentEdits ?? []).filter{$0.id != job.id}
+                var next=offline;guard captureEnrollmentContinuation(&next,origin:job.origin,serverID:job.operation.serverID,rowIdentity:receipt.rowIdentity,operationID:job.id,draftID:job.draftID,spoolID:id) else{mobileStatus="Aufnahmebeleg lokal nicht eindeutig. Originalvorgang bleibt offen.";return};next.enrollmentEdits=(next.enrollmentEdits ?? []).filter{$0.id != job.id}
                 captureEvidence(&next,draftID:job.draftID,serverID:job.operation.serverID,productID:job.operation.productID,spoolID:id,rowIdentity:receipt.rowIdentity,host:job.origin)
                 if next.enrollmentDrafts?[job.origin]?.draftID==job.draftID{next.enrollmentDrafts?.removeValue(forKey:job.origin)}
                 if persist(next){
                     if let evidenceJob=onlineLabelEvidence.first(where:{$0.spoolID==id && $0.serverID==job.operation.serverID && !$0.conflict}){
-                        if deferEvidence{deferredWizardEvidenceIDs.insert(evidenceJob.id)}else{await submitLabelEvidence(evidenceJob.id)}
+                        if !deferEvidence{await submitLabelEvidence(evidenceJob.id)}
                     }
                     guard generation==g,origin==job.origin,verifiedServerID==job.operation.serverID else{return}
                     verifiedEnrollmentResult=VerifiedEnrollmentResult(origin:job.origin,serverID:job.operation.serverID,draftID:job.draftID,spoolID:id)
@@ -1384,7 +1476,7 @@ import UIKit
         }catch{mobileStatus="Aufnahmeantwort ungeklärt – nur denselben Originalvorgang online erneut prüfen."}
     }
     func discardEnrollmentConflict(_ job:PendingEnrollment){
-        guard !dataMutationBusy,job.origin==origin,job.status == .conflict,job.kindSupersession==nil else{return}
+        guard !dataMutationBusy,job.origin==origin,job.status == .conflict,job.kindSupersession==nil,job.matchedReceipt==nil else{return}
         var next=offline;next.enrollmentEdits=(next.enrollmentEdits ?? []).filter{$0.id != job.id};_ = persist(next)
     }
 
@@ -1475,9 +1567,10 @@ import UIKit
                 jobs[index].status = .conflict;jobs[index].message=receipt.reason;next.reviewEdits=jobs;_ = persist(next);reviewStatus="Serverkonflikt. Rolle erneut prüfen.";return
             }
             if receipt.matches(job.operation) {
+                let projectionStarted=Date()
                 let state=try await LANClient(ep).inventoryReview()
                 guard generation==g,origin==job.origin,verifiedServerID==job.operation.serverID,state.serverID==job.operation.serverID else{return}
-                reviewState=state;reviewFetched=Date()
+                reviewState=state;reviewFetched=projectionStarted
                 guard receipt.readback(state,operation:job.operation) else{reviewStatus="Antwort offen – ursprünglichen Vorgang erneut prüfen.";return}
                 var next=offline;next.reviewEdits=(next.reviewEdits ?? []).filter{$0.id != job.id};if persist(next){reviewStatus="Bestehende Rolle bestätigt. Kein neuer Bestand angelegt."}
             }else{reviewStatus="Server hält den Vorgang. Gleiche Vorgangs-ID bleibt gespeichert."}
@@ -1547,12 +1640,18 @@ import UIKit
         servers.removeAll{$0 == v}; UserDefaults.standard.set(servers, forKey:"servers"); serverNames.removeValue(forKey:v); UserDefaults.standard.set(serverNames,forKey:"serverNames")
         if origin == v { if let first = servers.first { select(first) } else { usageEstimate=nil;verifiedEnrollmentResult=nil;generation = UUID();activeReadID=nil;deferredRead=false; origin = ""; reviewState=nil;reviewFetched=nil;bambuManual=nil;bambuManualFetched=nil;bambuManualServerID=nil;bambuManualProjectionChecked=false; UserDefaults.standard.set("",forKey:"server"); stock=[]; slots=nil; carriers=nil; scan=nil; raw=""; suggestions=[]; lastSync=nil; busy=false; cachedAt=nil;status="Kein Server eingerichtet" } }
     }
-    func refresh(allowReplay:Bool=true) async {
+    func userRefresh() async {
+        guard !busy,!mutationBusy,!dataMutationBusy else{status="Ein Vorgang läuft bereits. Danach erneut prüfen.";return}
+        await refresh(allowReplay:false)
+    }
+    func refresh(allowReplay:Bool=false) async {
         guard lifecycle.canRead,!Task.isCancelled,!busy,(!dataMutationBusy || !allowReplay),let ep=endpoint else{return}
         let g=generation;let host=origin;let epoch=lifecycle.epoch;let readID=UUID()
         activeReadID=readID;busy=true;usageEstimate=nil;reviewFetched=nil;bambuManualFetched=nil;status="Daten werden gelesen …";lastSync=nil
         defer{finishRead(g:g,id:readID)}
         let api=LANClient(ep)
+        let coreStarted=Date()
+        var coreCandidate:(stock:[Spool],slots:SlotState,carriers:CarrierState)?
         var readOK=false
         var mobile:MobileInventory?
         do {
@@ -1561,13 +1660,8 @@ import UIKit
             async let carrierState=api.carriers()
             let (newStock,newSlots,newCarriers)=try await (spools,slotState,carrierState)
             guard readCurrent(g:g,host:host,epoch:epoch,id:readID) else{return}
-            stock=newStock.filter{$0.archived != true};slots=newSlots;carriers=newCarriers
-            cachedAt=Date();readOK=true
-            if let date=cachedAt {
-                var next=offline
-                next.snapshots[host]=CachedInventory(stock:stock,slots:newSlots,carriers:newCarriers,fetchedAt:date)
-                _=persist(next)
-            }
+            coreCandidate=(newStock.filter{$0.archived != true},newSlots,newCarriers);readOK=true
+
         } catch {
             guard generation==g,origin==host,activeReadID==readID else{return}
             if !readCurrent(g:g,host:host,epoch:epoch,id:readID) || InventoryReadLifecycle.isCancellation(error){
@@ -1581,13 +1675,17 @@ import UIKit
             let estimate=try? await api.usageEstimate()
             guard readCurrent(g:g,host:host,epoch:epoch,id:readID) else{return};usageEstimate=estimate
             do {
+                let mobileStarted=Date()
                 let fresh=try await api.mobileState()
                 guard readCurrent(g:g,host:host,epoch:epoch,id:readID) else{return}
+                guard let core=coreCandidate else{return}
                 var next=offline
                 next.holdChangedServer(origin:host,serverID:fresh.serverID)
-                next.baselines[host]=CachedMobileBaseline(inventory:fresh,fetchedAt:Date())
-                if let old=next.snapshots[host]{next.snapshots[host]=CachedInventory(stock:old.stock,slots:old.slots,carriers:old.carriers,fetchedAt:old.fetchedAt,serverID:fresh.serverID)}
-                if persist(next){mobile=fresh;mobileStatus="Mobile Bearbeitung verbunden"}
+                next.baselines[host]=CachedMobileBaseline(inventory:fresh,fetchedAt:mobileStarted)
+                next.snapshots[host]=CachedInventory(stock:core.stock,slots:core.slots,carriers:core.carriers,fetchedAt:coreStarted,serverID:fresh.serverID)
+                if persist(next){stock=core.stock;slots=core.slots;carriers=core.carriers;cachedAt=coreStarted;mobile=fresh;mobileStatus="Mobile Bearbeitung verbunden"}
+                else{readOK=false;restoreVisibleCache();status="Lokaler Bestand konnte nicht sicher gespeichert werden."}
+
             } catch {
                 guard readCurrent(g:g,host:host,epoch:epoch,id:readID) else{return}
                 if InventoryReadLifecycle.isCancellation(error){markStale();return}
@@ -1596,26 +1694,28 @@ import UIKit
         }
         guard readCurrent(g:g,host:host,epoch:epoch,id:readID) else{return}
         if readOK,let mobile=mobile {
+            let projectionStarted=Date()
             async let reviewResult:InventoryReviewState?=try? api.inventoryReview()
             async let manualResult:BambuManualState?=try? api.bambuManualState()
             let (review,manual)=await (reviewResult,manualResult)
             guard readCurrent(g:g,host:host,epoch:epoch,id:readID) else{return}
-            if let review=review,review.serverID==mobile.serverID{reviewState=review;reviewFetched=Date()}
+            if let review=review,review.serverID==mobile.serverID{reviewState=review;reviewFetched=projectionStarted}
             else{reviewState=nil;reviewFetched=nil}
             bambuManualProjectionChecked=true
-            if let manual=manual{bambuManual=manual;bambuManualFetched=Date();bambuManualServerID=mobile.serverID}
+            if let manual=manual{bambuManual=manual;bambuManualFetched=projectionStarted;bambuManualServerID=mobile.serverID}
             else{bambuManual=nil;bambuManualFetched=nil;bambuManualServerID=nil}
+            let aliasStarted=Date()
             let capability=try? await api.aliasReplacementCapability()
             guard readCurrent(g:g,host:host,epoch:epoch,id:readID) else{return}
             if capability?.permits(expectedServerID:mobile.serverID)==true {
                 let v=try? await api.aliasProjection()
                 guard readCurrent(g:g,host:host,epoch:epoch,id:readID) else{return}
-                if let v=v,v.permits(mobile.serverID){aliasProjection=v;aliasFetched=Date();aliasOrigin=host;aliasCapability=capability}
+                if let v=v,v.permits(mobile.serverID){aliasProjection=v;aliasFetched=aliasStarted;aliasOrigin=host;aliasCapability=capability}
                 else{aliasProjection=nil;aliasFetched=nil;aliasOrigin=nil;aliasCapability=nil}
             }else{aliasProjection=nil;aliasFetched=nil;aliasOrigin=nil;aliasCapability=nil}
         }
         guard readCurrent(g:g,host:host,epoch:epoch,id:readID) else{return}
-        if readOK {lastSync=Date();status="Bestand synchronisiert"}
+        if readOK,mobile != nil {lastSync=coreStarted;status=Date().timeIntervalSince(coreStarted)<=45 ? "Bestand synchronisiert":"Bestand gelesen, Frische abgelaufen - erneut prüfen"}
         finishRead(g:g,id:readID)
         if readOK,verifiedServerID != nil,lifecycle.accepts(epoch,cancelled:Task.isCancelled){
             Task{await loadSpoolAppearance()}
@@ -1630,10 +1730,13 @@ import UIKit
                 _ = closePoolReadback(job,endpoint:ep,generation:g)
             }
         }
-        if allowReplay,let mobile=mobile,readOK,storageReady,!mutationBusy,lifecycle.accepts(epoch,cancelled:Task.isCancelled) {
-            await replayEdits(ep:ep,serverID:mobile.serverID,g:g,epoch:epoch)
-            if generation==g,lifecycle.accepts(epoch,cancelled:Task.isCancelled),let job=onlineLabelEvidence.first(where:{$0.serverID==mobile.serverID && !$0.conflict}){await retryLabelEvidence(job.id)}
+        // A previously persisted matching enrollment receipt needs only GET readback, including restart.
+        if readOK,!dataMutationBusy,!mutationBusy,verifiedServerID != nil,lifecycle.accepts(epoch,cancelled:Task.isCancelled) {
+            if let job=onlineEnrollments.first(where:{$0.status == .uncertain && $0.matchedReceipt?.matches($0.operation)==true && $0.kindSupersession==nil}){await submitEnrollment(job,deferEvidence:true)}
+            else if let job=onlineV5Edits.first(where:{$0.status == .uncertain && $0.matchedReceipt?.matches($0.operation)==true && $0.kindSupersession==nil}){await submitV5(job,deferEvidence:true)}
         }
+        // A refresh never sends pending mutations. Only an explicitly selected operation may retry.
+
     }
 
     func accept(_ s:String) {
@@ -1811,7 +1914,7 @@ struct MainView: View {
         )
     }
     private var assignmentSheetView:AnyView {
-        AnyView(AnyView(enrollmentSheetView).sheet(item:$assignmentInput,onDismiss:{Task{await model.finishGuidedEvidence()}}){input in NativeAssignmentWizard(model:model,nfc:nfc,input:input,onOpenPending:{assignmentInput=nil;selectedTab=3;menuStatusActive=true})})
+        AnyView(AnyView(enrollmentSheetView).sheet(item:$assignmentInput){input in NativeAssignmentWizard(model:model,nfc:nfc,input:input)})
     }
     private var rollInfoSheetView:AnyView {
         AnyView(AnyView(assignmentSheetView).sheet(isPresented:$rollInfo){NativeRollInfo(model:model,origin:model.origin)}.sheet(isPresented:$inventoryReview){NativeInventoryReview(model:model,origin:model.origin)})
@@ -1977,7 +2080,7 @@ struct MainView: View {
                 }
             }
             .searchable(text:$query)
-            .refreshable { await model.refresh() }
+            .refreshable { await model.userRefresh() }
             .navigationTitle("Bestand")
             .toolbar {
                 ToolbarItem(placement:.navigationBarTrailing){
@@ -2015,15 +2118,15 @@ struct MainView: View {
             Text("Offene Datenänderungen: \(model.queuedEdits.count)").font(.caption)
             if onlinePendingCount>0{Text("Offene Online-Vorgänge: \(onlinePendingCount)").font(.caption)}
             if !model.onlineReviewEdits.isEmpty{Button("Offenen Prüfvorgang öffnen"){inventoryReview=true}.buttonStyle(.borderless)}
-            Button("Jetzt synchronisieren") { Task { await model.refresh() } }
-                .disabled(model.busy || model.endpoint == nil)
+            Button("Jetzt synchronisieren") { Task { await model.userRefresh() } }
+                .disabled(model.busy || model.mutationBusy || model.dataMutationBusy || model.endpoint == nil)
         }
     }
 
     private var pendingDataSection:some View {
         Section("Vorgemerkte Datenänderungen (\(model.queuedEdits.count))"){
             ForEach(model.queuedEdits){job in pendingEditRow(job)}
-            Button("Jetzt abgleichen"){Task{await model.refresh()}}.disabled(model.busy || model.dataMutationBusy || model.mutationBusy)
+            Button("Bestand neu ablesen"){Task{await model.userRefresh()}}.disabled(model.busy || model.dataMutationBusy || model.mutationBusy)
         }
     }
     private func pendingEditRow(_ job:MobileQueuedEdit)->some View {
@@ -2034,6 +2137,9 @@ struct MainView: View {
             if let message=job.message{Text(message).font(.caption)}
             if job.requiresNoCarrier==true,job.status != .conflict {
                 Button("Denselben Regalvorgang prüfen"){Task{await model.refresh(allowReplay:false);await model.retryGuidedLocation(job)}}.buttonStyle(.bordered).disabled(model.busy || model.dataMutationBusy || model.mutationBusy)
+            }
+            if job.requiresNoCarrier != true,job.status != .conflict{
+                Button("Denselben Vorgang online prüfen"){Task{await model.userRefresh();await model.retryMobileEdit(job)}}.buttonStyle(.bordered).disabled(model.busy || model.dataMutationBusy || model.mutationBusy)
             }
             ForEach(job.operation.changes.keys.sorted(),id:\.self){field in
                 if let change=job.operation.changes[field]{
@@ -2255,7 +2361,7 @@ struct MainView: View {
             manualBambuPrinterSection
             carrierSection
             refillSection
-        }.navigationTitle("3D-Drucker & Träger").refreshable {await model.refresh()}
+        }.navigationTitle("3D-Drucker & Träger").refreshable {await model.userRefresh()}
     }
 
     private var printerSection: some View {
@@ -2280,7 +2386,7 @@ struct MainView: View {
 
     @ViewBuilder private func pendingOperationRows(_ pending: PendingSlot) -> some View {
         Text("Offener Vorgang: " + pending.operation.spoolRef + " · " + pending.operation.slot).font(.caption)
-        Button("Bestand neu ablesen") { Task { await model.refresh() } }
+        Button("Bestand neu ablesen") { Task { await model.userRefresh() } }
             .disabled(model.busy || model.mutationBusy)
         Button("Denselben Vorgang prüfen / wiederholen") { confirmRetry = true }
             .disabled(model.busy || model.mutationBusy || model.lastSync == nil)
@@ -2431,7 +2537,7 @@ struct MainView: View {
             nfc.cancel()
             model.select(server)
             resetScan()
-            Task { await model.refresh() }
+            Task { await model.userRefresh() }
         } label: {
             HStack {
                 VStack(alignment: .leading) {
@@ -2500,7 +2606,7 @@ struct MainView: View {
         if model.add(newServer) {
             resetScan()
             newServer = ""
-            Task { await model.refresh() }
+            Task { await model.userRefresh() }
         }
     }
 
@@ -2511,7 +2617,7 @@ struct MainView: View {
             manualPairing = ""
             pairingSheet = nil
             selectedTab = 0
-            Task { await model.refresh() }
+            Task { await model.userRefresh() }
         }
     }
 
@@ -2527,7 +2633,7 @@ struct MainView: View {
         Task {
             ocrStatus = "Foto wird lokal gelesen …"
             do {
-                guard let data = try await value.loadTransferable(type: Data.self) else { return }
+                guard let data = try await value.loadTransferable(type: Data.self) else {if model.origin==host,photo==value{ocrStatus="Foto konnte nicht geladen werden. Erneut auswählen."};return}
                 let result = try await LabelOCR.recognize(data)
                 guard model.origin == host, photo == value else { return }
                 labelText = result.text
@@ -2548,9 +2654,8 @@ struct MainView: View {
         cameraPoolProof=nil
         guard !cameraConfigOnly,let ep=model.endpoint,model.carriers?.poolAvailable==true,case .carrier(let ref)=ep.classify(raw),
               let row=model.carriers?.labelPool?.first(where:{$0.id==ref && $0.state=="reserved"}),let url=row.exactURL(ep),raw==url.absoluteString else{return}
-        var prior:Int?
-        if case .spool(let sid)?=model.scan,model.stock.contains(where:{$0.id==sid}){prior=sid}
-        cameraPoolProof=PoolClaimInput(origin:model.origin,hc:ref,scannedURL:url,preferredSpoolID:prior)
+        // A previous unrelated stock scan is not physical proof for a new free QR.
+        cameraPoolProof=PoolClaimInput(origin:model.origin,hc:ref,scannedURL:url,preferredSpoolID:nil,expectedServerID:model.verifiedServerID)
     }
     private func handleScanned(_ raw:String,deferPairing:Bool=false,configOnly:Bool=false) {
         if !deferPairing{cameraPoolProof=nil}
@@ -2674,7 +2779,7 @@ struct NativeSlotEditor:View {
         NavigationStack {VStack(alignment:.leading,spacing:16){
             Text(input.slot.display).font(.headline)
             if verified{Label(release ? "Kopf zentral freigegeben":"Rolle zentral zugeordnet",systemImage:"checkmark.circle.fill").font(.title2.bold()).foregroundStyle(.green);big("Fertig"){dismiss()}}
-            else if requested {Text("Serverbestätigung abwarten").font(.title2.bold());Text(model.mutationStatus).font(.caption);big("Serverstand prüfen"){Task{await model.refresh()}}.disabled(model.busy || saving);if model.pending != nil{Button("Denselben Vorgang prüfen"){Task{await model.retryPending()}}.buttonStyle(.bordered).disabled(saving)}}
+            else if requested {Text("Serverbestätigung abwarten").font(.title2.bold());Text(model.mutationStatus).font(.caption);big("Serverstand prüfen"){Task{await model.userRefresh()}}.disabled(model.busy || saving);if model.pending != nil{Button("Denselben Vorgang prüfen"){Task{await model.retryPending()}}.buttonStyle(.bordered).disabled(saving)}}
             else if let id=choice,let row=choices.first(where:{$0.id==id}) {confirmation(id,row)}
             else{choosePage}
             if saving{ProgressView()}

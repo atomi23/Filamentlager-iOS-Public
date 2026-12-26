@@ -137,6 +137,7 @@ private func designHex(_ color:Color)->String? {
     @State private var style:SpoolBodyStyle
     @State private var spokes:Int
     @State private var note=""
+    @State private var saving=false
     init(model:Lager,input:DesignEditorInput){
         self.model=model;self.input=input
         let p=input.original
@@ -170,19 +171,19 @@ private func designHex(_ color:Color)->String? {
                     }
                 }
                 Section {
-                    Button("Spulendesign zentral speichern"){save()}.disabled(!draft.valid || !model.spoolAppearanceReady)
+                    Button("Spulendesign zentral speichern"){save()}.disabled(saving || !draft.valid || !model.spoolAppearanceReady)
                     if !note.isEmpty{Text(note).font(.caption).foregroundStyle(.orange)}
                     Text(model.appearanceDisplayStatus).font(.caption)
                     DesignPendingStatus(model:model)
                 }
             }.navigationTitle(input.original==nil ? "Neues Spulendesign":"Spulendesign bearbeiten")
-                .toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){dismiss()}.disabled(model.appearanceMutationBusy)}}
-        }.interactiveDismissDisabled(model.appearanceMutationBusy)
+                .toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){dismiss()}.disabled(saving || model.appearanceMutationBusy)}}
+        }.interactiveDismissDisabled(saving || model.appearanceMutationBusy)
     }
     private func save(){
-        guard let state=model.spoolAppearance,state.revision==input.revision else{note="Der zentrale Designstand hat sich geändert. Bitte neu laden und bewusst erneut auswählen.";return}
+        guard !saving,let state=model.spoolAppearance,state.revision==input.revision else{note="Der zentrale Designstand hat sich geändert. Bitte neu laden und bewusst erneut auswählen.";return}
         guard let op=SpoolDesignOperation.make(state:state,action:.upsertProfile,profile:draft) else{return}
-        Task{await model.saveSpoolAppearance(op);if model.appearancePending==nil,model.spoolAppearance?.matches(op)==true{dismiss()}}
+        saving=true;Task{await model.saveSpoolAppearance(op);saving=false;if model.appearancePending==nil,model.spoolAppearance?.matches(op)==true{dismiss()}}
     }
 }
 @MainActor struct NativeSpoolDesignChoice:View {
@@ -195,6 +196,7 @@ private func designHex(_ color:Color)->String? {
     @State private var initialRevision:Int?
     @State private var initialTarget:SpoolDesignTarget?
     @State private var choiceNote=""
+    @State private var saving=false
     private var spool:Spool?{guard model.origin==origin,expectedServerID==nil || model.verifiedServerID==expectedServerID else{return nil};return model.stock.first(where:{$0.id==spoolID && $0.archived != true})}
     private var available:[SpoolDesignProfile]{model.spoolAppearance?.profiles.compactMap{model.spoolAppearance?.liveProfile($0.profileID)} ?? []}
     private func name(_ p:SpoolDesignProfile,state:SpoolDesignState)->String{(state.vendors.first(where:{$0.vendorID==p.vendorID && $0.vendorIdentity==p.vendorIdentity})?.name ?? "")+" · "+p.name}
@@ -219,16 +221,16 @@ private func designHex(_ color:Color)->String? {
                             Button("Design für diese Rolle / diesen Träger speichern"){
                                 guard initialRevision==state.revision,initialTarget==target else{choiceNote="Design oder physische Rolle wurde inzwischen geändert. Stand neu prüfen und bewusst erneut auswählen.";return}
                                 if let op=SpoolDesignOperation.make(state:state,action:.setOverride,profileID:selected.isEmpty ? nil:selected,target:target){
-                                    Task{await model.saveSpoolAppearance(op);if model.appearancePending==nil,model.spoolAppearance?.matches(op)==true{dismiss()}}
+                                    guard !saving else{return};saving=true;Task{await model.saveSpoolAppearance(op);saving=false;if model.appearancePending==nil,model.spoolAppearance?.matches(op)==true{dismiss()}}
                                 }
-                            }.disabled(!model.spoolAppearanceReady || (!selected.isEmpty && state.liveProfile(selected)==nil))
+                            }.disabled(saving || !model.spoolAppearanceReady || (!selected.isEmpty && state.liveProfile(selected)==nil))
                         }
                     }else{Text("Zentraler Zielträger oder Serverstand fehlt. Lokale Darstellung bleibt verfügbar.").font(.caption)}
                 }else{Text("Rolle nicht mehr eindeutig.")}
                 Section("Status"){Text(model.appearanceDisplayStatus).font(.caption);if !choiceNote.isEmpty{Text(choiceNote).font(.caption).foregroundStyle(.orange)};DesignPendingStatus(model:model);Button("Zentralen Stand prüfen und Auswahl aktualisieren"){Task{await model.loadSpoolAppearance(force:true);initialized=false;choiceNote="";initializeChoice()}}}
             }.navigationTitle("Spulendesign")
-                .toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){dismiss()}.disabled(model.appearanceMutationBusy)}}
-        }.task{await model.loadSpoolAppearance(force:true);initializeChoice()}.onChange(of:model.spoolAppearance?.revision){_ in if !initialized{initializeChoice()}}.interactiveDismissDisabled(model.appearanceMutationBusy)
+                .toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){dismiss()}.disabled(saving || model.appearanceMutationBusy)}}
+        }.task{await model.loadSpoolAppearance(force:true);initializeChoice()}.onChange(of:model.spoolAppearance?.revision){_ in if !initialized{initializeChoice()}}.interactiveDismissDisabled(saving || model.appearanceMutationBusy)
     }
     private func initializeChoice(){
         guard !initialized,let s=spool,let state=model.spoolAppearance,let target=model.spoolDesignTarget(s) else{return}

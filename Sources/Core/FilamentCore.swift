@@ -843,6 +843,14 @@ extension LANClient {
         guard spoolID>0 else{throw APIError.invalidData}
         let value=try await get("/mobile/api/v1/spool/\(spoolID)/label-sn",as:SpoolPrintedLabelSN.self);guard value.valid,value.spoolID==spoolID else{throw APIError.invalidData};return value
     }
+    public func knownUsedEnrollmentCapability() async throws->KnownUsedEnrollmentCapability {
+        let cap=try await get("/mobile/api/v1/enroll/v4",as:KnownUsedEnrollmentCapability.self);guard cap.valid else{throw APIError.invalidData};return cap
+    }
+    public func knownUsedEnrollmentProduct(_ id:Int) async throws->EnrollmentProduct {
+        guard id>0 else{throw APIError.invalidData}
+        let p=try await get("/mobile/api/v1/enroll/v4/product/\(id)",as:EnrollmentProduct.self)
+        guard p.valid,p.productID==id,KnownUsedEnrollmentCapability.densityValid(p.densityProvenance),let density=p.densityValue,density.isFinite,(0.1...30).contains(density) else{throw APIError.invalidData};return p
+    }
     public func enrollmentProduct(_ id:Int) async throws->EnrollmentProduct {
         guard id>0 else{throw APIError.invalidData}
         let product=try await get("/mobile/api/v1/enroll/product/\(id)",as:EnrollmentProduct.self)
