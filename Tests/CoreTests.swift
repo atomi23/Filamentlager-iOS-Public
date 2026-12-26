@@ -2162,3 +2162,44 @@ extension CoreTests {
         XCTAssertNil(CatalogLookupAttemptKey.make(draft:draft,origin:"https://other.example.test",serverID:nil))
     }
 }
+
+
+// Entirely intercepted requests; no actual LAN traffic or shared mutable test handler.
+private final class VisualOriginProtocol: URLProtocol {
+    override class func canInit(with request:URLRequest)->Bool {true}
+    override class func canonicalRequest(for request:URLRequest)->URLRequest {request}
+    override func startLoading() {
+        guard let url=request.url,let client else{return}
+        let origin="https://visual.example.lan:8443"
+        let base="/mobile/api/v1/product/visual-color"
+        let detail="/mobile/api/v1/product/77/visual-color/901"
+        let scoped=url.path==base || url.path==detail
+        let exact=request.httpMethod=="GET" && request.value(forHTTPHeaderField:"Accept")=="application/json" && request.httpBody==nil && request.value(forHTTPHeaderField:"Origin")==origin
+        let status:Int; let body:String
+        if scoped && exact && url.host=="visual.example.lan" && url.port==8443 {
+            status=200
+            if url.path==base {body = #"{"schema":"mobile-filament-visual-color-v1","server_id":"11111111-2222-4333-8444-555555555555","enabled":false,"fixture_only":true,"visual_only":true,"palette_max":6,"native_color_changed":false}"#}
+            else {body = #"{"schema":"mobile-filament-visual-color-v1","server_id":"11111111-2222-4333-8444-555555555555","product_id":77,"spool_id":901,"product_identity":"x","spool_row_identity":"y","binding_identity":null,"eligible":false,"reason":"FIXTURE","native_color_hex":null,"native_multi_color_hexes":null,"expected_native_color_hex":null,"expected_native_multi_color_hexes":null,"visual":null,"provenance":null,"expected_visual_revision":null,"snapshot_token":null,"visual_only":true,"native_color_changed":false,"fixture_only":true}"#}
+        } else if url.path=="/api/v1/spool" && request.value(forHTTPHeaderField:"Origin")==nil { status=200;body="[]" }
+        else {status=403;body=#"{"status":"FORBIDDEN"}"#}
+        client.urlProtocol(self,didReceive:HTTPURLResponse(url:url,statusCode:status,httpVersion:"HTTP/1.1",headerFields:["Content-Type":"application/json"])!,cacheStoragePolicy:.notAllowed)
+        client.urlProtocol(self,didLoad:Data(body.utf8));client.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
+extension CoreTests {
+    func testB31VisualReadsSendExactScopedOriginAndRejectWrongOrigin() async throws {
+        let origin="https://visual.example.lan:8443",ep=try XCTUnwrap(ServerEndpoint(origin)),api=LANClient(ep,protocolClasses:[VisualOriginProtocol.self])
+        let cap=try await api.visualColorCapability();XCTAssertTrue(cap.fixtureOnly);XCTAssertFalse(cap.permits(serverID:cap.serverID))
+        let detail=try await api.visualColorOverlay(productID:77,spoolID:901);XCTAssertEqual(detail.spoolID,901);XCTAssertFalse(detail.eligibleValid)
+        let stock=try await api.stock();XCTAssertTrue(stock.isEmpty)
+        let config=URLSessionConfiguration.ephemeral;config.protocolClasses=[VisualOriginProtocol.self]
+        let session=URLSession(configuration:config);defer{session.invalidateAndCancel()}
+        var bad=URLRequest(url:ep.url("/mobile/api/v1/product/visual-color"));bad.httpMethod="GET";bad.setValue("application/json",forHTTPHeaderField:"Accept")
+        let missing=try await session.data(for:bad);XCTAssertEqual((missing.1 as? HTTPURLResponse)?.statusCode,403)
+        bad.setValue("https://other.example.lan:8443",forHTTPHeaderField:"Origin")
+        let wrong=try await session.data(for:bad);XCTAssertEqual((wrong.1 as? HTTPURLResponse)?.statusCode,403)
+        do { _ = try await api.visualColorOverlay(productID:0,spoolID:901); XCTFail("invalid ID accepted") } catch let error as APIError { XCTAssertEqual(error.localizedDescription,APIError.invalidData.localizedDescription) }
+    }
+}

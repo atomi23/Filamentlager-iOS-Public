@@ -23,3 +23,11 @@ assert 'store(.uncertain,receipt:receipt)' in submit and 'receipt.readback(after
 assert 'let cap=try await api.visualColorCapability()' in submit and 'cap.permits(serverID:op.serverID)' in submit
 assert 'visualColorEdits' in (r/'Sources/Core/OfflineStore.swift').read_text(encoding='utf-8')
 print('B31 exact one POST and matched readback-only recovery source gate PASS')
+
+# Merged mobile router requires exact Origin for these scoped GETs; leave old reads unchanged.
+assert 'as:VisualColorCapability.self,requiresOrigin:true' in f
+assert 'as:VisualColorSnapshot.self,requiresOrigin:true' in f
+assert 'requiresOrigin:Bool=false' in f and 'if requiresOrigin {r.setValue(endpoint.origin.absoluteString,forHTTPHeaderField:"Origin")}' in f
+assert f.count('requiresOrigin:true')==2
+assert 'testB31VisualReadsSendExactScopedOriginAndRejectWrongOrigin' in (r/'Tests/CoreTests.swift').read_text(encoding='utf-8')
+print('B31 exact scoped Origin, unchanged legacy GET transport PASS')

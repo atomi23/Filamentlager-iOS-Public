@@ -647,9 +647,12 @@ final class NoRedirectDelegate:NSObject,URLSessionTaskDelegate {
 public final class LANClient {
     public let endpoint:ServerEndpoint
     private let session:URLSession
-    public init(_ endpoint:ServerEndpoint) {
+    public convenience init(_ endpoint:ServerEndpoint) {self.init(endpoint,protocolClasses:nil)}
+    // Internal URLProtocol injection keeps all production transport defaults and redirect protection.
+    init(_ endpoint:ServerEndpoint,protocolClasses:[AnyClass]?) {
         self.endpoint=endpoint
         let config=URLSessionConfiguration.ephemeral
+        if let protocolClasses {config.protocolClasses=protocolClasses}
         config.timeoutIntervalForRequest=20;config.timeoutIntervalForResource=45
         config.httpShouldSetCookies=false;config.httpCookieAcceptPolicy = .never
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -662,9 +665,10 @@ public final class LANClient {
         try WorkflowFailure.validateUnavailable(status: http.statusCode, data: data, operation: operation, server: server)
     }
 
-    private func get<T:Decodable>(_ path:String,as type:T.Type) async throws ->T{
+    private func get<T:Decodable>(_ path:String,as type:T.Type,requiresOrigin:Bool=false) async throws ->T{
         let url=endpoint.url(path)
         var r=URLRequest(url:url);r.httpMethod = "GET";r.setValue("application/json",forHTTPHeaderField:"Accept")
+        if requiresOrigin {r.setValue(endpoint.origin.absoluteString,forHTTPHeaderField:"Origin")}
         let (data,response)=try await session.data(for:r)
         try checkAvailability(response, data)
         guard let http=response as? HTTPURLResponse,http.statusCode==200,
@@ -1226,10 +1230,10 @@ public extension LANClient {
 }
 
 public extension LANClient {
-    func visualColorCapability() async throws->VisualColorCapability {try await get("/mobile/api/v1/product/visual-color",as:VisualColorCapability.self)}
+    func visualColorCapability() async throws->VisualColorCapability {try await get("/mobile/api/v1/product/visual-color",as:VisualColorCapability.self,requiresOrigin:true)}
     func visualColorOverlay(productID:Int,spoolID:Int) async throws->VisualColorSnapshot {
         guard productID>0,spoolID>0 else{throw APIError.invalidData}
-        let result=try await get("/mobile/api/v1/product/\(productID)/visual-color/\(spoolID)",as:VisualColorSnapshot.self)
+        let result=try await get("/mobile/api/v1/product/\(productID)/visual-color/\(spoolID)",as:VisualColorSnapshot.self,requiresOrigin:true)
         guard result.productID==productID,result.spoolID==spoolID else{throw APIError.invalidData};return result
     }
     func saveVisualColorOverlay(_ op:VisualColorOperation,capability:VisualColorCapability) async throws->VisualColorReceipt {
