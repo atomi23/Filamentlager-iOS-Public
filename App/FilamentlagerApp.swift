@@ -2828,7 +2828,8 @@ struct MainView: View {
                 model.suggestions = []
                 ocrStatus = "Erkannt - Angaben bitte prüfen"
                 if model.endpoint != nil && assignmentInput==nil {
-                    assignmentInput=AssignmentInput(origin:host,intent:.newRoll,intake:IntakeWizardInput(origin:host,draft:model.makeEnrollmentDraft(facts:result.facts),photoAlreadyCaptured:true))
+                    let draft=model.makeEnrollmentDraft(facts:result.facts)
+                    assignmentInput=AssignmentInput(origin:host,intent:.newRoll,intake:IntakeWizardInput(origin:host,draft:draft,photoAlreadyCaptured:true,localLabelCapture:LocalLabelCapture.make(text:result.text,draft:draft,origin:host,serverID:model.verifiedServerID)))
                 }
             } catch {
                 guard model.origin == host, photo == value else { return }
