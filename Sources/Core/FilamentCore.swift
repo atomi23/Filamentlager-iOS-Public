@@ -774,10 +774,10 @@ extension LANClient {
     public func carrierKindCapability() async throws->CarrierKindCapability {
         let cap=try await get("/mobile/api/v1/enroll/v3",as:CarrierKindCapability.self);guard cap.valid else{throw APIError.invalidData};return cap
     }
-    public func carrierKind(spoolID:Int) async throws->CarrierKindSnapshot {
+    public func carrierKind(spoolID:Int,original:Bool=false) async throws->CarrierKindSnapshot {
         guard spoolID>0 else{throw APIError.invalidData}
-        let result=try await get("/mobile/api/v1/spool/\(spoolID)/carrier-kind",as:CarrierKindSnapshot.self)
-        guard result.valid,result.spoolID==spoolID else{throw APIError.invalidData};return result
+        let result=try await get("/mobile/api/v1/spool/\(spoolID)/"+(original ? "carrier-kind-original":"carrier-kind"),as:CarrierKindSnapshot.self)
+        guard result.valid,result.isOriginalScope==original,result.spoolID==spoolID else{throw APIError.invalidData};return result
     }
     public func editCarrierKind(_ op:CarrierKindOperation) async throws->CarrierKindReceipt {
         let request=try op.request(endpoint:endpoint)

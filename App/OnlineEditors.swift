@@ -72,6 +72,9 @@ struct CarrierSetupInput:Identifiable {
     let id=UUID()
     let origin:String
     let spoolID:Int
+    var expectedCarrierID:String?=nil
+    var expectedEpoch:Int?=nil
+    var expectedServerID:String?=nil
 }
 struct NativeCarrierSetup:View {
     @ObservedObject var model:Lager

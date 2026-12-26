@@ -188,13 +188,14 @@ private func designHex(_ color:Color)->String? {
 @MainActor struct NativeSpoolDesignChoice:View {
     @ObservedObject var model:Lager
     let origin:String,spoolID:Int
+    var expectedServerID:String?=nil
     @Environment(\.dismiss) private var dismiss
     @State private var selected=""
     @State private var initialized=false
     @State private var initialRevision:Int?
     @State private var initialTarget:SpoolDesignTarget?
     @State private var choiceNote=""
-    private var spool:Spool?{guard model.origin==origin else{return nil};return model.stock.first(where:{$0.id==spoolID && $0.archived != true})}
+    private var spool:Spool?{guard model.origin==origin,expectedServerID==nil || model.verifiedServerID==expectedServerID else{return nil};return model.stock.first(where:{$0.id==spoolID && $0.archived != true})}
     private var available:[SpoolDesignProfile]{model.spoolAppearance?.profiles.compactMap{model.spoolAppearance?.liveProfile($0.profileID)} ?? []}
     private func name(_ p:SpoolDesignProfile,state:SpoolDesignState)->String{(state.vendors.first(where:{$0.vendorID==p.vendorID && $0.vendorIdentity==p.vendorIdentity})?.name ?? "")+" · "+p.name}
     var body:some View {

@@ -8,6 +8,21 @@ public struct ExistingBoundLabel:Equatable {
     public let active:Bool
     public let canonicalURL:String
 }
+/// Immutable local proof of the specific manual lookup, not evidence that the label was camera scanned.
+public struct ManualPoolClaimBinding:Equatable {
+    public let serverID:String,carrierID:String,rowIdentity:String,batchID:String,canonicalURL:URL
+    public let spoolID:Int,ordinal:Int
+    public static func make(serverID:String,spoolID:Int,rowIdentity:String,raw:String,endpoint:ServerEndpoint,state:CarrierState)->ManualPoolClaimBinding? {
+        guard UUID(uuidString:serverID) != nil,spoolID>0,rowIdentity.range(of:#"^[a-f0-9]{64}$"#,options:.regularExpression) != nil,
+              let url=PlacementPolicy.manualReservedLabel(raw,endpoint:endpoint,state:state),case .carrier(let ref)=endpoint.classify(url.absoluteString),
+              let row=state.labelPool?.first(where:{$0.id==ref}) else{return nil}
+        return ManualPoolClaimBinding(serverID:serverID,carrierID:ref,rowIdentity:rowIdentity,batchID:row.batchID,canonicalURL:url,spoolID:spoolID,ordinal:row.ordinal)
+    }
+    public func matches(serverID:String?,spoolID:Int,rowIdentity:String?,endpoint:ServerEndpoint,state:CarrierState)->Bool {
+        guard self.serverID==serverID,self.spoolID==spoolID,self.rowIdentity==rowIdentity else{return false}
+        return Self.make(serverID:self.serverID,spoolID:spoolID,rowIdentity:self.rowIdentity,raw:carrierID,endpoint:endpoint,state:state)==self
+    }
+}
 /// Guided assignment only projects existing identities and the same exact legacy SlotOperation gates.
 public enum PlacementPolicy {
     public static func resolvedSpool(_ scan:ScanValue,stock:[Spool],carriers:CarrierState?)->Int? {
@@ -27,6 +42,16 @@ public enum PlacementPolicy {
         guard carriers.count==1,let carrier=carriers.first,carrier.currentFillID==id,carrier.epoch>0,carrier.active==active,
               rows.count==1,let row=rows.first,!row.archived,row.carrierID==ref,row.carrierActive==active else{return nil}
         return ExistingBoundLabel(carrierID:ref,spoolID:id,epoch:carrier.epoch,active:active,canonicalURL:canonical.absoluteString)
+    }
+    /// Typed lookup may identify only one exact, still-free server reservation; it is not camera evidence.
+    public static func manualReservedLabel(_ raw:String,endpoint:ServerEndpoint,state:CarrierState)->URL? {
+        let v=raw.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard state.poolAvailable,case .carrier(let ref)=endpoint.classify(v),let u=endpoint.carrierURL(ref),
+              v.uppercased()==ref || v==u.absoluteString,
+              !state.carriers.contains(where:{$0.id==ref}) else{return nil}
+        let hits=(state.labelPool ?? []).filter{$0.id==ref}
+        guard hits.count==1,let row=hits.first,row.state=="reserved",row.claimedFillID==nil,row.exactURL(endpoint)==u else{return nil}
+        return u
     }
     public static func permitsNoCarrierShelf(fresh:Bool,busy:Bool,pending:Bool,state:CarrierState?,stock:[Spool],spoolID:Int)->Bool{
         fresh && !busy && !pending && verifiedWithoutCarrier(state:state,stock:stock,spoolID:spoolID)
@@ -89,6 +114,12 @@ public enum PlacementPolicy {
 
 /// Completion UI never substitutes an inferred or stale identity for fresh readback.
 public enum GuidedFinishPolicy {
+    /// A chooser reopened for an existing carrier must never act on a different server, epoch or fill.
+    public static func existingIdentityMatches(expectedServerID:String?,expectedCarrierID:String?,expectedEpoch:Int?,expectedFillID:Int,currentServerID:String?,currentCarrier:Carrier?)->Bool {
+        guard let id=expectedCarrierID else{return expectedServerID==nil && expectedEpoch==nil}
+        guard let sid=expectedServerID,let epoch=expectedEpoch,let current=currentCarrier else{return false}
+        return currentServerID==sid && current.id==id && current.epoch==epoch && current.currentFillID==expectedFillID
+    }
     public static func exactAttachment(raw:String,expected:URL,current:URL?,attached:Bool)->Bool {
         attached && current==expected && raw==expected.absoluteString
     }

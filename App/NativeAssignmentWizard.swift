@@ -10,6 +10,7 @@ struct AssignmentInput:Identifiable {
     var poolProof:PoolClaimInput?=nil
     var intake:IntakeWizardInput?=nil
     var carrierSetup:CarrierSetupInput?=nil
+    var labelServerID:String?=nil
 }
 private enum AssignmentStage {
     case scan, claim(PoolClaimInput), setup(CarrierSetupInput), location(Int), shelf(Int), intake(IntakeWizardInput), label(Int), pack(Int)
@@ -26,13 +27,18 @@ struct NativeAssignmentWizard:View {
             guard !started else{return};started=true
             if let proof=input.poolProof,proof.origin==model.origin{stage = .claim(proof)}
             else if let setup=input.carrierSetup{stage = .setup(setup)}
+            else if let id=input.preferredSpoolID,input.labelServerID != nil{stage = .label(id)}
             else if let id=input.preferredSpoolID{routeToSpool(id)}
             else if let intake=input.intake{stage = .intake(intake)}
             else if input.intent == .newRoll{stage = .intake(IntakeWizardInput(origin:input.origin))}
         }
     }
+    private var labelServerChanged:Bool {
+        guard let expected=input.labelServerID,let actual=model.verifiedServerID else{return false}
+        return expected != actual
+    }
     @ViewBuilder private var stageContent:some View {
-        if input.origin != model.origin {
+        if input.origin != model.origin || labelServerChanged {
             NavigationStack{Text("Server gewechselt. Vorgang neu starten.").toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){dismiss()}}}}
         }else{
             switch stage {
@@ -365,6 +371,7 @@ private struct IntakeLabelPage:View {
     @State private var note=""
     @State private var checking=false
     @State private var lastScanned:String?
+    @State private var manualHC=""
     @State private var conflictingLabel:ExistingBoundLabel?
     @State private var conflictingServerID:String?
     @State private var activePage=true
@@ -380,9 +387,12 @@ private struct IntakeLabelPage:View {
             VStack(alignment:.leading,spacing:18){
                 Text("QR-Code fehlt oder ist noch nicht zugeordnet").font(.largeTitle.bold())
                 if let spool=model.stock.first(where:{$0.id==spoolID}){Text(spool.hl+" · "+spool.title).font(.headline)}
-                Text("Rolle ist erfasst. Wenn der vorgedruckte HC-QR schon auf der Rolle klebt, genau diesen scannen. Kein neuer Aufkleber nötig.")
+                Text("1. Vorhandenes freies Etikett scannen oder Code eingeben. 2. Verpackungszustand wählen. 3. Lagerort bestätigen. Dieselbe gespeicherte Rolle bleibt erhalten. Wenn schon der passende QR klebt: Kein neuer Aufkleber nötig.")
                 if hasRolePendingClaim{Text("Zuordnung noch offen. Denselben aufgeklebten QR scannen, um genau den bisherigen Vorgang wieder zu prüfen.").foregroundStyle(.orange)}
                 Button("Vorhandenen QR-Code scannen"){pending=nil;camera=true}.buttonStyle(.borderedProminent).controlSize(.large).disabled(checking || model.busy || origin != model.origin)
+                TextField("HC-Code eingeben",text:$manualHC).textInputAutocapitalization(.characters).autocorrectionDisabled().textFieldStyle(.roundedBorder)
+                Button("Eingegebenen HC-Code prüfen"){resolveManual(manualHC)}.buttonStyle(.bordered).disabled(checking || model.busy || manualHC.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
+                Text("Nur einen bereits vorgedruckten freien HC-Code eingeben. Kein neuer Code; der QR auf der Folie wird danach mit der Kamera geprüft.").font(.caption)
                 if checking || model.busy{ProgressView("Serverstand wird geprüft")}
                 if let code=lastScanned,!checking,!note.isEmpty{Button("Diesen QR erneut prüfen"){resolve(code)}.buttonStyle(.bordered).disabled(model.busy)}
                 else if model.verifiedServerID==nil && !checking{Button("Serverstand prüfen"){Task{await model.refresh(allowReplay:false)}}.buttonStyle(.bordered).disabled(model.busy)}
@@ -423,6 +433,22 @@ private struct IntakeLabelPage:View {
                   PlacementPolicy.exactBoundLabel(raw:proof.canonicalURL,endpoint:ep,stock:model.stock,state:state)==proof,
                   proof.spoolID != spoolID else{note="Die andere Rolle nicht mehr exakt bestätigt. Nichts geändert; denselben QR prüfen.";return}
             activePage=false;onExisting(proof.spoolID)
+        }
+    }
+    private func resolveManual(_ typed:String){
+        guard activePage,!checking,!model.busy,origin==model.origin,let sid=model.verifiedServerID,let ep=model.endpoint,let originalRow=model.mobileRow(spoolID) else{return}
+        conflictingLabel=nil;conflictingServerID=nil;lastScanned=nil;checking=true;note=""
+        Task{
+            await model.refresh(allowReplay:false);checking=false
+            guard activePage,origin==model.origin,model.verifiedServerID==sid,model.freshPhysical,let state=model.carriers,
+                  model.onlinePoolEdits.isEmpty,model.eligiblePoolSpool(spoolID),
+                  let canonical=PlacementPolicy.manualReservedLabel(typed,endpoint:ep,state:state),
+                  model.mobileRow(spoolID)?.rowIdentity==originalRow.rowIdentity,
+                  let binding=ManualPoolClaimBinding.make(serverID:sid,spoolID:spoolID,rowIdentity:originalRow.rowIdentity,raw:typed,endpoint:ep,state:state),
+                  case .carrier(let ref)=ep.classify(canonical.absoluteString) else{
+                note="Code oder Rolle nicht eindeutig frei. Bereits zugeordnete oder offene Vorgänge bitte mit demselben QR scannen. Nichts geändert.";return
+            }
+            activePage=false;onPool(PoolClaimInput(origin:origin,hc:ref,scannedURL:canonical,preferredSpoolID:spoolID,manualEntry:true,manualBinding:binding))
         }
     }
     private func resolve(_ raw:String){

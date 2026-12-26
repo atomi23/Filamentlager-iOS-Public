@@ -404,10 +404,16 @@ import UIKit
         guard confirmed,canReservePool,let state=carriers,let sid=verifiedServerID,let op=PoolOperation.makeReserve(state:state) else{mutationStatus="Vordruck-Bogen aktuell nicht freigegeben.";return}
         await enqueuePool(op,serverID:sid)
     }
-    func claimPool(hc:String,spoolID:Int,scan:URL,confirmed:Bool) async {
+    func claimPool(hc:String,spoolID:Int,scan:URL,confirmed:Bool,manualBinding:ManualPoolClaimBinding?=nil) async {
         guard confirmed,eligiblePoolSpool(spoolID),let sid=verifiedServerID,let ep=endpoint,let state=carriers,
               let label=state.labelPool?.first(where:{$0.id==hc}),let row=state.rows?.first(where:{$0.id==spoolID}),
               let op=PoolOperation.makeClaim(state:state,carrier:label,row:row,endpoint:ep,scan:scan,confirmed:confirmed) else{mutationStatus="HC-QR oder Rolle nicht genau freigegeben. Keine Zuordnung.";return}
+        if let manualBinding {
+            guard manualBinding.carrierID==hc,manualBinding.canonicalURL==scan,
+                  manualBinding.matches(serverID:sid,spoolID:spoolID,rowIdentity:mobileRow(spoolID)?.rowIdentity,endpoint:ep,state:state) else{
+                mutationStatus="Der eingegebene HC-Code oder die Rolle hat sich geändert. Keine Zuordnung gesendet.";return
+            }
+        }
         await enqueuePool(op,serverID:sid)
     }
     private func enqueuePool(_ op:PoolOperation,serverID:String) async {
@@ -419,27 +425,80 @@ import UIKit
         guard !busy,!mutationBusy,!dataMutationBusy,job.status == .uncertain else{return};await submitPool(job)
     }
     private func submitPool(_ job:PendingPool) async {
-        guard foreground,job.origin==origin,verifiedServerID==job.serverID,carriers?.poolAvailable==true,let ep=endpoint,!mutationBusy,!dataMutationBusy else{mutationStatus="Offener Etikettvorgang: erst denselben Server bestätigen.";return}
+        guard foreground,job.origin==origin,verifiedServerID==job.serverID,let ep=endpoint,!mutationBusy,!dataMutationBusy,
+              let original=onlinePoolEdits.first(where:{$0.id==job.id && $0.status == .uncertain && $0.operation==job.operation && $0.serverID==job.serverID}) else{mutationStatus="Offener Etikettvorgang: erst denselben Server bestätigen.";return}
         dataMutationBusy=true;let g=generation
         defer{dataMutationBusy=false}
+        if original.matchedReceipt != nil{
+            _ = await checkPoolReadback(original,endpoint:ep,generation:g,attempts:4)
+            return
+        }
+        guard carriers?.poolAvailable==true else{mutationStatus="Etikettverwaltung derzeit nicht freigegeben.";return}
         do {
             let receipt=try await LANClient(ep).editPool(job.operation)
-            guard generation==g else{return}
+            guard generation==g,origin==job.origin else{return}
+            var next=offline;var jobs=next.poolEdits ?? []
+            guard let idx=jobs.firstIndex(where:{$0.id==job.id && $0.operation==job.operation && $0.serverID==job.serverID}) else{return}
             if receipt.matches(job.operation,endpoint:ep){
-                await refresh(allowReplay:false)
-                guard generation==g,origin==job.origin,verifiedServerID==job.serverID,let state=carriers,receipt.readback(state,operation:job.operation,endpoint:ep) else{mutationStatus="Etikettvorgang bestätigt, aber erneuter Readback nicht exakt. Original-ID bleibt offen.";return}
-                var next=offline;next.poolEdits=(next.poolEdits ?? []).filter{$0.id != job.id}
-                if persist(next){mutationStatus=job.operation.action == .reserveBatch ? "24 dauerhafte HC-QRs reserviert; Bogen steht bereit.":"HC exakt zugeordnet; noch inaktiv."}
+                jobs[idx].matchedReceipt=receipt;next.poolEdits=jobs
+                let stored=jobs[idx]
+                guard persist(next) else{return}
+                if await checkPoolReadback(stored,endpoint:ep,generation:g,attempts:3){return}
+                mutationStatus="Etikett zugeordnet; Bestandsprüfung noch offen. Dieselbe ID bleibt erhalten."
             }else if receipt.status=="HOLD" {
-                var next=offline;var jobs=next.poolEdits ?? []
-                guard let idx=jobs.firstIndex(where:{$0.id==job.id}) else{return}
                 jobs[idx].status = .conflict;jobs[idx].message=receipt.reason ?? "Server hält Etikettvorgang.";next.poolEdits=jobs;_ = persist(next);mutationStatus=jobs[idx].message ?? "Vorgang gehalten"
             }else{mutationStatus="Unklare Etikettantwort; keine neue Vorgangs-ID."}
         }catch{mutationStatus="Etikettantwort ungeklärt; nur denselben Originalvorgang prüfen."}
     }
+    private func closePoolReadback(_ job:PendingPool,endpoint ep:ServerEndpoint,generation g:UUID)->Bool{
+        guard generation==g,origin==job.origin,verifiedServerID==job.serverID,lastSync != nil,!busy,
+              let stored=onlinePoolEdits.first(where:{$0.id==job.id && $0.operation==job.operation && $0.status == .uncertain && $0.serverID==job.serverID}),
+              let receipt=stored.matchedReceipt,let state=carriers,receipt.readback(state,operation:stored.operation,endpoint:ep) else{return false}
+        var next=offline;next.poolEdits=(next.poolEdits ?? []).filter{$0.id != job.id}
+        guard persist(next) else{return false}
+        mutationStatus=job.operation.action == .reserveBatch ? "24 dauerhafte HC-QRs reserviert; Bogen steht bereit.":"HC exakt zugeordnet; noch inaktiv."
+        return true
+    }
+    private func checkPoolReadback(_ job:PendingPool,endpoint ep:ServerEndpoint,generation g:UUID,attempts:Int) async->Bool{
+        for attempt in 0..<attempts{
+            guard foreground,generation==g,origin==job.origin,!Task.isCancelled,
+                  onlinePoolEdits.contains(where:{$0.id==job.id && $0.operation==job.operation && $0.status == .uncertain}) else{return false}
+            if attempt>0{try? await Task.sleep(nanoseconds:UInt64(min(attempt,3))*500_000_000)}
+            guard foreground,generation==g,origin==job.origin,!Task.isCancelled else{return false}
+            await refresh(allowReplay:false)
+            if closePoolReadback(job,endpoint:ep,generation:g){return true}
+        }
+        return false
+    }
+    func recheckPoolReadOnly(_ job:PendingPool) async{
+        guard foreground,!busy,!mutationBusy,!dataMutationBusy,job.origin==origin,let ep=endpoint,
+              let stored=onlinePoolEdits.first(where:{$0.id==job.id && $0.operation==job.operation && $0.serverID==job.serverID && $0.status == .uncertain}),stored.matchedReceipt != nil else{return}
+        dataMutationBusy=true;let g=generation;defer{dataMutationBusy=false}
+        if !(await checkPoolReadback(stored,endpoint:ep,generation:g,attempts:4)),foreground,generation==g,origin==job.origin,!Task.isCancelled{
+            mutationStatus="Etikettvorgang bestätigt; Bestandsprüfung noch offen. Keine neue Zuordnung gesendet."
+        }
+    }
     func discardPoolConflict(_ job:PendingPool){
         guard job.origin==origin,job.status == .conflict,!dataMutationBusy else{return}
         var next=offline;next.poolEdits=(next.poolEdits ?? []).filter{$0.id != job.id};_ = persist(next)
+    }
+    // Navigation only: supports the existing exact inactive label and its durable mark recovery.
+    func canOpenExistingCarrierAttachment(_ carrier:Carrier)->Bool {
+        guard freshPhysical,!carrier.active,let sid=verifiedServerID,let ep=endpoint,
+              let state=carriers,state.carriers.filter({$0.currentFillID==carrier.currentFillID}).count==1,
+              let current=state.carriers.first(where:{$0.currentFillID==carrier.currentFillID}),
+              current.id==carrier.id,current.epoch==carrier.epoch,!current.active,
+              let u=ep.carrierURL(carrier.id),RollInfoPolicy.resolve(u.absoluteString,endpoint:ep,stock:stock,carriers:state) == .carrier(carrier.id,carrier.currentFillID,false) else{return false}
+        if canStartCarrier(spoolID:carrier.currentFillID){return true}
+        let jobs=onlineCarrierEdits.filter{$0.operation.fillID==carrier.currentFillID}
+        return jobs.count==1 && jobs.contains{job in
+            job.origin==origin && job.serverID==sid && job.operation.action == .markPackaging &&
+            job.operation.carrierRef==carrier.id && job.operation.epoch==carrier.epoch
+        }
+    }
+    func existingCarrierAttachmentInput(_ carrier:Carrier)->CarrierSetupInput? {
+        guard canOpenExistingCarrierAttachment(carrier),let sid=verifiedServerID else{return nil}
+        return CarrierSetupInput(origin:origin,spoolID:carrier.currentFillID,expectedCarrierID:carrier.id,expectedEpoch:carrier.epoch,expectedServerID:sid)
     }
     func canStartCarrier(spoolID:Int)->Bool {
         guard verifiedServerID != nil,!busy,!dataMutationBusy,!mutationBusy,onlineCarrierEdits.isEmpty,onlineProductEdits.isEmpty,onlineRefillEdits.isEmpty,onlinePoolEdits.isEmpty,
@@ -489,7 +548,11 @@ import UIKit
               onlineCarrierEdits.contains(where:{$0.id==job.id && $0.status == .uncertain}) else{return}
         dataMutationBusy=true;let g=generation
         defer{dataMutationBusy=false}
-        _ = await checkCarrierReadback(job,endpoint:ep,generation:g,attempts:3)
+        let closed=await checkCarrierReadback(job,endpoint:ep,generation:g,attempts:4)
+        if !closed,foreground,generation==g,origin==job.origin,!Task.isCancelled,
+           onlineCarrierEdits.contains(where:{$0.id==job.id && $0.status == .uncertain}){
+            mutationStatus="Bestandsprüfung nach mehreren Leseversuchen noch offen. Keine neue Anfrage gesendet. Denselben Vorgang online prüfen."
+        }
     }
     func retryCarrier(_ job:PendingCarrierEdit) async {
         guard !busy,!mutationBusy,!dataMutationBusy,job.status == .uncertain,
@@ -516,10 +579,11 @@ import UIKit
     private func checkCarrierReadback(_ job:PendingCarrierEdit,endpoint ep:ServerEndpoint,generation g:UUID,attempts:Int) async->Bool {
         for attempt in 0..<attempts {
             guard foreground,generation==g,origin==job.origin,!Task.isCancelled else{return false}
-            if attempt>0{try? await Task.sleep(nanoseconds:500_000_000)}
+            if attempt>0{try? await Task.sleep(nanoseconds:UInt64(min(attempt,3))*500_000_000)}
             guard foreground,generation==g,origin==job.origin,!Task.isCancelled else{return false}
             await refresh(allowReplay:false)
             if closeCarrierReadback(job,endpoint:ep,generation:g){return true}
+            guard onlineCarrierEdits.contains(where:{$0.id==job.id && $0.status == .uncertain}) else{return false}
         }
         return false
     }
@@ -530,7 +594,8 @@ import UIKit
         if isRetry {
             if await checkCarrierReadback(job,endpoint:ep,generation:g,attempts:2){return}
             // A matched response already proves the server accepted the write; never POST it again.
-            if job.matchedReceipt != nil{mutationStatus="Server hat diesen Vorgang bestätigt. Nur die erneute Bestandsprüfung ist noch offen.";return}
+            guard let stored=onlineCarrierEdits.first(where:{$0.id==job.id && $0.status == .uncertain && $0.operation==job.operation && $0.serverID==job.serverID}) else{return}
+            if job.matchedReceipt != nil || stored.matchedReceipt != nil{mutationStatus="Server hat diesen Vorgang bestätigt. Nur die erneute Bestandsprüfung ist noch offen.";return}
             guard foreground,generation==g,origin==job.origin,verifiedServerID==job.serverID,!Task.isCancelled else{return}
         }
         do {
@@ -842,15 +907,24 @@ import UIKit
     func readCarrierKind(spoolID:Int) async->CarrierKindSnapshot? {
         guard freshPhysical,let sid=verifiedServerID,let ep=endpoint,stock.contains(where:{$0.id==spoolID}) else{return nil}
         let g=generation
-        do{let result=try await LANClient(ep).carrierKind(spoolID:spoolID)
+        do{
+            let api=LANClient(ep)
+            let row=slots?.rows?.first(where:{$0.id==spoolID})
+            let isProtected=row.map{$0.rfidProtected || $0.nativeBambuTagged==true}==true
+            let result:CarrierKindSnapshot
+            if isProtected,let original=try? await api.carrierKind(spoolID:spoolID,original:true){result=original}
+            else{result=try await api.carrierKind(spoolID:spoolID)}
             guard generation==g,origin==ep.origin.absoluteString,result.serverID==sid,verifiedServerID==sid,foreground else{return nil};return result
         }catch{return nil}
     }
     var onlineCarrierKindEdits:[PendingCarrierKind]{(offline.carrierKindEdits ?? []).filter{$0.origin==origin}}
-    func saveCarrierKind(_ state:CarrierKindSnapshot,kind:CarrierKind,confirmed:Bool) async {
+    func saveCarrierKind(_ state:CarrierKindSnapshot,kind:CarrierKind,confirmed:Bool,confirmedCompletePhysicalSpool:Bool=false) async {
         guard storageReady,freshPhysical,!busy,!dataMutationBusy,!mutationBusy,pending==nil,
               onlineCarrierKindEdits.isEmpty,onlineCarrierEdits.isEmpty,onlineRefillEdits.isEmpty,onlinePoolEdits.isEmpty,onlineBambuManualEdits.isEmpty,
-              let sid=verifiedServerID,state.serverID==sid,let op=CarrierKindOperation.make(state:state,kind:kind,confirmed:confirmed) else{mobileStatus="Trägertyp nicht eindeutig freigegeben.";return}
+              let sid=verifiedServerID,state.serverID==sid,
+              (!state.isOriginalScope || (slots?.rows?.contains(where:{$0.id==state.spoolID && ($0.rfidProtected || $0.nativeBambuTagged==true)})==true &&
+                  mobileRow(state.spoolID)?.rowIdentity==state.rowIdentity)),
+              let op=CarrierKindOperation.make(state:state,kind:kind,confirmed:confirmed,confirmedCompletePhysicalSpool:confirmedCompletePhysicalSpool) else{mobileStatus="Trägertyp nicht eindeutig freigegeben.";return}
         let job=PendingCarrierKind(origin:origin,operation:op,status:.uncertain,message:nil)
         var next=offline;next.carrierKindEdits=(next.carrierKindEdits ?? [])+[job]
         guard persist(next) else{return};await submitCarrierKind(job)
@@ -872,7 +946,7 @@ import UIKit
             let receipt=try await LANClient(ep).editCarrierKind(job.operation)
             guard generation==g,origin==job.origin,verifiedServerID==job.operation.serverID else{return}
             if receipt.matches(job.operation){
-                let result=try await LANClient(ep).carrierKind(spoolID:job.operation.spoolID)
+                let result=try await LANClient(ep).carrierKind(spoolID:job.operation.spoolID,original:job.operation.isOriginalScope)
                 guard generation==g,origin==job.origin,verifiedServerID==job.operation.serverID,foreground else{return}
                 if result.matches(serverID:job.operation.serverID,spoolID:job.operation.spoolID,rowIdentity:job.operation.rowIdentity,kind:job.operation.carrierKind,revision:job.operation.operationID){
                     var next=offline;next.carrierKindEdits=(next.carrierKindEdits ?? []).filter{$0.id != job.id}
@@ -1298,6 +1372,9 @@ import UIKit
             for job in onlineCarrierEdits where job.status == .uncertain && (job.matchedReceipt != nil || job.operation.action == .markPackaging) {
                 _ = closeCarrierReadback(job,endpoint:ep,generation:g)
             }
+            for job in onlinePoolEdits where job.status == .uncertain && job.matchedReceipt != nil{
+                _ = closePoolReadback(job,endpoint:ep,generation:g)
+            }
         }
         if allowReplay,let mobile=mobile,readOK,storageReady,!mutationBusy,lifecycle.accepts(epoch,cancelled:Task.isCancelled) {
             await replayEdits(ep:ep,serverID:mobile.serverID,g:g,epoch:epoch)
@@ -1324,6 +1401,10 @@ import UIKit
     }
     func canWriteNFC(_ url:URL)->Bool {carriers?.carriers.contains(where:{ownNFC($0)==url}) == true}
     func nfcRequiresRefresh(){mutationStatus="NFC-Schreibschutz: Träger zuerst aktuell online bestätigen."}
+    func existingLabelForReprint(spoolID:Int)->ExactExistingLabelReprint? {
+        guard freshPhysical,!busy,!mutationBusy,!dataMutationBusy,let sid=verifiedServerID,let ep=endpoint,let state=carriers else{return nil}
+        return ExactExistingLabelReprint.make(serverID:sid,spoolID:spoolID,endpoint:ep,stock:stock,state:state)
+    }
     func ownNFC(_ c:Carrier) -> URL? {
         guard let ep=endpoint else{return nil}
         return CarrierNFCPolicy.verifiedURL(endpoint:ep,carrier:c,fresh:freshPhysical,busy:busy || mutationBusy || dataMutationBusy || !onlineCarrierEdits.isEmpty || !onlineRefillEdits.isEmpty)
@@ -1781,6 +1862,9 @@ struct MainView: View {
         return VStack(alignment:.leading,spacing:4){
             Text("HC-Träger Spule #\(job.operation.fillID) · \(actionName)").font(.headline)
             Text(job.matchedReceipt != nil ? "Serverantwort bestätigt, Bestandsprüfung offen.":(job.message ?? "Originalvorgang offen")).font(.caption).fixedSize(horizontal:false,vertical:true)
+            if job.operation.action == .markPackaging,let c=model.carriers?.carriers.first(where:{$0.currentFillID==job.operation.fillID}),model.canOpenExistingCarrierAttachment(c){
+                Button("Verpackungszustand erneut prüfen"){carrierSetup=model.existingCarrierAttachmentInput(c)}.buttonStyle(.borderless)
+            }
             if job.status == .uncertain{Button("Originalen Trägervorgang prüfen"){carrierRetry=job;confirmOnlineRetry=true}.disabled(model.verifiedServerID != job.serverID || model.dataMutationBusy)}
             else{Button("Konflikt verwerfen",role:.destructive){model.discardCarrierConflict(job)}.disabled(model.dataMutationBusy)}
         }
@@ -2010,8 +2094,7 @@ struct MainView: View {
 
     private var appVersionDescription:String {
         let version=Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "unbekannt"
-        let build=Bundle.main.object(forInfoDictionaryKey:"CFBundleVersion") as? String ?? "unbekannt"
-        return "Version \(version) (Build \(build))"
+        return "Version \(version)"
     }
     private var appVersionSection:some View {
         Section("Filamentlager") {Text(appVersionDescription).font(.footnote).textSelection(.enabled)}
@@ -2248,7 +2331,12 @@ struct MainView: View {
                 Button("Rolle zuweisen / umsetzen"){assignmentInput=AssignmentInput(origin:model.origin,intent:.placement,preferredSpoolID:c.currentFillID)}.buttonStyle(.borderless)
                 Button("Träger nachfüllen"){refillSetup=RefillSetupInput(origin:model.origin,carrierID:c.id)}.buttonStyle(.borderless)
             }
-            else if model.canStartCarrier(spoolID:c.currentFillID){Button(c.isPackagingFoil ? "Folie / Etikett fortsetzen":"NFC-Träger fertig einrichten"){carrierSetup=CarrierSetupInput(origin:model.origin,spoolID:c.currentFillID)}.buttonStyle(.borderless)}
+            else {
+                Text(c.attachmentText).font(.caption).foregroundStyle(.secondary)
+                Button("Etikett einrichten / Verpackungszustand wählen"){carrierSetup=model.existingCarrierAttachmentInput(c)}
+                    .buttonStyle(.borderless).disabled(!model.canOpenExistingCarrierAttachment(c))
+                Text("Noch eingeschweißt? Im nächsten Schritt QR auf Folie wählen. Kein NFC nötig.").font(.caption)
+            }
             if let u=model.ownNFC(c){Button("Eigenen leeren NFC beschreiben"){pendingURL=u;confirmWrite=true}.buttonStyle(.borderless).disabled(!NFCController.available)}
         }
     }

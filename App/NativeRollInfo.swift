@@ -1,7 +1,7 @@
 import SwiftUI
 import Combine
 
-/// This view owns a separate NFC reader, never writes and never routes into assignment.
+/// Reading is non-mutating; an explicit button opens the separate guided attachment flow.
 @MainActor struct NativeRollInfo:View {
     @ObservedObject var model:Lager
     let origin:String
@@ -14,6 +14,7 @@ import Combine
     @State private var raw:String?
     @State private var printedLabel:SpoolPrintedLabelSN?
     @State private var carrierKindState:CarrierKindSnapshot?
+    @State private var carrierSetup:CarrierSetupInput?
     @State private var choosingOriginal=false
     @State private var originalID:Int?
     @State private var originalServerID:String?
@@ -36,6 +37,7 @@ import Combine
             }.padding(20).navigationTitle("Rollen-Info").navigationBarTitleDisplayMode(.inline)
                 .toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){nfc.cancel();dismiss()}}}
         }.sheet(isPresented:$camera,onDismiss:{if let v=cameraValue{cameraValue=nil;read(v)}}){CodeScanner{value in cameraValue=value;camera=false}}
+        .sheet(item:$carrierSetup){input in NativeAssignmentWizard(model:model,nfc:nfc,input:AssignmentInput(origin:input.origin,intent:.placement,carrierSetup:input))}
         .onReceive(nfc.$result.compactMap{$0}){value in guard waitingNFC else{return};waitingNFC=false;read(value)}
         .onChange(of:scenePhase){phase in if phase == .background{waitingNFC=false;nfc.cancel()}}
         .task{await model.refresh(allowReplay:false)}
@@ -79,6 +81,12 @@ import Combine
             if let label=label {Text(label).font(.caption.monospaced())}
             else if let c=model.carriers?.carriers.first(where:{$0.currentFillID==id}),let ep=model.endpoint,let link=ep.carrierURL(c.id),RollInfoPolicy.resolve(link.absoluteString,endpoint:ep,stock:model.stock,carriers:model.carriers) == .carrier(c.id,id,c.active) {Text(c.id+" · "+c.attachmentText).font(.caption.monospaced())}
             else{Text("Kein bekannter HC-Träger").font(.caption)}
+            if let c=model.carriers?.carriers.first(where:{$0.currentFillID==id}),!c.active {
+                Button("Etikett einrichten / Verpackungszustand wählen"){
+                    guard origin==model.origin,let setup=model.existingCarrierAttachmentInput(c) else{return}
+                    nfc.cancel();waitingNFC=false;carrierSetup=setup
+                }.buttonStyle(.borderedProminent).disabled(!model.canOpenExistingCarrierAttachment(c))
+            }
             if let row=model.slots?.rows?.first(where:{$0.id==id}),row.rfidProtected || row.nativeBambuTagged==true {Label("Geschützter Original-RFID · nur Anzeige",systemImage:"lock.fill").font(.caption)
                 if originalLabel(id) != nil {Button("Bambu-Rolle kennzeichnen"){openOriginal(id)}.buttonStyle(.bordered)}
             }
