@@ -18,6 +18,7 @@ import Combine
     @State private var query=""
     @State private var notice=""
     @State private var sending=false
+    @State private var reviewedLabelInput:AssignmentInput?
     private var selected:InventoryReviewRow? {model.reviewState?.rows.first(where:{$0.id==selectedID})}
     private var boundRoleMatches:Bool{guard let id=initialSpoolID else{return true};return expectedServerID != nil && model.verifiedServerID==expectedServerID && expectedRowIdentity != nil && model.reviewState?.rows.contains(where:{$0.id==id && $0.rowIdentity==expectedRowIdentity && !$0.archived})==true}
     private var active:Bool{model.reviewFresh && model.reviewState?.scopeActive==true}
@@ -50,6 +51,7 @@ import Combine
                 ToolbarItem(placement:.cancellationAction){Button("Schließen"){nfc.cancel();UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),to:nil,from:nil,for:nil);dismiss()}.disabled(sending)}
             }
         }.sheet(isPresented:$camera,onDismiss:{if let v=cameraValue{cameraValue=nil;scan(v)}}){CodeScanner{value in cameraValue=value;camera=false}}
+        .sheet(item:$reviewedLabelInput,onDismiss:{Task{await model.userRefresh()}}){input in NativeAssignmentWizard(model:model,nfc:nfc,input:input)}
         .onReceive(nfc.$result.compactMap{$0}){raw in guard awaiting else{return};awaiting=false;scan(raw)}
         .task{await model.userRefresh();if boundRoleMatches,let id=initialSpoolID,model.reviewState?.rows.contains(where:{$0.id==id && !$0.archived})==true{selectedID=id}}.onDisappear{nfc.cancel()}.interactiveDismissDisabled(sending)
     }
@@ -70,12 +72,33 @@ import Combine
     }}
     private func confirmation(_ row:InventoryReviewRow)->some View {VStack(alignment:.leading,spacing:12){
         if let s=model.stock.first(where:{$0.id==row.id}){Text(s.hl+" · "+s.title).font(.headline);MaterialColorSwatches(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name,spoolDesign:model.spoolDesign(for:s));Text(RollInfoPolicy.weightDescription(s)).font(.caption)}
-        if row.reviewStatus=="CONFIRMED"{Label("Bestehende Rolle bestÃ¤tigt",systemImage:"checkmark.circle.fill").font(.title2.bold()).foregroundStyle(.green);if let onConfirmedExisting{big("Mit dieser vorhandenen Rolle weiter"){continueConfirmedExisting(row,onComplete:onConfirmedExisting)}}else{big("NÃ¤chste Rolle prÃ¼fen"){selectedID=nil;notice=""}}}
+        if row.reviewStatus=="CONFIRMED"{
+            Label("Bestehende Rolle bestätigt",systemImage:"checkmark.circle.fill").font(.title2.bold()).foregroundStyle(.green)
+            if let onConfirmedExisting{big("Mit dieser vorhandenen Rolle weiter"){continueConfirmedExisting(row,onComplete:onConfirmedExisting)}}
+            else {
+                if let pin=reviewLabelPin(row),model.reviewLabelAllowed(pin){
+                    big("QR-Etikett jetzt zuordnen (optional)"){openReviewedLabel(pin)}.disabled(sending || model.busy || reviewedLabelInput != nil)
+                    Text("Dieselbe vorhandene Rolle; Folie oder direkt auf der Rolle. NFC nur wenn passend und gewünscht.").font(.caption)
+                }else if !row.rfidProtected && !row.carrierActive && row.localSlot==nil && !(model.carriers?.carriers.contains(where:{$0.currentFillID==row.id}) ?? false){
+                    Text("QR-Zuordnung erst bei exakt bestätigter freier Rolle und aktuellem Etikettenstatus möglich.").font(.caption).foregroundStyle(.secondary)
+                }
+                big("Nächste Rolle prüfen"){selectedID=nil;notice=""}
+            }
+        }
         else {Text("Ist genau diese vorhandene Rolle tatsächlich da?").font(.largeTitle.bold());Text("Die vorhandene HL-ID, Gewicht und Druckerzuordnung bleiben gleich.")
             big("Ja, diese vorhandene Rolle bestätigen"){guard !sending,boundRoleMatches,initialSpoolID==nil || initialSpoolID==row.id else{return};sending=true;Task{guard boundRoleMatches else{sending=false;return};await model.confirmReview(row,confirmed:true);sending=false}}.disabled(!model.reviewFresh || row.reviewStatus != "NEEDS_REVIEW" || sending)
             Button("Andere Rolle wählen"){if initialSpoolID != nil{dismiss()}else{selectedID=nil}}.buttonStyle(.bordered)
         }
     }}
+    private func reviewLabelPin(_ row:InventoryReviewRow)->ReviewedLabelPin? {
+        guard initialSpoolID==nil,origin==model.origin,model.reviewFresh,let state=model.reviewState,let mobile=model.mobileRow(row.id),state.serverID==model.verifiedServerID else{return nil}
+        return ReviewedLabelPin.make(origin:origin,state:state,row:row,mobileRowIdentity:mobile.rowIdentity)
+    }
+    private func openReviewedLabel(_ pin:ReviewedLabelPin){
+        guard !sending,reviewedLabelInput==nil,selectedID==pin.spoolID,model.reviewLabelAllowed(pin) else{notice="Rolle oder Etikettenstatus nicht mehr exakt bestätigt. Nichts geändert.";return}
+        awaiting=false;nfc.cancel()
+        reviewedLabelInput=AssignmentInput(origin:pin.origin,intent:.placement,preferredSpoolID:pin.spoolID,reviewedLabelPin:pin)
+    }
     private func continueConfirmedExisting(_ row:InventoryReviewRow,onComplete:@escaping(Int)->Void){
         guard boundRoleMatches,!sending,!model.busy,origin==model.origin,initialSpoolID==nil || initialSpoolID==row.id,let sid=model.verifiedServerID,row.markerValid,!row.archived else{notice="Serverstand noch nicht sicher. Bitte dieselbe Rolle prüfen.";return}
         sending=true;notice=""

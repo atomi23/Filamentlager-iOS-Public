@@ -12,6 +12,7 @@ struct AssignmentInput:Identifiable {
     var intake:IntakeWizardInput?=nil
     var carrierSetup:CarrierSetupInput?=nil
     var labelServerID:String?=nil
+    var reviewedLabelPin:ReviewedLabelPin?=nil
 }
 private struct GuidedRoleInput {
     let origin:String,serverID:String,rowIdentity:String
@@ -20,7 +21,7 @@ private struct GuidedRoleInput {
 private enum GuidedRoleAction {case label,carrier,placement,stock,pack,detail,refill,originalPending,aliasReplacement}
 private struct SavedRoleContinuation:Equatable {let origin:String;let serverID:String;let rowIdentity:String;let spoolID:Int;let newRole:Bool;var claimedSetup:CarrierSetupInput?=nil;var verifiedShelf:GuidedShelfReturn?=nil;var qrDeferred=false;var labelWorkflowFinished=false}
 private enum AssignmentStage {
-    case savedRoleWait(SavedRoleContinuation), stockShelf(SavedRoleContinuation), scan, claim(PoolClaimInput), setup(CarrierSetupInput), activeNFC(SavedRoleContinuation,GuidedActiveNFCIdentity), location(Int), shelf(Int), intake(IntakeWizardInput), label(Int), pack(Int), guidedRole(GuidedRoleInput), guidedDetail(Int), guidedRefill(RefillSetupInput), guidedAliasReplacement(Int), preprintedAlias(AliasReplacementInput)
+    case reviewLabelWait(ReviewedLabelPin), savedRoleWait(SavedRoleContinuation), stockShelf(SavedRoleContinuation), scan, claim(PoolClaimInput), setup(CarrierSetupInput), activeNFC(SavedRoleContinuation,GuidedActiveNFCIdentity), location(Int), shelf(Int), intake(IntakeWizardInput), label(Int), pack(Int), guidedRole(GuidedRoleInput), guidedDetail(Int), guidedRefill(RefillSetupInput), guidedAliasReplacement(Int), preprintedAlias(AliasReplacementInput)
 }
 @MainActor struct NativeAssignmentWizard:View {
     @ObservedObject var model:Lager
@@ -40,7 +41,8 @@ private enum AssignmentStage {
     var body:some View {
         stageContent.onAppear {
             guard !started else{return};started=true
-            if let proof=input.poolProof,proof.origin==model.origin{stage = .claim(proof)}
+            if let pin=input.reviewedLabelPin{stage = .reviewLabelWait(pin)}
+            else if let proof=input.poolProof,proof.origin==model.origin{stage = .claim(proof)}
             else if let setup=input.carrierSetup{stage = .setup(setup)}
             else if let id=input.preferredSpoolID,input.labelServerID != nil{stage = .label(id)}
             else if let id=input.preferredSpoolID{routeToSpool(id)}
@@ -51,6 +53,7 @@ private enum AssignmentStage {
         .onChange(of:model.verifiedServerID){sid in if let sid,let capture=initialAttachedProof,capture.serverID != sid{initialAttachedProof=nil}}
     }
     private var labelServerChanged:Bool {
+        if let review=input.reviewedLabelPin,let actual=model.verifiedServerID,review.serverID != actual{return true}
         guard let expected=input.labelServerID ?? savedRole?.serverID ?? guidedServerID,let actual=model.verifiedServerID else{return false}
         return expected != actual || (savedRole.map{pin in model.freshPhysical && model.mobileRow(pin.spoolID).map{$0.rowIdentity != pin.rowIdentity}==true} ?? false)
     }
@@ -59,6 +62,15 @@ private enum AssignmentStage {
             NavigationStack{Text("Server gewechselt. Vorgang neu starten.").toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){dismiss()}}}}
         }else{
             switch stage {
+            case .reviewLabelWait(let pin):
+                NavigationStack{VStack(alignment:.leading,spacing:16){
+                    Text("Bestätigte Rolle etikettieren").font(.title2.bold());Text("HL-"+String(format:"%06d",pin.spoolID))
+                    Text("Dieselbe Rolle, kein neuer Bestandsdatensatz. QR erst bei aktueller Freigabe zuordnen.")
+                    if continuationChecking{ProgressView("Serverstand wird geprüft")}
+                    if !continuationNote.isEmpty{Text(continuationNote).font(.caption).foregroundStyle(.orange)}
+                    Button("Serverstand erneut prüfen"){Task{await resumeReviewedLabel(pin)}}.buttonStyle(.borderedProminent).disabled(continuationChecking)
+                    Button("Ohne Etikett zur Bestandsprüfung"){dismiss()}.buttonStyle(.bordered)
+                }.padding(20)}.task{await resumeReviewedLabel(pin)}
             case .savedRoleWait(let pin):
                 NavigationStack{VStack(alignment:.leading,spacing:18){
                     Text("Rolle bereits gespeichert").font(.title2.bold())
@@ -72,7 +84,7 @@ private enum AssignmentStage {
                 }.padding(20)}.task{await resumeSavedRole(pin)}
             case .stockShelf(let pin):
                 NativePlacementPage(model:model,origin:pin.origin,spoolID:pin.spoolID,onRescan:{returnToRole(pin.spoolID)},initialShelf:true,stockPin:pin,onNextRoll:{
-                    savedRole=nil;optionalPool=nil;stage = .intake(IntakeWizardInput(origin:pin.origin))
+                    if input.reviewedLabelPin != nil{dismiss()}else{savedRole=nil;optionalPool=nil;stage = .intake(IntakeWizardInput(origin:pin.origin))}
                 },onOptionalLabel:{value in resumeOptionalLabel(pin,value:value)},onActiveNFC:{value in resumeActiveNFC(pin,value:value)},onPrinter:{
                 guard savedRole==pin,stockShelfPermitted(pin),Self.claimMatches(pin,model:model) else{return}
                 stage = .location(pin.spoolID)
@@ -117,12 +129,29 @@ private enum AssignmentStage {
             case .pack(let id):
                 NativePackSetup(model:model,input:PackSetupInput(origin:input.origin,spoolID:id),onComplete:{stage = .location(id)})
             case .label(let id):
-                IntakeLabelPage(model:model,nfc:nfc,origin:input.origin,spoolID:id,onPool:{stage = .claim($0)},onSkip:{skipLabelToLocation(id)},onExisting:{other in if other==id || savedRole==nil{routeToSpool(other)}},onBack:{nfc.cancel();returnToRole(id)},preserveRole:savedRole?.spoolID==id,expectedServer:input.labelServerID ?? savedRole?.serverID ?? guidedServerID,expectedRow:savedRole?.rowIdentity,allowAttachedCapture:savedRole?.verifiedShelf != nil,onAttachedProof:{initialAttachedProof=$0})
+                IntakeLabelPage(model:model,nfc:nfc,origin:input.origin,spoolID:id,onPool:{routeLabelClaim($0)},onSkip:{skipLabelToLocation(id)},onExisting:{other in if other==id || savedRole==nil{routeToSpool(other)}},onBack:{nfc.cancel();returnToRole(id)},preserveRole:savedRole?.spoolID==id,expectedServer:input.labelServerID ?? savedRole?.serverID ?? guidedServerID,expectedRow:savedRole?.rowIdentity,allowAttachedCapture:savedRole?.verifiedShelf != nil,onAttachedProof:{initialAttachedProof=$0})
             }
         }
     }
+    private func resumeReviewedLabel(_ pin:ReviewedLabelPin) async {
+        guard !continuationChecking,input.reviewedLabelPin==pin,pin.origin==model.origin,phase == .active,!Task.isCancelled else{return}
+        continuationChecking=true;defer{continuationChecking=false}
+        if !model.reviewLabelAllowed(pin),!model.busy,!model.mutationBusy,!model.dataMutationBusy{await model.userRefresh()}
+        guard input.reviewedLabelPin==pin,phase == .active,!Task.isCancelled,model.reviewLabelAllowed(pin) else{continuationNote="Bestätigte Rolle oder freies Etikett nicht mehr exakt freigegeben. Keine Zuordnung gesendet.";return}
+        let saved=SavedRoleContinuation(origin:pin.origin,serverID:pin.serverID,rowIdentity:pin.mobileRowIdentity,spoolID:pin.spoolID,newRole:false)
+        savedRole=saved
+        if let location=model.stock.first(where:{$0.id==pin.spoolID})?.location,PlacementPolicy.ordinaryShelf(location),let verified=rememberedShelf(saved,value:location){savedRole=verified}
+        stage = .label(pin.spoolID)
+    }
+    private func routeLabelClaim(_ proof:PoolClaimInput){
+        if let pin=input.reviewedLabelPin {
+            guard phase == .active,proof.preferredSpoolID==pin.spoolID,proof.origin==pin.origin,proof.expectedServerID==pin.serverID,
+                  savedRole?.rowIdentity==pin.mobileRowIdentity,model.reviewLabelAllowed(pin) else{stage = .reviewLabelWait(pin);return}
+            var exact=proof;exact.reviewedLabelPin=pin;stage = .claim(exact)
+        }else{stage = .claim(proof)}
+    }
     private func optionalStockCallback(_ proof:PoolClaimInput)->((Int)->Void)? {
-        guard optionalPool==nil else{return nil}
+        guard optionalPool==nil,input.reviewedLabelPin==nil else{return nil}
         return {id in
             guard let sid=model.verifiedServerID,proof.origin==model.origin,proof.expectedServerID==sid else{return}
             optionalPool=PoolClaimInput(origin:proof.origin,hc:proof.hc,scannedURL:proof.scannedURL,preferredSpoolID:id,manualEntry:proof.manualEntry,manualBinding:proof.manualBinding,expectedServerID:sid)
@@ -135,6 +164,7 @@ private enum AssignmentStage {
 
     private func returnToRole(_ id:Int){
         initialAttachedProof=nil
+        if input.reviewedLabelPin != nil{dismiss();return}
         if let pin=savedRole,pin.spoolID==id{stage = .guidedRole(GuidedRoleInput(origin:pin.origin,serverID:pin.serverID,rowIdentity:pin.rowIdentity,spoolID:id))}
         else{stage = .scan}
     }
@@ -327,6 +357,7 @@ private enum AssignmentStage {
         guard input.origin==model.origin,model.stock.contains(where:{$0.id==id && $0.archived != true}) else{returnToRole(id);return}
         nfc.cancel()
         if hasPendingClaimForRole(id){return}
+        if let review=input.reviewedLabelPin,review.spoolID==id,savedRole?.claimedSetup==nil{dismiss();return}
         guard model.guidedShelfReady(spoolID:id,requiresNoCarrier:true) else{return}
         if let pin=savedRole,pin.spoolID==id,let verified=pin.verifiedShelf {
             guard let remembered=rememberedShelf(pin,value:verified.location) else{return}

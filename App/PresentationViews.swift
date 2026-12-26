@@ -87,7 +87,7 @@ struct SpoolGlyph:View {
         }.frame(width:33,height:33).scaleEffect(x:0.73,y:1).offset(x:-6,y:2)
     }
     private var spokenLabel:String {
-        let filament=colors.isEmpty ? "Spule, Farbe unbekannt":"Spule, Filamentfarbe "+colors.map{$0.hex}.joined(separator:", ")
+        let filament=colors.isEmpty ? "Spule, visueller Farbwert fehlt":"Spule, Filamentfarbe "+colors.map{$0.hex}.joined(separator:", ")
         if let design=spoolDesign{return filament+", gewähltes Spulendesign "+design.vendorName+" "+design.profile.name}
         return bodyPreset == .automatic ? filament:filament+", gewählte Körperfarbe "+bodyPreset.label
     }

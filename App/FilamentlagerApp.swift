@@ -506,7 +506,7 @@ enum BambuPlacementSaveResult:Equatable { case confirmed,pending,rejected }
         usageEstimate=nil
         if let snapshot=offline.snapshots[origin] {
             stock=snapshot.stock;slots=snapshot.slots;carriers=snapshot.carriers;cachedAt=snapshot.fetchedAt
-            status="Gespeicherter Bestand Â· Verbindung wird geprüft"
+            status="Gespeicherter Bestand · Verbindung wird geprüft"
         } else {stock=[];slots=nil;carriers=nil;cachedAt=nil}
         lastSync=nil
     }
@@ -765,6 +765,17 @@ enum BambuPlacementSaveResult:Equatable { case confirmed,pending,rejected }
         refillReady && onlinePoolEdits.isEmpty && onlineEnrollments.isEmpty && onlineNewProductEdits.isEmpty && onlineV5Edits.isEmpty && carriers?.poolAvailable==true
     }
     var canReservePool:Bool {poolReady && carriers?.labelPoolCapability?.canReserve==true}
+    func reviewedLabelIdentityMatches(_ pin:ReviewedLabelPin)->Bool {
+        pin.matchesIdentity(origin:origin,serverID:verifiedServerID,state:reviewState,mobileRowIdentity:mobileRow(pin.spoolID)?.rowIdentity,fresh:freshPhysical && reviewFresh)
+    }
+    func reviewLabelAllowed(_ pin:ReviewedLabelPin)->Bool {
+        guard reviewedLabelIdentityMatches(pin),!busy,!dataMutationBusy,!mutationBusy,onlineReviewEdits.isEmpty,!hasShelfPendingWork(spoolID:pin.spoolID),
+              let row=slots?.rows?.first(where:{$0.id==pin.spoolID}),row.eligible,!row.archived,!row.rfidProtected,row.nativeBambuTagged != true,
+              row.nativePrinterID==nil,row.possiblyDeviceLocation != true,row.localManualSlot==nil,row.manualBambuSlot==nil,
+              slots?.slots.contains(where:{$0.spoolID==pin.spoolID})==false,currentBambuManual(pin.spoolID)==nil,currentBambuManualConflict(pin.spoolID)==nil else{return false}
+        return pin.matches(origin:origin,serverID:verifiedServerID,state:reviewState,mobileRowIdentity:mobileRow(pin.spoolID)?.rowIdentity,fresh:freshPhysical && reviewFresh,
+                           eligibleUnbound:PlacementPolicy.verifiedWithoutCarrier(state:carriers,stock:stock,spoolID:pin.spoolID) && eligiblePoolSpool(pin.spoolID))
+    }
     func eligiblePoolSpool(_ id:Int)->Bool {
         guard !legacyAliasBlocked(id),poolReady,!queuedEdits.contains(where:{$0.operation.spoolID==id}),let state=carriers,let row=state.rows?.first(where:{$0.id==id}) else{return false}
         return state.poolClaimEligible(row)
@@ -2341,7 +2352,7 @@ struct MainView: View {
                 Text("Verbunden. Das orange Uhrsymbol zeigt offene Vorgänge, keinen Verbindungsfehler.").font(.caption)
             }
             if let date = model.cachedAt { Text("Bestandsstand: "+date.formatted()).font(.caption) }
-            if model.busy{Text("Verbindung wird geprüft â€¦").font(.caption).foregroundStyle(.secondary)}
+            if model.busy{Text("Verbindung wird geprüft …").font(.caption).foregroundStyle(.secondary)}
             else if !model.freshPhysical && model.cachedAt != nil {Text("Offline / noch nicht bestätigt – physische Zuordnungen gesperrt").font(.caption).foregroundStyle(.orange)}
             if !model.busy && !model.mobileStatus.isEmpty {Text(model.mobileStatus).font(.caption)}
             if !model.offlineError.isEmpty {Text(model.offlineError).font(.caption).foregroundStyle(.red)}
@@ -3055,7 +3066,7 @@ struct MaterialColorSwatches:View {
     }
     @ViewBuilder private var swatchContent:some View {
         if colors.isEmpty {
-            Label("Farbe unbekannt",systemImage:"questionmark.circle").font(.caption).foregroundStyle(.secondary)
+            Label("Visueller Farbwert fehlt",systemImage:"questionmark.circle").font(.caption).foregroundStyle(.secondary)
         } else {
             VStack(alignment:.leading,spacing:4) {
                 ForEach(0..<((colors.count+7)/8),id:\.self) { row in

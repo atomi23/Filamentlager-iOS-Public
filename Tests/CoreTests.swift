@@ -770,6 +770,24 @@ extension CoreTests {
 
 
 extension CoreTests {
+    func testB31ReviewedLabelPinRequiresFreshExactExistingRole() throws {
+        let server="11111111-2222-4333-8444-555555555555",host="https://filament.example.lan",token=String(repeating:"a",count:64),reviewID=String(repeating:"b",count:64),mobileID=String(repeating:"c",count:64)
+        var row:[String:Any]=["spool_id":901,"row_identity":reviewID,"review_status":"CONFIRMED","marker_valid":true,"archived":false,"rfid_protected":false,"carrier_active":false]
+        var raw:[String:Any]=["schema":"mobile-inventory-review-v1","server_id":server,"snapshot_token":token,"scope_active":true,"ledger_revision":1,"rows":[row],"confirmed_ids":[901],"needs_review_ids":[],"not_scoped_ids":[],"archived_ids":[]]
+        func state()throws->InventoryReviewState{try JSONDecoder().decode(InventoryReviewState.self,from:JSONSerialization.data(withJSONObject:raw))}
+        let confirmed=try state(),selected=try XCTUnwrap(confirmed.rows.first)
+        let pin=try XCTUnwrap(ReviewedLabelPin.make(origin:host,state:confirmed,row:selected,mobileRowIdentity:mobileID))
+        XCTAssertEqual(pin.spoolID,901);XCTAssertEqual(pin.reviewRowIdentity,reviewID);XCTAssertEqual(pin.mobileRowIdentity,mobileID)
+        XCTAssertTrue(pin.matches(origin:host,serverID:server,state:confirmed,mobileRowIdentity:mobileID,fresh:true,eligibleUnbound:true))
+        XCTAssertFalse(pin.matches(origin:host,serverID:server,state:confirmed,mobileRowIdentity:mobileID,fresh:false,eligibleUnbound:true))
+        XCTAssertFalse(pin.matches(origin:host,serverID:server,state:confirmed,mobileRowIdentity:mobileID,fresh:true,eligibleUnbound:false))
+        XCTAssertFalse(pin.matches(origin:host,serverID:server,state:confirmed,mobileRowIdentity:reviewID,fresh:true,eligibleUnbound:true))
+        XCTAssertFalse(pin.matches(origin:"https://other.example.lan",serverID:server,state:confirmed,mobileRowIdentity:mobileID,fresh:true,eligibleUnbound:true))
+        XCTAssertFalse(pin.matches(origin:host,serverID:"00000000-0000-4000-8000-000000000000",state:confirmed,mobileRowIdentity:mobileID,fresh:true,eligibleUnbound:true))
+        row["carrier_active"]=true;raw["rows"]=[row];XCTAssertFalse(pin.matches(origin:host,serverID:server,state:try state(),mobileRowIdentity:mobileID,fresh:true,eligibleUnbound:true))
+        row["carrier_active"]=false;row["marker_valid"]=false;raw["rows"]=[row];XCTAssertNil(ReviewedLabelPin.make(origin:host,state:try state(),row:(try state()).rows[0],mobileRowIdentity:mobileID))
+        row["marker_valid"]=true;row["rfid_protected"]=true;raw["rows"]=[row];XCTAssertNil(ReviewedLabelPin.make(origin:host,state:try state(),row:(try state()).rows[0],mobileRowIdentity:mobileID))
+    }
     func testInventoryReviewExactExistingRoleOnlyAndDurablePending() throws {
         let server="11111111-2222-4333-8444-555555555555",host="https://filament.example.lan",token=String(repeating:"a",count:64),identity=String(repeating:"b",count:64)
         var row:[String:Any]=["spool_id":42,"row_identity":identity,"review_status":"NEEDS_REVIEW","marker_valid":false,"archived":false,"rfid_protected":true,"carrier_active":false]

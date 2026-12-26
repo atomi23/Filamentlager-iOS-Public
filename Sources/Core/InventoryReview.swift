@@ -43,6 +43,23 @@ public struct InventoryReviewState:Codable {
         }
     }
 }
+// Both row identities are retained; they come from distinct verified projections.
+public struct ReviewedLabelPin:Equatable {
+    public let origin:String,serverID:String,reviewRowIdentity:String,mobileRowIdentity:String
+    public let spoolID:Int
+    public static func make(origin:String,state:InventoryReviewState,row:InventoryReviewRow,mobileRowIdentity:String)->Self? {
+        guard ServerEndpoint(origin)?.origin.absoluteString==origin,state.valid,state.scopeActive,state.rows.contains(row),ReviewOperation.hash(mobileRowIdentity),
+              row.reviewStatus=="CONFIRMED",row.markerValid,!row.archived,!row.rfidProtected,row.localSlot==nil,!row.carrierActive else{return nil}
+        return Self(origin:origin,serverID:state.serverID,reviewRowIdentity:row.rowIdentity,mobileRowIdentity:mobileRowIdentity,spoolID:row.spoolID)
+    }
+    public func matchesIdentity(origin:String,serverID:String?,state:InventoryReviewState?,mobileRowIdentity:String?,fresh:Bool)->Bool {
+        guard fresh,self.origin==origin,self.serverID==serverID,self.mobileRowIdentity==mobileRowIdentity,let state,state.valid,state.scopeActive,state.serverID==self.serverID else{return false}
+        return state.rows.contains(where:{$0.spoolID==spoolID && $0.rowIdentity==reviewRowIdentity && $0.reviewStatus=="CONFIRMED" && $0.markerValid && !$0.archived && !$0.rfidProtected && $0.localSlot==nil && !$0.carrierActive})
+    }
+    public func matches(origin:String,serverID:String?,state:InventoryReviewState?,mobileRowIdentity:String?,fresh:Bool,eligibleUnbound:Bool)->Bool {
+        eligibleUnbound && matchesIdentity(origin:origin,serverID:serverID,state:state,mobileRowIdentity:mobileRowIdentity,fresh:fresh)
+    }
+}
 public struct ReviewOperation:Codable,Equatable {
     public let operationID:String
     public let serverID:String

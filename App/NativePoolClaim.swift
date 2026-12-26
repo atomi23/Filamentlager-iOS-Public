@@ -11,6 +11,7 @@ struct PoolClaimInput:Identifiable {
     var manualEntry:Bool=false
     var manualBinding:ManualPoolClaimBinding?=nil
     var expectedServerID:String?=nil
+    var reviewedLabelPin:ReviewedLabelPin?=nil
 }
 private struct PoolExistingReview:Identifiable {let id:Int;let rowIdentity:String;let serverID:String}
 struct NativePoolClaim:View {
@@ -51,11 +52,13 @@ struct NativePoolClaim:View {
     @State private var checkingVerifiedEnrollment=false
     private var manualScopeMatches:Bool {
         guard let expected=input.expectedServerID ?? input.manualBinding?.serverID,model.verifiedServerID==expected else{return false}
+        if let review=input.reviewedLabelPin {guard input.preferredSpoolID==review.spoolID,input.origin==review.origin,model.reviewedLabelIdentityMatches(review) else{return false}}
         guard input.manualEntry else{return true}
         guard let pin=input.manualBinding else{return false}
         return pin.serverID==model.verifiedServerID && pin.spoolID==input.preferredSpoolID && pin.carrierID==input.hc && pin.canonicalURL==input.scannedURL
     }
     private var manualBindingMatches:Bool {
+        guard input.reviewedLabelPin==nil || manualScopeMatches else{return false}
         guard input.manualEntry else{return true}
         guard manualScopeMatches,let pin=input.manualBinding,let ep=model.endpoint,let state=model.carriers else{return false}
         return pin.matches(serverID:model.verifiedServerID,spoolID:pin.spoolID,rowIdentity:model.mobileRow(pin.spoolID)?.rowIdentity,endpoint:ep,state:state)
@@ -113,7 +116,7 @@ struct NativePoolClaim:View {
                     ToolbarItem(placement:.cancellationAction){Button("Schließen"){UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),to:nil,from:nil,for:nil);dismiss()}.disabled(busy)}
                 }
         }
-        .onAppear{if let id=input.preferredSpoolID{physicalIntent = .existing;chosenID=id;selectedRowIdentity=model.mobileRow(id)?.rowIdentity}}
+        .onAppear{if let id=input.preferredSpoolID{physicalIntent = .existing;chosenID=id;selectedRowIdentity=input.reviewedLabelPin?.mobileRowIdentity ?? model.mobileRow(id)?.rowIdentity}}
         .task(id:model.verifiedServerID){
             guard verifiedEnrollmentPin==nil,input.preferredSpoolID==nil,manualScopeMatches,let key=draftLinkKey,
                   let linked=UserDefaults.standard.string(forKey:key),let draft=UUID(uuidString:linked),
@@ -178,6 +181,7 @@ struct NativePoolClaim:View {
                             busy=false;photoStatus="Eingegebener HC-Code nicht mehr frei. Nichts geändert.";return
                         }
                     }
+                    if bound==nil,let review=input.reviewedLabelPin,!model.reviewLabelAllowed(review){busy=false;photoStatus="Bestätigte Rolle nicht mehr frei. Keine Zuordnung gesendet.";return}
                     if bound==nil{await model.claimPool(hc:input.hc,spoolID:id,scan:input.scannedURL,confirmed:true,physicalIntent:physicalIntent,manualBinding:input.manualBinding)}
                     busy=false;continueExactClaim(id,serverID:sid)
                 }
