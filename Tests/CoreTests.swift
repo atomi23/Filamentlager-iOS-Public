@@ -189,6 +189,21 @@ extension CoreTests {
         XCTAssertTrue(restored.edits.isEmpty)
         XCTAssertFalse(restored.acceptReceipt(receipt,id:job.id,origin:origin))
     }
+    func testB30ColorDescriptionAndExplicitVisualApproximation() throws {
+        var d=EnrollmentDraft(origin:"https://filament.example.lan",serverID:nil)
+        d.absorbLabel(LabelFacts.parse("Material: PLA\nFarbe: Grün Metallic\nDurchmesser: 1.75mm"))
+        var gradient=EnrollmentDraft(origin:"https://filament.example.lan",serverID:nil);gradient.absorbLabel(LabelFacts.parse("Material: PLA\nFarbe: Farbwechselnd Lila zu Pink"))
+        XCTAssertEqual(gradient.colorEditorSeed.name,"Farbwechselnd Lila zu Pink");XCTAssertEqual(gradient.colorEditorSeed.hex,"");XCTAssertNil(gradient.color)
+        XCTAssertEqual(d.colorEditorSeed.name,"Grün Metallic");XCTAssertEqual(d.colorEditorSeed.hex,"");XCTAssertFalse(d.colorEditorSeed.exact);XCTAssertNil(d.color)
+        let swatch=try XCTUnwrap(EnrollmentDraftColor.swatches.first(where:{$0.hex=="388E3C"}))
+        XCTAssertTrue(d.chooseVisualSwatch(swatch));XCTAssertEqual(d.color?.name,"Grün Metallic");XCTAssertEqual(d.color?.hex,"388E3C");XCTAssertEqual(d.color?.exactHex,Optional<Bool>.some(false))
+        d.editColorName("Farbwechselnd Lila zu Pink");d.editColorHex("7B1FA2");XCTAssertFalse(d.colorEditorSeed.exact)
+        d=try JSONDecoder().decode(EnrollmentDraft.self,from:JSONEncoder().encode(d));XCTAssertEqual(d.colorEditorSeed.name,"Farbwechselnd Lila zu Pink");XCTAssertEqual(d.colorEditorSeed.hex,"7B1FA2")
+        XCTAssertTrue(d.confirmColorEditor());XCTAssertEqual(d.color?.name,"Farbwechselnd Lila zu Pink");XCTAssertEqual(d.color?.exactHex,Optional<Bool>.some(false));XCTAssertEqual(d.labelFacts?.colorName,"Grün Metallic")
+        d.editColorHex("invalid");XCTAssertFalse(d.confirmColorEditor());XCTAssertEqual(d.color?.hex,"7B1FA2")
+        d.editColorHex("ABC123");d.confirmColorHexEvidence(true);XCTAssertTrue(d.confirmColorEditor());XCTAssertEqual(d.color?.exactHex,Optional<Bool>.some(true));d.editColorHex("112233");XCTAssertFalse(d.colorEditorSeed.exact)
+        d.absorbLabel(LabelFacts.parse("Farbe: Rot"));let conflict=try XCTUnwrap(d.labelConflicts.first(where:{$0.id=="colorName"}));XCTAssertTrue(conflict.options.contains("Rot"));d.resolveLabelConflict("colorName",choosing:"Rot");XCTAssertNil(d.color);XCTAssertEqual(d.colorEditorSeed.name,"Rot");XCTAssertEqual(d.colorEditorSeed.hex,"")
+    }
     func testB30OptionalManualTemperatureReviewAndPersistence() throws {
         var d=EnrollmentDraft(origin:"https://filament.example.lan",serverID:nil)
         XCTAssertTrue(d.temperatureInputValid);XCTAssertNil(ProductLabelEvidence.from(d))

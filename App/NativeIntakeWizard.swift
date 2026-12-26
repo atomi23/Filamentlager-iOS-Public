@@ -83,9 +83,7 @@ private enum IntakePage:Equatable {
     @State private var catalogOptions:[CatalogSuggestion]=[]
     @State private var createVendor=false
     @State private var customColor=Color.gray
-    @State private var customColorName=""
-    @State private var customHex=""
-    @State private var exactHex=false
+    @State private var colorEditorPicked=false
     @State private var replaceDraft=false
     init(model:Lager,input:IntakeWizardInput,onVerified:@escaping(Int)->Void,onExisting:((Int)->Void)?=nil,onDraftChoice:((EnrollmentDraft)->Bool)?=nil,acceptVerified:((VerifiedEnrollmentResult)->Bool)?=nil){
         self.model=model;self.input=input;self.onVerified=onVerified;self.onExisting=onExisting ?? onVerified;self.onDraftChoice=onDraftChoice;self.acceptVerified=acceptVerified
@@ -536,23 +534,26 @@ private enum IntakePage:Equatable {
     private var colorQuestion:some View {
         VStack(spacing:12){
             LazyVGrid(columns:[GridItem(.adaptive(minimum:75))],spacing:10){ForEach(EnrollmentDraftColor.swatches){entry in swatchButton(entry)}}
-            big("Eigene Farbe / HEX"){go(.customColor)}
-            Text("Farbton ausdrücklich auswählen; kein Herstellerfarbcode wird geraten.").font(.caption)
+            if let name=draft.preferredColorDescription{Text("Farbbezeichnung: "+name).font(.headline)}
+            big("Eigene Farbe / HEX"){openColorEditor()}
+            Text("Repräsentativen Farbton auswählen; kein Herstellerfarbcode wird geraten. Der Server speichert hier einen visuellen RGB-Wert, keine Metallic-/Matt-Oberfläche oder mehrere Verlaufsfarben.").font(.caption)
         }
     }
     private func swatchButton(_ entry:EnrollmentDraftColor)->some View {
-        Button{draft.color=entry;nextFact()}label:{
+        Button{if draft.chooseVisualSwatch(entry){nextFact()}else{note="Farbbezeichnung bitte prüfen."}}label:{
             VStack{SpoolGlyph(colors:FilamentColor.read(single:entry.hex,multi:nil),vendor:draft.vendor);Text(entry.name).font(.caption)}
         }.buttonStyle(.plain)
     }
     private var customColorQuestion:some View {
         VStack(spacing:10){
-            TextField("Farbname",text:$customColorName).textFieldStyle(.roundedBorder).focused($activeField,equals:409)
-            ColorPicker("Farbton",selection:$customColor,supportsOpacity:false)
-            Button("Ausgewählten Farbton übernehmen"){if let hex=hexFromColor(){customHex=hex;exactHex=false;applyColor()}}.buttonStyle(.bordered)
-            TextField("6-stelliger RGB-HEX",text:$customHex).textInputAutocapitalization(.characters).textFieldStyle(.roundedBorder).focused($activeField,equals:412)
-            Toggle("Belegter Herstellerfarbcode",isOn:$exactHex)
-            big("HEX übernehmen"){applyColor()}
+            TextField("Farbname / Beschreibung",text:Binding(get:{draft.colorEditorSeed.name},set:{draft.editColorName($0);persistDraft()})).textFieldStyle(.roundedBorder).focused($activeField,equals:409)
+            if let printed=draft.labelFacts?.colorName{Text("Vom Etikett: "+printed).font(.caption)}
+            Text("Ein visueller Näherungsfarbton; Beschreibung kann z. B. Metallic, matt oder Farbwechsel enthalten. Keine automatische HEX-Ableitung.").font(.caption)
+            ColorPicker("Repräsentativen Farbton wählen",selection:Binding(get:{customColor},set:{value in customColor=value;colorEditorPicked=true;if let hex=hexFromColor(){draft.editColorHex(hex);persistDraft()}}),supportsOpacity:false)
+            Button("Ausgewählten Farbton als Näherung übernehmen"){guard colorEditorPicked,let hex=hexFromColor() else{return};draft.editColorHex(hex);applyColor()}.buttonStyle(.bordered).disabled(!colorEditorPicked)
+            TextField("6-stelliger RGB-HEX",text:Binding(get:{draft.colorEditorSeed.hex},set:{draft.editColorHex($0);colorEditorPicked=false;persistDraft()})).textInputAutocapitalization(.characters).textFieldStyle(.roundedBorder).focused($activeField,equals:412)
+            Toggle("Ausdrücklich belegter Hersteller-HEX-Code",isOn:Binding(get:{draft.colorEditorSeed.exact},set:{draft.confirmColorHexEvidence($0);persistDraft()}))
+            big("HEX-Wert übernehmen"){applyColor()}
         }
     }
     private var remainingSourceQuestion:some View {
@@ -621,7 +622,7 @@ private enum IntakePage:Equatable {
             Text("\(draft.vendor ?? "") · \(draft.name)").font(.headline)
             Text("\(draft.material) · \(IntakeDraftPolicy.number(draft.diameterText).map(KnownProductMatchPolicy.displayNumber) ?? "-") mm")
             if let raw=draft.printedLabelSN{Text("Gedrucktes S/N: "+raw).font(.caption);Text("Kann sich wiederholen; eigene HL-ID bleibt eindeutig.").font(.caption).foregroundStyle(.secondary)}
-            if let color=draft.color {HStack{RoundedRectangle(cornerRadius:5).fill(colorFor(color.hex)).frame(width:28,height:23);Text(color.name+" · #"+color.hex)}}
+            if let color=draft.color {HStack{RoundedRectangle(cornerRadius:5).fill(colorFor(color.hex)).frame(width:28,height:23);Text(color.name+" · #"+color.hex)};Text(color.exactHex ? "Bestätigter HEX-Code" : "Gewählte visuelle Näherung. Farbtext bleibt im Entwurf; zentral Produktname und ein RGB-Wert, keine getrennten Finish-/Verlaufsdaten.").font(.caption)}
             Text("Neu / gebraucht: \(draft.condition == .sealed ? "Neu, versiegelt":"Gebraucht")")
             Text("Netto laut Etikett: \(draft.labelNet) g")
             Text("Rest: \(draft.remainingText ?? "offen") g · \(remainingName)")
@@ -827,7 +828,13 @@ private enum IntakePage:Equatable {
     }
     private func colorFor(_ hex:String)->Color {guard let c=FilamentColor.parse(hex) else{return .gray};return Color(red:Double(c.red)/255,green:Double(c.green)/255,blue:Double(c.blue)/255)}
     private func hexFromColor()->String? {var r:CGFloat=0,g:CGFloat=0,b:CGFloat=0,a:CGFloat=0;guard UIColor(customColor).getRed(&r,green:&g,blue:&b,alpha:&a) else{return nil};func c(_ v:CGFloat)->Int{Int((max(0,min(1,v))*255).rounded())};return String(format:"%02X%02X%02X",c(r),c(g),c(b))}
-    private func applyColor(){guard let color=EnrollmentDraftColor.custom(name:customColorName.isEmpty ? "Eigener Farbton":customColorName,hex:customHex,exact:exactHex) else{note="Bitte gültigen 6-stelligen HEX-Wert eingeben.";return};draft.color=color;nextFact()}
+    private func openColorEditor(){
+        let seed=draft.colorEditorSeed
+        colorEditorPicked=EnrollmentDraftColor.custom(name:seed.name,hex:seed.hex,exact:false) != nil
+        if colorEditorPicked{customColor=colorFor(seed.hex)}else{customColor = .gray}
+        go(.customColor)
+    }
+    private func applyColor(){guard draft.confirmColorEditor() else{note="Bitte Farbname und gültigen 6-stelligen HEX-Wert eingeben.";return};nextFact()}
     private func waitForServer() async->Bool {
         var requested=false
         for _ in 0..<120 {

@@ -367,6 +367,9 @@ public struct EnrollmentDraft:Codable,Equatable {
     public var productID:Int?
     public var vendor:String?
     public var color:EnrollmentDraftColor?
+    public var manualColorEditorName:String?
+    public var manualColorEditorHex:String?
+    public var manualColorEditorExact:Bool?
     public var diameterText:String?
     public var densityText:String?
     public var condition:IntakeCondition?
@@ -392,6 +395,28 @@ public extension EnrollmentDraft {
         guard let value=value,let number=Double(value.replacingOccurrences(of:",",with:".")) else{return false};return number.isFinite && number>0
     }
     var labelConflicts:[LabelConflict]{labelFacts?.unresolved ?? []}
+    var preferredColorDescription:String? {
+        [color?.name,labelFacts?.colorName,Optional(name)].compactMap{$0?.trimmingCharacters(in:.whitespacesAndNewlines)}.first{!$0.isEmpty && $0.count<=64}
+    }
+    var colorEditorSeed:(name:String,hex:String,exact:Bool) {
+        (manualColorEditorName ?? preferredColorDescription ?? "",manualColorEditorHex ?? color?.hex ?? "",manualColorEditorExact ?? color?.exactHex ?? false)
+    }
+    mutating func editColorName(_ value:String){manualColorEditorName=value}
+    mutating func editColorHex(_ value:String){manualColorEditorHex=value;manualColorEditorExact=false}
+    mutating func confirmColorHexEvidence(_ confirmed:Bool){
+        manualColorEditorExact=confirmed && EnrollmentDraftColor.custom(name:colorEditorSeed.name,hex:colorEditorSeed.hex,exact:false) != nil
+    }
+    mutating func confirmColorEditor()->Bool {
+        let seed=colorEditorSeed
+        guard let chosen=EnrollmentDraftColor.custom(name:seed.name,hex:seed.hex,exact:seed.exact) else{return false}
+        color=chosen;manualColorEditorName=chosen.name;manualColorEditorHex=chosen.hex;manualColorEditorExact=chosen.exactHex;return true
+    }
+    mutating func chooseVisualSwatch(_ entry:EnrollmentDraftColor)->Bool {
+        guard !entry.exactHex else{return false}
+        let title=manualColorEditorName?.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard let chosen=EnrollmentDraftColor.custom(name:(title?.isEmpty==false ? title:nil) ?? preferredColorDescription ?? entry.name,hex:entry.hex,exact:false) else{return false}
+        color=chosen;manualColorEditorName=chosen.name;manualColorEditorHex=chosen.hex;manualColorEditorExact=false;return true
+    }
     var temperatureInputValid:Bool { reviewedTemperatures().valid }
     func temperatureInput(_ field:LabelTemperatureField)->String {
         if let entered=manualTemperatureInput?[field.rawValue]{return entered}
@@ -457,7 +482,7 @@ public extension EnrollmentDraft {
             if form == .refillPack{carrierKind=nil}
         case "colorName":
             // Text never establishes an RGB value. A different explicit choice needs a fresh swatch.
-            if let selected=color,selected.name.caseInsensitiveCompare(value) != .orderedSame{color=nil}
+            if let selected=color,selected.name.caseInsensitiveCompare(value) != .orderedSame{color=nil;manualColorEditorName=nil;manualColorEditorHex=nil;manualColorEditorExact=nil}
         default:break
         }
     }
@@ -542,7 +567,7 @@ public extension EnrollmentDraft {
     mutating func applyCatalog(_ item:CatalogSuggestion)->Bool {
         guard matchingCatalog([item]).count==1 else{return false}
         if !nonblank(vendor){vendor=item.maker}
-        if color==nil,let hex=item.row.colorHex {color=EnrollmentDraftColor.custom(name:name,hex:hex,exact:false)}
+        if color==nil,let hex=item.row.colorHex {color=EnrollmentDraftColor.custom(name:preferredColorDescription ?? name,hex:hex,exact:false)}
         if densityText==nil,let d=item.row.density,d.isFinite,(0.1...30).contains(d){catalogDensityHint=d;densityText=String(d)}
         // Community catalog hints never claim manufacturer's evidence or auto-confirm estimates.
         return true
