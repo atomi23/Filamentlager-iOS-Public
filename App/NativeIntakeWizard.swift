@@ -69,6 +69,7 @@ private enum IntakePage:Equatable {
         self.model=model;self.input=input;self.onVerified=onVerified;self.onExisting=onExisting ?? onVerified;self.onDraftChoice=onDraftChoice;self.acceptVerified=acceptVerified
         _draft=State(initialValue:input.draft ?? model.makeEnrollmentDraft())
     }
+    @FocusState private var activeField:Int?
     var body:some View {
         NavigationStack {
             ScrollView{VStack(alignment:.leading,spacing:18){
@@ -81,13 +82,14 @@ private enum IntakePage:Equatable {
                 if !note.isEmpty{Text(note).font(.caption).foregroundStyle(.secondary)}
                 Spacer(minLength:12)
                 footer
-            }.padding(20)}.scrollDismissesKeyboard(.interactively).navigationTitle("Rolle erfassen").navigationBarTitleDisplayMode(.inline)
+            }.padding(20)}.formEditingBoundary().scrollDismissesKeyboard(.interactively).navigationTitle("Rolle erfassen").navigationBarTitleDisplayMode(.inline)
                 .toolbar{
                     ToolbarItem(placement:.cancellationAction){Button("Entwurf sichern"){saveAndClose()}.disabled(busy)}
                     ToolbarItemGroup(placement:.keyboard){Spacer();Button("Fertig"){dismissKeyboard()}}
                     ToolbarItem(placement:.primaryAction){if !history.isEmpty{Button("Zurück"){back()}.disabled(busy || hasPending)}}
                 }
         }
+        .onChange(of:page){_ in dismissKeyboard()}
         .task{begin()}
         .task(id:page){
             if page == .review && !hasPending && draft.form == .spool && input.origin==model.origin{
@@ -162,11 +164,11 @@ private enum IntakePage:Equatable {
         case .known:knownQuestion
         case .vendor:vendorQuestion
         case .material:materialQuestion
-        case .name:TextField("Produktname auf Etikett",text:$draft.name).textFieldStyle(.roundedBorder)
+        case .name:TextField("Produktname auf Etikett",text:$draft.name).textFieldStyle(.roundedBorder).focused($activeField,equals:167)
         case .color:colorQuestion
         case .customColor:customColorQuestion
-        case .diameter:TextField("z. B. 1,75 mm",text:Binding(get:{draft.diameterText ?? ""},set:{draft.diameterText=$0})).keyboardType(.decimalPad).textFieldStyle(.roundedBorder)
-        case .nominal:TextField("Nettogewicht in g",text:$draft.labelNet).keyboardType(.decimalPad).textFieldStyle(.roundedBorder)
+        case .diameter:TextField("z. B. 1,75 mm",text:Binding(get:{draft.diameterText ?? ""},set:{draft.diameterText=$0})).keyboardType(.decimalPad).textFieldStyle(.roundedBorder).focused($activeField,equals:170)
+        case .nominal:TextField("Nettogewicht in g",text:$draft.labelNet).keyboardType(.decimalPad).textFieldStyle(.roundedBorder).focused($activeField,equals:171)
         case .remainingSource:remainingSourceQuestion
         case .remainingValue:remainingValueQuestion
         case .densitySource:densitySourceQuestion
@@ -201,7 +203,7 @@ private enum IntakePage:Equatable {
     private var existingRoleQuestion:some View {
         VStack(alignment:.leading,spacing:8){
             Text("Wähle dieselbe physische Rolle. Es wird keine neue HL-ID angelegt.").font(.caption)
-            TextField("HL, Material, Farbe",text:$existingSearch).textFieldStyle(.roundedBorder)
+            TextField("HL, Material, Farbe",text:$existingSearch).textFieldStyle(.roundedBorder).focused($activeField,equals:206)
             ScrollView{VStack(alignment:.leading,spacing:8){
                 ForEach(existingSpools(product:nil).filter{existingSearch.isEmpty || $0.hl.localizedCaseInsensitiveContains(existingSearch) || $0.title.localizedCaseInsensitiveContains(existingSearch)}){spool in
                     existingRoleButton(spool,product:nil)
@@ -276,13 +278,13 @@ private enum IntakePage:Equatable {
                 if let dia=facts.diameter,let old=IntakeDraftPolicy.number(draft.diameterText),dia != old {Text("Durchmesser erkannt: \(dia) mm - bitte prüfen.").font(.caption).foregroundStyle(.orange)}
                 if let net=facts.netGrams,let old=IntakeDraftPolicy.number(draft.labelNet),net != old {Text("Netto erkannt: \(net) g - bitte prüfen.").font(.caption).foregroundStyle(.orange)}
             }
-            TextField("Material",text:$draft.material).textFieldStyle(.roundedBorder)
-            TextField("Name / Farbname",text:$draft.name).textFieldStyle(.roundedBorder)
+            TextField("Material",text:$draft.material).textFieldStyle(.roundedBorder).focused($activeField,equals:281)
+            TextField("Name / Farbname",text:$draft.name).textFieldStyle(.roundedBorder).focused($activeField,equals:282)
             if let vendor=draft.vendor{Text("Hersteller: "+vendor)}
-            TextField("Durchmesser (mm)",text:Binding(get:{draft.diameterText ?? ""},set:{draft.diameterText=$0})).keyboardType(.decimalPad).textFieldStyle(.roundedBorder)
-            TextField("Etikett-Netto (g)",text:$draft.labelNet).keyboardType(.decimalPad).textFieldStyle(.roundedBorder)
-            TextField("Artikelcode (falls vorhanden)",text:$draft.code).textFieldStyle(.roundedBorder).textInputAutocapitalization(.characters)
-            TextField("Gedrucktes S/N (optional)",text:Binding(get:{draft.printedLabelSN ?? ""},set:{draft.printedLabelSN=PrintedManufacturerLabelSN.clean($0)})).textFieldStyle(.roundedBorder).textInputAutocapitalization(.never).autocorrectionDisabled()
+            TextField("Durchmesser (mm)",text:Binding(get:{draft.diameterText ?? ""},set:{draft.diameterText=$0})).keyboardType(.decimalPad).textFieldStyle(.roundedBorder).focused($activeField,equals:284)
+            TextField("Etikett-Netto (g)",text:$draft.labelNet).keyboardType(.decimalPad).textFieldStyle(.roundedBorder).focused($activeField,equals:285)
+            TextField("Artikelcode (falls vorhanden)",text:$draft.code).textFieldStyle(.roundedBorder).textInputAutocapitalization(.characters).focused($activeField,equals:286)
+            TextField("Gedrucktes S/N (optional)",text:Binding(get:{draft.printedLabelSN ?? ""},set:{draft.printedLabelSN=PrintedManufacturerLabelSN.clean($0)})).textFieldStyle(.roundedBorder).textInputAutocapitalization(.never).autocorrectionDisabled().focused($activeField,equals:287)
             if draft.printedLabelSN != nil{Text("Gedrucktes S/N kann sich wiederholen. Es ist keine eindeutige Rollen-ID.").font(.caption).foregroundStyle(.secondary)}
             if let choices=draft.labelFacts?.printedLabelSNCandidates,choices.count>1{Text("Mehrere S/N erkannt. Bei Bedarf eins bestätigen.").font(.caption).foregroundStyle(.orange);ForEach(choices,id:\.self){value in Button(value){draft.printedLabelSN=value}.buttonStyle(.bordered)}}
             if let facts=draft.labelFacts {
@@ -297,14 +299,29 @@ private enum IntakePage:Equatable {
                 if let heat=facts.spoolHeatBelow{Text("Spule: <\(heat) °C (keine Düsentemperatur)").font(.caption)}
                 if let density=facts.density{Text("Dichte laut Etikett: \(density) g/cm³").font(.caption)}
             }
-            Text("Bestätigte Etikettwerte werden nach erfolgreicher Aufnahme zentral gespeichert. Kein automatisch eingestelltes Druckprofil.").font(.caption).foregroundStyle(.secondary)
+            photoAdditionalEvidence
+            Text("Bestätigte Düse/Bett/Spulengrenze werden zentral gespeichert. SKU, Filament-Code, Toleranz und Trocknung sind nur lokale Hinweise. Kein automatisch eingestelltes Druckprofil.").font(.caption).foregroundStyle(.secondary)
             big("Angaben prüfen und weiter"){
+                guard draft.labelConflicts.isEmpty else{note="Widersprüchliche Etikettangaben bitte auswählen oder als Entwurf speichern.";return}
+                if input.forceSpool,draft.condition == .sealed,draft.labelFacts?.isRefill==true{note="Aufdruck meldet Refill. Bitte ohne freien HC-QR als Nachfüllpackung erfassen. Entwurf bleibt erhalten.";return}
                 if (draft.code.isEmpty || EnrollmentOperation.validCode(draft.code)) && PrintedManufacturerLabelSN.valid(draft.printedLabelSN){draft.confirmedLabelEvidence=true;if draft.form==nil{go(.form)}else{afterForm()}}
                 else{note="Artikelcode ungültig. Bitte korrigieren."}
             }
-            Button("Foto erneut aufnehmen"){go(.photo)}.buttonStyle(.borderless)
+            Button("Weiteres Foto ergänzen"){photo=nil;go(.photo)}.buttonStyle(.borderless)
         }}
     }
+    private var photoAdditionalEvidence:some View {VStack(alignment:.leading,spacing:6){
+            if let facts=draft.labelFacts{
+                ForEach(facts.localLabelLines,id:\.self){line in Text(line).font(.caption)}
+                if facts.isRefill != nil{Text("Verpackungsart ist ein Etikett-Hinweis. Die tatsächliche Form bestätigen.").font(.caption)}
+            }
+            ForEach(draft.labelConflicts){conflict in
+                VStack(alignment:.leading,spacing:4){
+                    Text(conflict.title).font(.caption.bold()).foregroundStyle(.orange)
+                    ForEach(conflict.options,id:\.self){value in Button(value){draft.resolveLabelConflict(conflict.id,choosing:value)}.buttonStyle(.bordered)}
+                }
+            }
+    }}
     private func temperatureBandText(_ band:LabelTemperatureBand)->String {
         let temperature="Düse: \(band.min)–\(band.max) °C"
         if let lo=band.speedMin,let hi=band.speedMax{return temperature+" bei \(lo)–\(hi) mm/s"};return temperature
@@ -332,7 +349,11 @@ private enum IntakePage:Equatable {
         catalogOptions=[];nextFact()
     }
     private var formQuestion:some View {
-        VStack(spacing:12){big("Komplettrolle"){draft.form = .spool;afterForm()};big("Nachfüllpackung (Refill)"){draft.form = .refillPack;draft.carrierKind=nil;afterForm()}}
+        VStack(spacing:12){
+            if let refill=draft.labelFacts?.isRefill{Text(refill ? "Etikett-Hinweis: Nachfüllpackung":"Etikett-Hinweis: Komplettrolle").font(.caption)}
+            big("Komplettrolle"){draft.form = .spool;afterForm()}
+            big("Nachfüllpackung (Refill)"){draft.form = .refillPack;draft.carrierKind=nil;afterForm()}
+        }
     }
     private func knownColorHex(_ product:EnrollmentProduct)->String? {
         guard let colors=model.stock.first(where:{$0.filament?.id==product.productID})?.filament?.colors,colors.count==1,let color=colors.first,color.alpha==255 else{return nil}
@@ -378,7 +399,7 @@ private enum IntakePage:Equatable {
     }
     private var vendorQuestion:some View {
         VStack(alignment:.leading,spacing:12){
-            TextField("Hersteller / Marke",text:Binding(get:{draft.vendor ?? ""},set:{draft.vendor=$0})).textFieldStyle(.roundedBorder)
+            TextField("Hersteller / Marke",text:Binding(get:{draft.vendor ?? ""},set:{draft.vendor=$0})).textFieldStyle(.roundedBorder).focused($activeField,equals:383)
             Menu("Vorhandene Hersteller"){
                 ForEach(Array(Set(model.stock.compactMap{$0.filament?.vendor?.name})).sorted(),id:\.self){name in Button(name){draft.vendor=name}}
             }
@@ -386,7 +407,7 @@ private enum IntakePage:Equatable {
     }
     private var materialQuestion:some View {
         VStack(alignment:.leading,spacing:12){
-            TextField("Material",text:$draft.material).textFieldStyle(.roundedBorder)
+            TextField("Material",text:$draft.material).textFieldStyle(.roundedBorder).focused($activeField,equals:391)
             LazyVGrid(columns:[GridItem(.adaptive(minimum:80))]){ForEach(["PLA","PLA+","PETG","ABS","ASA","TPU","HIPS","PC","PA"],id:\.self){mat in Button(mat){draft.material=mat;nextFact()}.buttonStyle(.bordered)}}
         }
     }
@@ -404,10 +425,10 @@ private enum IntakePage:Equatable {
     }
     private var customColorQuestion:some View {
         VStack(spacing:10){
-            TextField("Farbname",text:$customColorName).textFieldStyle(.roundedBorder)
+            TextField("Farbname",text:$customColorName).textFieldStyle(.roundedBorder).focused($activeField,equals:409)
             ColorPicker("Farbton",selection:$customColor,supportsOpacity:false)
             Button("Ausgewählten Farbton übernehmen"){if let hex=hexFromColor(){customHex=hex;exactHex=false;applyColor()}}.buttonStyle(.bordered)
-            TextField("6-stelliger RGB-HEX",text:$customHex).textInputAutocapitalization(.characters).textFieldStyle(.roundedBorder)
+            TextField("6-stelliger RGB-HEX",text:$customHex).textInputAutocapitalization(.characters).textFieldStyle(.roundedBorder).focused($activeField,equals:412)
             Toggle("Belegter Herstellerfarbcode",isOn:$exactHex)
             big("HEX übernehmen"){applyColor()}
         }
@@ -427,7 +448,7 @@ private enum IntakePage:Equatable {
     private var remainingValueQuestion:some View {
         VStack(alignment:.leading,spacing:12){
             Text(draft.remainingProvenance == .measuredNet ? "Nur Filament, nicht Gesamtgewicht mit Spule.":"Deine Schätzung bleibt ausdrücklich als Schätzung gespeichert.").font(.caption)
-            TextField("Restmenge in g",text:Binding(get:{draft.remainingText ?? ""},set:{draft.remainingText=$0;draft.confirmedRemaining=false})).keyboardType(.decimalPad).textFieldStyle(.roundedBorder)
+            TextField("Restmenge in g",text:Binding(get:{draft.remainingText ?? ""},set:{draft.remainingText=$0;draft.confirmedRemaining=false})).keyboardType(.decimalPad).textFieldStyle(.roundedBorder).focused($activeField,equals:432)
             Text("0 bis \(draft.labelNet) g; kein automatisches Übernehmen der Nennmenge bei gebraucht.").font(.caption)
         }
     }
@@ -444,7 +465,7 @@ private enum IntakePage:Equatable {
     }
     private var densityValueQuestion:some View {
         VStack(alignment:.leading,spacing:12){
-            TextField("g/cm³",text:Binding(get:{draft.densityText ?? ""},set:{draft.densityText=$0;draft.confirmedDensityEstimate=false})).keyboardType(.decimalPad).textFieldStyle(.roundedBorder)
+            TextField("g/cm³",text:Binding(get:{draft.densityText ?? ""},set:{draft.densityText=$0;draft.confirmedDensityEstimate=false})).keyboardType(.decimalPad).textFieldStyle(.roundedBorder).focused($activeField,equals:449)
             if draft.densityProvenance == .userApprovedMaterialEstimate,let estimate=IntakeDraftPolicy.materialDensityReference(draft.material){
                 Button("Vorschlag \(String(format:"%.2f",estimate)) g/cm³ übernehmen"){draft.densityText=String(estimate)}.buttonStyle(.bordered)
                 Text("Richtwert, kein Herstellerwert. Automatische Verbrauchsberechnung bleibt für geschätzte Angaben gesperrt.").font(.caption)
@@ -549,7 +570,7 @@ private enum IntakePage:Equatable {
         else if input.preselectedAdditional{guard chooseDraft(draft) else{page = .resume;return};physicalIntent = .additional;page = .condition}
         else{page = .physicalIntent}
     }
-    private func dismissKeyboard(){UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),to:nil,from:nil,for:nil)}
+    private func dismissKeyboard(){activeField=nil;UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),to:nil,from:nil,for:nil)}
     private func go(_ next:IntakePage){dismissKeyboard();if next != .photo{photoTransferTask?.cancel();photoTicket=UUID()};if next != .review{newPhysicalConfirmed=false};if page != next{history.append(page);page=next};note="";persistDraft()}
     private func back(){newPhysicalConfirmed=false;if let previous=history.popLast(){page=previous;note=""}}
     private func persistDraft(){if physicalIntent == .existing{return};if !model.saveEnrollmentDraft(draft){note=model.mobileStatus}}
@@ -680,7 +701,7 @@ private enum IntakePage:Equatable {
     }
     private func submit(){
         dismissKeyboard()
-        guard !busy,!handedOff,input.origin==model.origin,!hasConflict else{return}
+        guard !busy,!handedOff,input.origin==model.origin,!hasConflict,draft.labelConflicts.isEmpty else{return}
         finishVerified();guard !handedOff else{return}
         guard chooseDraft(draft) else{return}
         guard hasPending || (intentServerID != nil && intentServerID==model.verifiedServerID && PhysicalRoleIntakePolicy.permitsNew(intent:physicalIntent,physicalConfirmed:newPhysicalConfirmed)) else{note="Bitte ausdrücklich eine weitere physische Rolle bestätigen.";return}

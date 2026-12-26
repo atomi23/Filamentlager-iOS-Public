@@ -159,7 +159,7 @@ public struct BambuManualOperation:Codable,Equatable {
         payload.removeValue(forKey:"api_version");request.httpBody=try JSONSerialization.data(withJSONObject:payload,options:.sortedKeys);return request
     }
 }
-public struct BambuManualReceipt:Decodable {
+public struct BambuManualReceipt:Codable,Equatable {
     public let status:String
     public let operationID:String?
     public let action:BambuManualAction?
@@ -190,6 +190,7 @@ public struct BambuManualReceipt:Decodable {
     }
 }
 public struct PendingBambuManual:Codable,Identifiable,Equatable {
+    public var matchedReceipt:BambuManualReceipt?=nil
     public var id:String{operation.operationID}
     public let origin:String
     public let serverID:String

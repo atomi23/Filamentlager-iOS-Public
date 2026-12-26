@@ -34,7 +34,8 @@ import SwiftUI
     var body:some View {
         VStack(alignment:.leading,spacing:14){
             if origin != model.origin{Text("Server gewechselt. Keine Zuordnung möglich.")}
-            else if !model.onlineBambuManualEdits.isEmpty{recovery}
+            else if model.onlineBambuManualEdits.contains(where:{$0.spoolID==spoolID}){recovery}
+            else if !model.onlineBambuManualEdits.isEmpty{Text("Andere Rolle noch offen. Den ursprünglichen Vorgang im Menü prüfen.")}
             else if verified{summary}
             else if submitted{pending}
             else if let slot=selected{
@@ -47,7 +48,7 @@ import SwiftUI
             else {destinations}
             if saving || model.busy{ProgressView()}
             if !model.bambuManualStatus.isEmpty{Text(model.bambuManualStatus).font(.caption)}
-            if !fresh && !saving{Button("Serverstand aktualisieren"){Task{await model.refresh(allowReplay:false)}}.buttonStyle(.bordered).disabled(model.busy || model.dataMutationBusy)}
+            if !fresh && !saving && !submitted && inspection==nil{Button("Serverstand aktualisieren"){Task{await model.userRefresh()}}.buttonStyle(.bordered).disabled(model.busy || model.dataMutationBusy)}
         }.interactiveDismissDisabled(saving)
     }
     private var destinations:some View {VStack(alignment:.leading,spacing:9){
@@ -82,7 +83,7 @@ import SwiftUI
             if let id=slot.spoolID,let s=model.stock.first(where:{$0.id==id}){Text(s.hl+" · "+s.title).font(.caption)}
         }else{Text("Der Server erlaubt aktuell keine sichere manuelle Zuordnung dieses Platzes. Kein leerer Platz wird aus einem fehlenden oder widersprüchlichen RFID-Signal abgeleitet.").font(.caption)}
         Text(slot.reason).font(.caption).foregroundStyle(.secondary)
-        Button("Serverstand neu prüfen"){inspection=nil;Task{await model.refresh(allowReplay:false)}}.buttonStyle(.bordered).disabled(model.busy)
+        Button("Serverstand neu prüfen"){inspection=nil;Task{await model.userRefresh()}}.buttonStyle(.bordered).disabled(model.busy)
         Button("Zurück"){inspection=nil}.buttonStyle(.bordered)
     }}
     private func confirmPhysicalSlotClear(_ slot:BambuManualSlot)->some View {VStack(alignment:.leading,spacing:14){
@@ -119,7 +120,11 @@ import SwiftUI
         Text(action == .assign ? "Genau diese physisch vorhandene eigene Rolle ohne Original-RFID liegt jetzt an diesem Platz. Kein anderer Träger ist dort eingelegt.":"Genau diese eigene Rolle ohne Original-RFID wurde physisch entnommen. Die vorhandene Rolle und ihr Restgewicht bleiben im Bestand.")
         big(action == .assign ? "Ja, manuell zuordnen":"Ja, manuell freigeben"){
             guard fresh,let r=revision,let t=token,serverID==model.verifiedServerID else{return};saving=true
-            Task{await model.saveBambuPlacement(spoolID:spoolID,slot:slot.slot,action:action,revision:r,token:t,confirmed:true,slotClearConfirmed:slot.slot != "EXT" && slotClearConfirmed,historicalConfirmed:historicalConfirmed,replacementOriginalID:replacementOriginalID,replacementConfirmed:replacementConfirmed);saving=false;submitted=true}
+            Task{
+                let outcome=await model.saveBambuPlacement(spoolID:spoolID,slot:slot.slot,action:action,revision:r,token:t,confirmed:true,slotClearConfirmed:slot.slot != "EXT" && slotClearConfirmed,historicalConfirmed:historicalConfirmed,replacementOriginalID:replacementOriginalID,replacementConfirmed:replacementConfirmed)
+                saving=false
+                submitted = outcome == .confirmed
+            }
         }.disabled(!canConfirm(slot))
         Button("Zurück / erneut prüfen"){selected=nil;submitted=false;slotClearConfirmed=false}.buttonStyle(.bordered).disabled(saving)
     }}
@@ -141,13 +146,26 @@ import SwiftUI
     }}
     private var pending:some View {VStack(alignment:.leading,spacing:12){
         Text("Zuordnung noch nicht bestätigt").font(.title2.bold());Text("Die Rolle bleibt im Bestand. Kein anderer Platz wird automatisch belegt. Erst nach exakter Serverbestätigung fortfahren.")
-        big("Serverstand erneut prüfen"){Task{await model.refresh(allowReplay:false)}}.disabled(model.busy)
+        big("Serverstand erneut prüfen"){Task{await model.userRefresh()}}.disabled(model.busy)
         Button("Zurück zur Ortswahl"){selected=nil;submitted=false;onBack()}.buttonStyle(.bordered).disabled(!model.onlineBambuManualEdits.isEmpty)
     }}
     private var recovery:some View {VStack(alignment:.leading,spacing:12){
         Text("Offener manueller Bambu-Vorgang").font(.title2.bold())
-        ForEach(model.onlineBambuManualEdits){job in Text(job.operation.slot+" · HL-"+String(format:"%06d",job.spoolID)).font(.caption)
-            if job.status == .uncertain{big("Denselben Vorgang online prüfen"){saving=true;Task{await model.refresh(allowReplay:false);await model.retryBambuManual(job);saving=false}}.disabled(saving)}
+        ForEach(model.onlineBambuManualEdits.filter{$0.spoolID==spoolID}){job in Text(job.operation.slot+" · HL-"+String(format:"%06d",job.spoolID)).font(.caption)
+            if job.status == .uncertain{big("Denselben Vorgang online prüfen"){
+                guard !saving,job.serverID==model.verifiedServerID else{return}
+                saving=true
+                Task{
+                    let outcome=await model.retryBambuManual(job)
+                    if outcome == .confirmed {
+                        selected=model.bambuManual?.slots.first(where:{$0.slot==job.operation.slot})
+                        action=job.operation.action;serverID=job.serverID
+                        replacementOriginalID=job.operation.replacementOriginalSpoolID
+                        submitted=true
+                    }
+                    saving=false
+                }
+            }.disabled(saving)}
             else{Button("Abgelehnten Vorgang abschließen"){model.discardBambuManualConflict(job);selected=nil;submitted=false}.buttonStyle(.bordered).disabled(saving)}
         }
         Text("Keine zweite Vorgangs-ID erzeugen; physische Rolle nicht doppelt zuordnen.").font(.caption)

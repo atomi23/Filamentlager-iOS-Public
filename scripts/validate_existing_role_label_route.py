@@ -2,7 +2,7 @@ from pathlib import Path
 r=Path(__file__).resolve().parents[1]
 s=(r/'App/NativeAssignmentWizard.swift').read_text(encoding='utf8')
 route=s.split('private func routeToSpool',1)[1].split('private func',1)[0]
-assert 'PlacementPolicy.offerExistingLabel' in route and 'stage = .label(id)' in route and 'model.eligiblePoolSpool' not in route, 'stable existing role must not bypass QR due to transient poolReady'
+assert 'routeGuidedRole(id)' in route and 'PlacementPolicy.offerExistingLabel' in s and 'case .unbound:' in s and 'onAction(.label)' in s and 'stage = .label(id)' in route and 'model.eligiblePoolSpool' not in route, 'stable existing role must not bypass QR due to transient poolReady'
 assert 'onSkip:{skipLabelToLocation(id)}' in s, 'explicit skip must not recurse back into label prompt'
 print('PASS existing known role optional label route; no automatic claim')
 
@@ -12,7 +12,7 @@ assert 'public static func offerExistingLabel' in policy
 assert 'public static func boundMatchesSelection' in policy
 assert 'if boundConflict' in p and 'PlacementPolicy.boundMatchesSelection' in p
 assert 'pendingClaim' in p and 'model.retryPool(job)' in p
-assert 'Vorhandenen QR-Code scannen' in s and 'Kein neuer Aufkleber n\u00f6tig' in s
+assert 'Vorhandenen QR-Code scannen' in s and 'Ein passender Aufkleber bleibt erhalten' in s
 print('PASS stable label route, exact selected binding, guided pending retry, no second QR')
 
 m=(r/'App/FilamentlagerApp.swift').read_text(encoding='utf8')
@@ -20,7 +20,7 @@ refill=(r/'App/RefillEditors.swift').read_text(encoding='utf8')
 nfc=(r/'App/NFCController.swift').read_text(encoding='utf8')
 assert 'RefillProofIdentity' in refill and 'proofCurrent' in refill and 'carrierProof=nil' in refill
 assert 'PlacementPolicy.sameServerBinding' in m and 'let serverID:String?' in m
-commit=m.split('func saveSlot(',1)[1].split('func retryPending()',1)[0]
+commit=m.split('func saveSlot(',1)[1].split('func retryPending(expectedID:',1)[0]
 assert all(x in commit for x in ('storageReady','onlineCarrierEdits.isEmpty','onlineRefillEdits.isEmpty','onlinePoolEdits.isEmpty','input.serverID'))
 assert 'messages.count==1' in nfc and 'message.records.count==1' in nfc and 'requireURIRead' in nfc
 assert 'nfc.read(requireURI:true)' in refill

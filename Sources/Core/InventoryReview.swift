@@ -64,7 +64,7 @@ public struct ReviewOperation:Codable,Equatable {
         var r=URLRequest(url:endpoint.url("/mobile/api/v1/inventory-review"));r.httpMethod="POST";r.setValue("application/json",forHTTPHeaderField:"Content-Type");r.setValue(endpoint.origin.absoluteString,forHTTPHeaderField:"Origin");r.httpBody=try JSONEncoder().encode(self);return r
     }
 }
-public struct ReviewReceipt:Decodable {
+public struct ReviewReceipt:Codable,Equatable {
     public let status:String
     public let operationID:String?
     public let serverID:String?
@@ -83,6 +83,7 @@ public struct ReviewReceipt:Decodable {
     }
 }
 public struct PendingReview:Codable,Equatable,Identifiable {
+    public var matchedReceipt:ReviewReceipt?=nil
     public var id:String{operation.operationID}
     public let origin:String
     public let operation:ReviewOperation

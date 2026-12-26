@@ -61,7 +61,7 @@ struct NativeProductEditor:View {
                 if !model.mobileStatus.isEmpty{Text(model.mobileStatus).font(.caption)}
             }
             .disabled(saving)
-            .navigationTitle("Gemeinsames Produkt")
+            .formEditingBoundary().scrollDismissesKeyboard(.interactively).navigationTitle("Gemeinsames Produkt")
             .toolbar{ToolbarItemGroup(placement:.keyboard){Spacer();Button("Fertig"){UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),to:nil,from:nil,for:nil)}};ToolbarItem(placement:.cancellationAction){Button("Schließen"){dismiss()}.disabled(saving)}}
         }.task{
             row=await model.loadProduct(productID,spoolID:spoolID)

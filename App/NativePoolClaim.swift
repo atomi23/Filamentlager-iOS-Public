@@ -19,6 +19,7 @@ struct NativePoolClaim:View {
     let input:PoolClaimInput
     var onContinueCarrier:((CarrierSetupInput)->Void)?=nil
     var onExistingBound:((AliasReplacementInput)->Void)?=nil
+    var onStored:((Int)->Void)?=nil
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @State private var chosenID:Int?
@@ -106,8 +107,11 @@ struct NativePoolClaim:View {
                 else{poolIntentQuestion}
                 if autoPoolChecking{ProgressView("QR-Zuordnung wird automatisch gelesen")}
                 if !model.mutationStatus.isEmpty{Text(model.mutationStatus).font(.caption)}
-            }.navigationTitle("Rolle zuordnen")
-                .toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){dismiss()}.disabled(busy)}}
+            }.formEditingBoundary().scrollDismissesKeyboard(.interactively).navigationTitle("Rolle zuordnen")
+                .toolbar{
+                    ToolbarItemGroup(placement:.keyboard){Spacer();Button("Fertig"){UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),to:nil,from:nil,for:nil)}}
+                    ToolbarItem(placement:.cancellationAction){Button("Schließen"){UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),to:nil,from:nil,for:nil);dismiss()}.disabled(busy)}
+                }
         }
         .onAppear{if let id=input.preferredSpoolID{physicalIntent = .existing;chosenID=id;selectedRowIdentity=model.mobileRow(id)?.rowIdentity}}
         .task(id:model.verifiedServerID){
@@ -161,7 +165,7 @@ struct NativePoolClaim:View {
         .onDisappear{invalidatePoolPhoto()}
         .confirmationDialog("Genau diese Rolle mit diesem QR verbinden?",isPresented:$confirming,titleVisibility:.visible){
             Button("Physische Zuordnung bestätigen"){
-                guard physicalIntent == .existing,manualBindingMatches,let id=selected?.id,let rowPin=selectedRowIdentity,input.origin==model.origin,let sid=model.verifiedServerID,!boundConflict,
+                guard !busy,physicalIntent == .existing,manualBindingMatches,let id=selected?.id,let rowPin=selectedRowIdentity,input.origin==model.origin,let sid=model.verifiedServerID,!boundConflict,
                       PlacementPolicy.boundMatchesSelection(boundFillID:id,preferredSpoolID:input.preferredSpoolID,selectedSpoolID:chosenID) else{return}
                 busy=true
                 Task{
@@ -239,7 +243,7 @@ struct NativePoolClaim:View {
         Section("Vorhandene Rolle"){
             if let spool=model.stock.first(where:{$0.id==id}){Text(spool.hl+" "+spool.title).font(.headline)}
             Text("Rolle oder QR noch nicht freigegeben. Der Aufkleber bleibt derselbe; keine neue Rolle anlegen.")
-            Button("Diesen QR und diese Rolle prüfen"){busy=true;Task{await model.refresh(allowReplay:false);busy=false}}.buttonStyle(.borderedProminent).disabled(model.busy || busy)
+            Button("Diesen QR und diese Rolle prüfen"){guard !busy else{return};busy=true;Task{await model.userRefresh();busy=false}}.buttonStyle(.borderedProminent).disabled(model.busy || busy)
         }
     }
     private func pendingSection(_ job:PendingPool)->some View {
@@ -248,12 +252,12 @@ struct NativePoolClaim:View {
             if let message=job.message{Text(message).font(.caption)}
             if job.status == .uncertain,job.matchedReceipt != nil{
                 Button("Bestandsprüfung erneut lesen"){
-                    guard !autoPoolChecking else{return};autoResumePool=job;busy=true
+                    guard !busy,!autoPoolChecking else{return};autoResumePool=job;busy=true
                     Task{await model.recheckPoolReadOnly(job);busy=false;resumePoolIfReady()}
                 }.buttonStyle(.borderedProminent).disabled(busy || autoPoolChecking || model.busy)
             }else if job.status == .uncertain {
                 Button("Denselben Vorgang online prüfen"){
-                    guard input.origin==model.origin,model.verifiedServerID==job.serverID,!boundConflict else{return}
+                    guard !busy,input.origin==model.origin,model.verifiedServerID==job.serverID,!boundConflict else{return}
                     busy=true;Task{
                         await model.refresh(allowReplay:false)
                         if input.origin==model.origin,model.verifiedServerID==job.serverID,!boundConflict{await model.retryPool(job)}
@@ -398,7 +402,10 @@ struct NativePoolClaim:View {
             if let spool=selected {
                 Text("Ausgewählt: "+spool.hl+" · "+spool.title).font(.headline)
                 MaterialColorSwatches(colors:spool.filament?.colors ?? [],vendor:spool.filament?.vendor?.name,spoolDesign:model.spoolDesign(for:spool))
-                Button("Diese Rolle mit HC verbinden"){confirming=true}.buttonStyle(.borderedProminent).disabled(busy || input.origin != model.origin)
+                if let onStored=onStored,linkedDraftID==nil,draftLinkKey.map({UserDefaults.standard.string(forKey:$0)==nil})==true{
+                    Button("Nur Bestand / Lagerort"){guard !busy,model.freshPhysical,manualScopeMatches,model.onlinePoolEdits.isEmpty,bound==nil,selected?.id==spool.id,model.mobileRow(spool.id)?.rowIdentity==selectedRowIdentity else{return};onStored(spool.id)}.buttonStyle(.borderedProminent)
+                }
+                Button("Diese Rolle mit HC verbinden"){confirming=true}.buttonStyle(.bordered).disabled(busy || input.origin != model.origin)
                 if input.preferredSpoolID==nil && verifiedEnrollmentPin==nil{Button("Andere Rolle auswählen"){chooseExisting()}.buttonStyle(.borderless).disabled(busy)}
             }else{
                 TextField("HL-ID, Material, Farbe",text:$search)

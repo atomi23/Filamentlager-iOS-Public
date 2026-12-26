@@ -22,7 +22,7 @@ print("STATIC_VALIDATION_PASS")
 check("public struct ServerPairing" in source and 'Set(obj.keys)==Set(["type","version","origin","name"])' in source, "exact pairing schema")
 check("anyKeys.numberOfMatches" in source and "ServerEndpoint(origin)" in source, "strict key count and HTTPS validation")
 check("Server speichern und verbinden" in ui and "ServerPairing.parse(value)" in ui and "model.importPairing(profile)" in ui, "explicit QR setup confirmation")
-check("pendingByOrigin[host]=value" in ui and "serverNames[profile.origin]" in ui, "per-host profile with persistent operations")
+check("next[host]=value" in ui and "pendingByOrigin=next" in ui and "guard persistPending(job,host:origin)" in ui and "serverNames[profile.origin]" in ui, "per-host profile with persistent operations")
 print("PAIRING_STATIC_PASS")
 
 # Real Xcode app-icon asset, opaque RGB PNG; no Pillow dependency for CI validation.
@@ -125,7 +125,7 @@ check('.sheet(item:$assignmentInput)' in main and 'assignmentInput==nil' in main
 check('case .claim(let proof)' in assignment and 'onContinueCarrier' in assignment and 'onPlacement' in assignment and 'onVerified' in assignment,"single route transitions without stacking claim/setup/place modals")
 check('onDismiss:{if let raw=cameraCode' in assignment and 'awaitingNFC' in assignment and 'raw==url.absoluteString' in assignment,"scan source provenance and camera dismissal before routing")
 check('PlacementPolicy.eligibleTargets' in assignment and 'SlotOperation.make' in placement and 'slot.spoolID==nil' in placement and 'hasReportedPlacement' in assignment and 'preferredSpoolID:spoolID' in assignment,"exact same-slot guards, no occupied or duplicate role target")
-check('model.saveSlot(input:t,spoolID:spoolID,confirmed:true)' in assignment and 'shelfConfirmed' in assignment and 'model.queueEdit(input,proposed:fields,guidedOnly:true,requiresNoCarrier:requiresNoCarrier)' in assignment,"explicit physical assignment/release and shelf CAS")
+check('model.saveSlot(input:t,spoolID:spoolID,confirmed:true)' in assignment and 'Hier abgelegt · Lagerort bestätigen' in assignment and 'guard shelfAllowed,model.guidedShelfReady' in assignment and 'model.queueEdit(input,proposed:fields,guidedOnly:true,requiresNoCarrier:requiresNoCarrier)' in assignment,"explicit physical assignment/release and shelf CAS")
 check('NativeBambuManualPage' in assignment and 'ordinaryShelf' in placement,"Bambu external feed stays separate from shelf data")
 print("HOME_GUIDED_ASSIGNMENT_STATIC_PASS")
 
@@ -148,7 +148,7 @@ print("V5_ONE_QUESTION_INTAKE_STATIC_PASS")
 
 finish=(ROOT/'App/GuidedCarrierFinish.swift').read_text(encoding='utf-8')
 check('GuidedCarrierFinish(model:model' in assignment and 'case .attach:' in finish and 'case .write:' in finish and 'case .read:' in finish and 'case .activate:' in finish and 'GuidedFinishPolicy.exactAttachment' in finish and 'awaitingRead' in finish and 'awaitingWrite' in finish,"guided HC separate pages and exact proof")
-check('model.activateCarrier(c,verified:scanned,confirmed:attached)' in finish and 'model.onlineCarrierEdits.isEmpty' in finish and 'carrier?.active==true' in finish,"explicit activation, no duplicate reservation and online readback")
+check('model.activateCarrier(c,verified:scanned,confirmed:attached)' in finish and 'model.onlineCarrierEdits.isEmpty' in finish and 'active:carrier?.active' in finish and 'case .storage:' in finish and '$0.currentFillID==input.spoolID && $0.active' in finish,"explicit activation, no duplicate reservation and online readback")
 check('locationVerified' in assignment and 'mobileLocation:model.mobileRow(spoolID)?.fields.location' in assignment and 'model.queuedEdits.contains' in assignment and 'GuidedFinishPolicy.slotVerified' in assignment,"placement summary gated on verified stock/slot readback")
 print("GUIDED_COMPLETION_STATIC_PASS")
 
@@ -169,7 +169,7 @@ print("DAILY_GUIDED_ENTRYPOINTS_STATIC_PASS")
 
 review=(ROOT/'Sources/Core/InventoryReview.swift').read_text(encoding='utf-8');reviewUI=(ROOT/'App/NativeInventoryReview.swift').read_text(encoding='utf-8');design=(ROOT/'App/PresentationViews.swift').read_text(encoding='utf-8')
 check('mobile-inventory-review-v1' in review and 'action:"confirm_one"' in review and 'physical_identity_confirmed' in review and 'stockChanged==false' in review and 'ownershipChanged==false' in review and 'receipt.readback' in main and 'reviewEdits' in source,"inventory review exact existing-role contract and durable readback")
-check('model.confirmReview(row,confirmed:true)' in reviewUI and 'RollInfoPolicy.resolve' in reviewUI and 'model.reviewNeedsIDs' in main and 'model.stock.filter' in main and 'model.refresh(allowReplay:false)' in reviewUI and 'enroll' not in reviewUI,"separate review visibility and exact explicit confirmation, no creation")
+check('model.confirmReview(row,confirmed:true)' in reviewUI and 'RollInfoPolicy.resolve' in reviewUI and 'model.reviewNeedsIDs' in main and 'model.stock.filter' in main and 'model.userRefresh()' in reviewUI and 'enroll' not in reviewUI,"separate review visibility and exact explicit confirmation, no creation")
 check('@AppStorage("filamentlager.appearance")' in main and 'preferredColorScheme' in main and 'Über die App' in main and 'DashboardStatus' in main and 'PrinterGlyph' in main and 'SpoolGlyph' in main and 'hues.isEmpty' in design and 'hues+Array(hues.prefix(1))' in design,"semantic appearance, dashboard, native spool/printer artwork")
 print("REVIEW_DASHBOARD_STATIC_PASS")
 
@@ -186,7 +186,7 @@ check('rearFlange' in design and 'woundBand' in design and 'frontFlange' in desi
 print("PERSPECTIVE_SPOOL_STATIC_PASS")
 
 stockDetail=(ROOT/'App/NativeStockDetail.swift').read_text(encoding='utf-8')
-check('sheet(item:$stockDetail)' in main and 'stockDetail==nil' in main and 'StockDetailAction:Identifiable' in stockDetail and 'sheet(item:$action' in stockDetail and 'model.refresh(allowReplay:false)' in stockDetail,"one dedicated stock detail sheet and safe contextual action routing")
+check('sheet(item:$stockDetail)' in main and 'stockDetail==nil' in main and 'StockDetailAction:Identifiable' in stockDetail and 'sheet(item:$action' in stockDetail and 'model.userRefresh()' in stockDetail,"one dedicated stock detail sheet and safe contextual action routing")
 check('RollInfoPolicy.weightDescription' in stockDetail and 'BambuAliasPolicy.label' in stockDetail and 'NativeAssignmentWizard' in stockDetail and 'DetailNFCWriter' in stockDetail and 'DetailQRReprint' in stockDetail and 'NativeInventoryReview(model:model,origin:input.origin,initialSpoolID:s.id,expectedServerID:sid,expectedRowIdentity:row.rowIdentity)' in stockDetail and 'model.ownNFC' in stockDetail and 'protectedOriginal' in stockDetail,"exact display, guarded existing label actions, review and placement")
 print("STOCK_ROW_DETAILS_STATIC_PASS")
 
@@ -209,7 +209,7 @@ print("PACKAGING_FOIL_SHELF_STATIC_PASS")
 
 evidence=(ROOT/"Sources/Core/LabelEvidence.swift").read_text(encoding="utf8")
 check('confirmed_label_evidence' in evidence and 'expected_evidence' in evidence and 's.evidence==nil || s.evidence==evidence' in evidence,"exact evidence CAS and no overwrite")
-check('captureEvidence(&next' in main and 'submitLabelEvidence(evidenceJob.id)' in main and 'receipt.matches(op)' in main and 'state.productIdentity==op.productIdentity' in main,"durable evidence captured before draft deletion, exact readback")
+check('captureEvidence(&next' in main and 'await submitLabelEvidence(job.id)' in main and '(!onlyUnattempted || $0.operation==nil)' in main and 'receipt.matches(op)' in main and 'state.productIdentity==op.productIdentity' in main,"durable evidence captured before draft deletion, exact readback")
 check('LabelOCR.recognize(bytes)' in intake and 'draft.confirmedLabelEvidence=true' in intake and 'KnownProductMatchPolicy.evaluate' in intake and 'p.valid,p.eligible,p.serverID==verifiedServerID' in source,"one photo explicit recognition review and eligible exact product reuse")
 check('Etikettwerte · kein Druckprofil' in (ROOT/"App/NativeStockDetail.swift").read_text(encoding="utf8"),"label evidence visible without claiming tuned settings")
 check('testConfirmedLabelEvidenceCASAndDurablePending' in (ROOT/"Tests/CoreTests.swift").read_text(encoding="utf8"),"synthetic label evidence tests")
