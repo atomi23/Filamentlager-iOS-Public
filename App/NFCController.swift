@@ -9,15 +9,24 @@ final class NFCController: NSObject, ObservableObject, NFCNDEFReaderSessionDeleg
     @Published private(set) var verifiedWriteURL:URL?
     private var session:NFCNDEFReaderSession?
     private var writeURL:URL?
+    private var replacementOldURL:URL?
     private var ending=false
     private var rewriteMatching=false
     private var requireURIRead=false
     func read(requireURI:Bool=false){start(nil,requireURI:requireURI)}
     func write(_ url:URL,rewriteOwnMatching:Bool=false){start(url,rewriteOwnMatching:rewriteOwnMatching)}
-    func cancel(){session?.invalidate();session=nil;writeURL=nil;result=nil;verifiedWriteURL=nil}
-    private func start(_ url:URL?,rewriteOwnMatching:Bool=false,requireURI:Bool=false){
+    // Only called from a freshly verified alias transaction. Never a general foreign-tag overwrite.
+    func replaceOwnURI(old:URL,new:URL){
+        guard old != new,let parts=URLComponents(url:old,resolvingAgainstBaseURL:false),let host=parts.host,
+              let base=ServerEndpoint("https://"+host+(parts.port.map{":\($0)"} ?? "")),
+              case .carrier(let oldID)=base.classify(old.absoluteString),case .carrier(let newID)=base.classify(new.absoluteString),
+              base.carrierURL(oldID)==old,base.carrierURL(newID)==new else{return}
+        start(new,oldReplacement:old)
+    }
+    func cancel(){session?.invalidate();session=nil;writeURL=nil;replacementOldURL=nil;result=nil;verifiedWriteURL=nil}
+    private func start(_ url:URL?,rewriteOwnMatching:Bool=false,requireURI:Bool=false,oldReplacement:URL?=nil){
         guard Self.available, session==nil else {status="NFC nicht verfügbar oder bereits aktiv";return}
-        ending=false;result=nil;verifiedWriteURL=nil;writeURL=url;rewriteMatching=rewriteOwnMatching;requireURIRead=requireURI
+        ending=false;result=nil;verifiedWriteURL=nil;writeURL=url;replacementOldURL=oldReplacement;rewriteMatching=rewriteOwnMatching;requireURIRead=requireURI
         let s=NFCNDEFReaderSession(delegate:self, queue:DispatchQueue.main,invalidateAfterFirstRead:false)
         s.alertMessage=url == nil ? "NFC-Aufkleber an das iPhone halten":"Eigenen leeren oder bereits richtig beschrifteten HC-Tag anhalten"
         session=s;s.begin()
@@ -61,7 +70,7 @@ final class NFCController: NSObject, ObservableObject, NFCNDEFReaderSessionDeleg
     }
     func readerSession(_ session:NFCNDEFReaderSession,didInvalidateWithError error:Error){
         guard self.session === session else{return}
-        if !ending{status=diagnostic("NFC-Sitzung beendet",error)};self.session=nil;writeURL=nil
+        if !ending{status=diagnostic("NFC-Sitzung beendet",error)};self.session=nil;writeURL=nil;replacementOldURL=nil
     }
     func readerSession(_ session:NFCNDEFReaderSession,didDetectNDEFs messages:[NFCNDEFMessage]){
         guard self.session === session,writeURL==nil else{return}
@@ -93,7 +102,9 @@ final class NFCController: NSObject, ObservableObject, NFCNDEFReaderSessionDeleg
                     let url=self.writeURL
                     let observed=self.evidence(message,error:error,url:url)
                     let action=NDEFPolicy.decide(access:access,evidence:observed,writeRequested:url != nil,rewriteMatching:self.rewriteMatching)
-                    switch action {
+                    let exactOld=self.replacementOldURL.map{old in error==nil && message?.records.count==1 && message?.records.first?.wellKnownTypeURIPayload()==old}==true
+                    let verifiedAction:NDEFAction=(url != nil && exactOld && access == .readWrite) ? .rewriteMatching:action
+                    switch verifiedAction {
                     case .emptyWritable:self.finish(s,"NFC-Aufkleber leer und beschreibbar",ok:true)
                     case .emptyReadOnly:self.finish(s,"NFC-Aufkleber leer, jedoch schreibgeschützt",ok:true)
                     case .readContent:

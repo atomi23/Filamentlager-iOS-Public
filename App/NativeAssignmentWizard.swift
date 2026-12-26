@@ -2,7 +2,7 @@ import SwiftUI
 import Combine
 
 struct AssignmentInput:Identifiable {
-    enum Intent:Equatable {case newRoll,placement}
+    enum Intent:Equatable {case newRoll,placement,guided}
     let id=UUID()
     let origin:String
     let intent:Intent
@@ -12,16 +12,23 @@ struct AssignmentInput:Identifiable {
     var carrierSetup:CarrierSetupInput?=nil
     var labelServerID:String?=nil
 }
-private enum AssignmentStage {
-    case scan, claim(PoolClaimInput), setup(CarrierSetupInput), location(Int), shelf(Int), intake(IntakeWizardInput), label(Int), pack(Int)
+private struct GuidedRoleInput {
+    let origin:String,serverID:String,rowIdentity:String
+    let spoolID:Int
 }
-struct NativeAssignmentWizard:View {
+private enum GuidedRoleAction {case label,carrier,placement,pack,detail,refill,originalPending,aliasReplacement}
+private enum AssignmentStage {
+    case scan, claim(PoolClaimInput), setup(CarrierSetupInput), location(Int), shelf(Int), intake(IntakeWizardInput), label(Int), pack(Int), guidedRole(GuidedRoleInput), guidedDetail(Int), guidedRefill(RefillSetupInput), guidedAliasReplacement(Int)
+}
+@MainActor struct NativeAssignmentWizard:View {
     @ObservedObject var model:Lager
     @ObservedObject var nfc:NFCController
     let input:AssignmentInput
+    var onOpenPending:(()->Void)?=nil
     @Environment(\.dismiss) private var dismiss
     @State private var stage:AssignmentStage = .scan
     @State private var started=false
+    @State private var guidedServerID:String?
     var body:some View {
         stageContent.onAppear {
             guard !started else{return};started=true
@@ -34,7 +41,7 @@ struct NativeAssignmentWizard:View {
         }
     }
     private var labelServerChanged:Bool {
-        guard let expected=input.labelServerID,let actual=model.verifiedServerID else{return false}
+        guard let expected=input.labelServerID ?? guidedServerID,let actual=model.verifiedServerID else{return false}
         return expected != actual
     }
     @ViewBuilder private var stageContent:some View {
@@ -43,12 +50,23 @@ struct NativeAssignmentWizard:View {
         }else{
             switch stage {
             case .scan:
-                AssignmentScanPage(model:model,nfc:nfc,intent:input.intent,onSpool:routeToSpool,onPool:{stage = .claim($0)},onNew:{stage = .intake(IntakeWizardInput(origin:input.origin))})
+                AssignmentScanPage(model:model,nfc:nfc,intent:input.intent,onSpool:routeToSpool,onPool:{proof in
+                    if input.intent == .guided{guard pinGuidedServer() else{return}}
+                    stage = .claim(proof)
+                },onNew:{
+                    if input.intent == .guided{guard pinGuidedServer() else{return}}
+                    stage = .intake(IntakeWizardInput(origin:input.origin))
+                })
             case .claim(let proof):
                 // Replaces the content of this one sheet rather than presenting another assignment sheet.
                 NativePoolClaim(model:model,nfc:nfc,input:proof,onContinueCarrier:{value in stage = .setup(value)})
             case .setup(let carrier):
                 GuidedCarrierFinish(model:model,nfc:nfc,input:carrier,onPlacement:{id in stage = .location(id)})
+            case .guidedRole(let role):
+                GuidedRolePage(model:model,role:role,onAction:{next in routeGuidedAction(role,next)},onBack:{nfc.cancel();stage = .scan})
+            case .guidedDetail(let id):NativeStockDetail(model:model,input:StockDetailInput(origin:input.origin,spoolID:id))
+            case .guidedRefill(let refill):NativeRefillWorkflow(model:model,nfc:nfc,input:refill)
+            case .guidedAliasReplacement(let id):AliasReplacementAvailabilityPage(model:model,nfc:nfc,origin:input.origin,spoolID:id)
             case .location(let id):
                 NativePlacementPage(model:model,origin:input.origin,spoolID:id,onRescan:{nfc.cancel();stage = .scan})
             case .shelf(let id):
@@ -66,15 +84,66 @@ struct NativeAssignmentWizard:View {
         model.onlinePoolEdits.contains(where:{$0.operation.action == .claimCarrier && $0.operation.fillID==id})
     }
     private func routeNewRoll(_ id:Int){
-        guard model.origin==input.origin,model.verifiedServerID != nil else{stage = .scan;return}
+        guard model.origin==input.origin,model.verifiedServerID != nil,!labelServerChanged else{stage = .scan;return}
         if hasPendingClaimForRole(id){stage = .label(id);return}
         if model.carriers?.carriers.contains(where:{$0.currentFillID==id})==true{routeToSpool(id)}
         else if model.carriers?.rows?.first(where:{$0.id==id})?.packageForm=="refill"{stage = .pack(id)}
         else{stage = .label(id)}
     }
+    private func pinGuidedServer()->Bool{
+        guard input.origin==model.origin,model.freshPhysical,let sid=model.verifiedServerID,guidedServerID==nil || guidedServerID==sid else{return false}
+        guidedServerID=sid;return true
+    }
+    private func routeGuidedRole(_ id:Int){
+        guard pinGuidedServer(),let sid=guidedServerID,let row=model.mobileRow(id),model.stock.filter({$0.id==id && $0.archived != true}).count==1 else{return}
+        let role=GuidedRoleInput(origin:input.origin,serverID:sid,rowIdentity:row.rowIdentity,spoolID:id)
+        if model.aliasRequiresV2(id){
+            stage = .guidedAliasReplacement(id);return
+        }
+        stage = .guidedRole(role)
+        switch GuidedRolePage.route(model:model,role:role){
+        case .unbound,.pendingLabel:routeGuidedAction(role,.label)
+        case .packagingFoil:
+            if model.aliasFresh && model.aliasCanBegin(spoolID:id){break}
+            routeGuidedAction(role,.carrier)
+        case .pendingCarrier,.inactiveCarrier:routeGuidedAction(role,.carrier)
+        default:break
+        }
+    }
+    private func routeGuidedAction(_ role:GuidedRoleInput,_ next:GuidedRoleAction){
+        // Re-evaluate the exact physical role at the moment of navigation. The destination itself still validates before any write.
+        guard role.origin==model.origin,role.serverID==model.verifiedServerID,model.freshPhysical,
+              model.mobileRow(role.spoolID)?.rowIdentity==role.rowIdentity else{return}
+        let plan=GuidedRolePage.route(model:model,role:role)
+        let id=role.spoolID
+        switch next{
+        case .label:guard plan == .unbound || plan == .pendingLabel else{return};stage = .label(id)
+        case .carrier:
+            guard [.pendingCarrier,.packagingFoil,.inactiveCarrier].contains(plan) else{return}
+            if let c=model.carriers?.carriers.first(where:{$0.currentFillID==id}){
+                stage = .setup(CarrierSetupInput(origin:input.origin,spoolID:id,expectedCarrierID:c.id,expectedEpoch:c.epoch,expectedServerID:role.serverID))
+            }else if plan == .pendingCarrier{
+                stage = .setup(CarrierSetupInput(origin:input.origin,spoolID:id))
+            }
+        case .placement:
+            guard [.activeCarrier,.locationOnly].contains(plan) else{return};stage = .location(id)
+        case .pack:guard plan == .refillPack else{return};stage = .pack(id)
+        case .detail:guard plan == .protectedOriginal || plan == .activeCarrier || plan == .held else{return};stage = .guidedDetail(id)
+        case .refill:
+            guard plan == .activeCarrier,let c=model.carriers?.carriers.first(where:{$0.currentFillID==id && $0.active}),model.stock.first(where:{$0.id==id})?.remainingWeight==0 else{return}
+            stage = .guidedRefill(RefillSetupInput(origin:input.origin,carrierID:c.id))
+        case .aliasReplacement:
+            guard [.activeCarrier,.packagingFoil,.inactiveCarrier].contains(plan) else{return};stage = .guidedAliasReplacement(id)
+        case .originalPending:
+            guard plan == .pendingOther || plan == .held else{return}
+            if let onOpenPending{onOpenPending()}else{stage = .guidedDetail(id)}
+        }
+    }
     private func routeToSpool(_ id:Int){
+        if input.intent == .guided{routeGuidedRole(id);return}
         guard input.origin==model.origin,model.stock.contains(where:{$0.id==id && $0.archived != true}) else{stage = .scan;return}
         nfc.cancel()
+        if model.aliasRequiresV2(id){stage = .guidedAliasReplacement(id);return}
         if hasPendingClaimForRole(id){stage = .label(id);return}
         if let carrier=model.carriers?.carriers.first(where:{$0.currentFillID==id}) {
             if carrier.active {stage = .location(id)}
@@ -91,7 +160,7 @@ struct NativeAssignmentWizard:View {
     }
 }
 
-private struct AssignmentScanPage:View {
+@MainActor private struct AssignmentScanPage:View {
     @ObservedObject var model:Lager
     @ObservedObject var nfc:NFCController
     let intent:AssignmentInput.Intent
@@ -107,6 +176,13 @@ private struct AssignmentScanPage:View {
     @State private var choiceCode:String?
     @State private var search=""
     @State private var showInventory=false
+    @State private var guidedChecking=false
+    @State private var guidedRequest:UUID?
+    @State private var guidedScanServer:String?
+    @Environment(\.scenePhase) private var scenePhase
+    private var guidedReady:Bool {
+        intent != .guided || (model.freshPhysical && guidedScanServer != nil && model.verifiedServerID==guidedScanServer && !model.busy && !guidedChecking)
+    }
     private var choices:[Spool] {
         model.stock.filter{spool in
             if let code=choiceCode,spool.filament?.articleNumber?.caseInsensitiveCompare(code) != .orderedSame{return false}
@@ -116,11 +192,19 @@ private struct AssignmentScanPage:View {
     var body:some View {
         NavigationStack {
             List {
+                if intent == .guided{
+                    Section{
+                        Text("Was liegt vor dir?").font(.title2.bold())
+                        Text("Erst die physische Rolle erkennen. Die App prüft den aktuellen Serverstand und zeigt nur den passenden nächsten Schritt.").font(.caption)
+                        if !guidedReady{Text("Serverstand wird geprüft. Keine Zuordnung gesendet.").font(.caption);Button("Serverstand prüfen"){Task{await refreshGuidedScan()}}.disabled(model.busy || guidedChecking)}
+                        Button("Neue Rolle aufnehmen"){if guidedReady{onNew()}}.buttonStyle(.borderless).disabled(!guidedReady)
+                    }
+                }
                 Section(intent == .newRoll ? "Freien HC-QR zuerst scannen":"Rolle erkennen"){
-                    Button("QR / Barcode mit Kamera scannen"){awaitingNFC=false;nfc.cancel();cameraCode=nil;camera=true}.buttonStyle(.borderless)
-                    Button("NFC-Tag lesen"){nfc.cancel();awaitingNFC=true;nfc.read()}.buttonStyle(.borderless).disabled(!NFCController.available)
+                    Button("QR / Barcode mit Kamera scannen"){awaitingNFC=false;nfc.cancel();cameraCode=nil;camera=true}.buttonStyle(.borderless).disabled(!guidedReady)
+                    Button("NFC-Tag lesen"){nfc.cancel();awaitingNFC=true;nfc.read()} .buttonStyle(.borderless).disabled(!NFCController.available || !guidedReady)
                     TextField("HL- oder HC-ID eingeben",text:$manual).textInputAutocapitalization(.never).autocorrectionDisabled()
-                    Button("Bekannte Rolle prüfen"){awaitingNFC=false;nfc.cancel();resolve(manual,cameraProof:false)}.buttonStyle(.borderless)
+                    Button("Bekannte Rolle prüfen"){awaitingNFC=false;nfc.cancel();resolve(manual,cameraProof:false)}.buttonStyle(.borderless).disabled(!guidedReady)
                     Text(nfc.status).font(.caption)
                     if !status.isEmpty{Text(status).font(.caption)}
                 }
@@ -135,19 +219,94 @@ private struct AssignmentScanPage:View {
                     ForEach(choices){spool in spoolRow(spool)}
                     }
                 }
-            }.navigationTitle(intent == .newRoll ? "Neue Rolle":"Rolle zuweisen / umsetzen")
-                .toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){nfc.cancel();dismiss()}}}
+            }.navigationTitle(intent == .guided ? "Geführter Assistent":(intent == .newRoll ? "Neue Rolle":"Rolle zuweisen / umsetzen"))
+                .toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){guidedRequest=nil;nfc.cancel();dismiss()}}}
         }
         .sheet(isPresented:$camera,onDismiss:{if let raw=cameraCode{cameraCode=nil;resolve(raw,cameraProof:true)}}){CodeScanner{raw in cameraCode=raw;camera=false}}
         .onReceive(nfc.$result.compactMap{$0}){raw in guard awaitingNFC else{return};awaitingNFC=false;resolve(raw,cameraProof:false)}
-        .onDisappear{if awaitingNFC{nfc.cancel()}}
+        .task{if intent == .guided{await refreshGuidedScan()}}
+        .onChange(of:scenePhase){phase in if intent == .guided,phase == .active{Task{await refreshGuidedScan()}}}
+        .onChange(of:model.verifiedServerID){sid in
+            guard intent == .guided,model.freshPhysical,let sid else{return}
+            if guidedScanServer==nil{guidedScanServer=sid}
+            else if guidedScanServer != sid{status="Serveridentität geändert. Assistent neu öffnen."}
+        }
+        .interactiveDismissDisabled(intent == .guided && guidedChecking)
+        .onDisappear{guidedRequest=nil;if awaitingNFC{nfc.cancel()}}
     }
     private func spoolRow(_ spool:Spool)->some View {
-        Button{onSpool(spool.id)}label:{
+        Button{if intent == .guided{resolveGuided(spool.hl,cameraProof:false)}else{onSpool(spool.id)}}label:{
             VStack(alignment:.leading,spacing:4){Text(spool.hl+" · "+spool.title).font(.headline);MaterialColorSwatches(colors:spool.filament?.colors ?? [],vendor:spool.filament?.vendor?.name,spoolDesign:model.spoolDesign(for:spool));Text(spool.location ?? "Ort unbekannt").font(.caption)}
-        }.buttonStyle(.borderless)
+        }.buttonStyle(.borderless).disabled(!guidedReady)
+    }
+    private func refreshGuidedScan() async{
+        guard !guidedChecking,!model.busy,let ep=model.endpoint else{return}
+        let host=ep.origin.absoluteString
+        guidedChecking=true;await model.refresh(allowReplay:false);guidedChecking=false
+        guard host==model.origin,model.freshPhysical,let sid=model.verifiedServerID else{return}
+        if guidedScanServer==nil{guidedScanServer=sid}
+        else if guidedScanServer != sid{status="Serveridentität geändert. Assistent neu öffnen."}
+    }
+    private func resolveGuided(_ raw:String,cameraProof:Bool){
+        guard guidedReady,let sid=guidedScanServer,let ep=model.endpoint else{status="Serverstand fehlt. Bitte zuerst prüfen.";return}
+        let request=UUID(),host=model.origin
+        guidedRequest=request;guidedChecking=true;choiceCode=nil;status=""
+        Task{
+            await model.refresh(allowReplay:false);guidedChecking=false
+            guard guidedRequest==request,host==model.origin,model.verifiedServerID==sid,model.freshPhysical,let state=model.carriers else{status="Server oder Rolle nicht mehr eindeutig. Nichts geändert.";return}
+            if model.aliasFresh,case .carrier(let ref)=ep.classify(raw){
+                let alias=await model.aliasLookup(ref,host:host,serverID:sid)
+                guard guidedRequest==request,host==model.origin,model.verifiedServerID==sid else{return}
+                guard let alias=alias else{guidedRequest=nil;status="Alias-Serverbeleg fehlt. Keine alte Zuordnung verwenden.";return}
+                if alias.status=="RETIRED"{guidedRequest=nil;status="Dieser QR wurde stillgelegt. Bitte den neuen aktuellen Aufkleber scannen.";return}
+                if alias.status=="REPLACEMENT_PENDING" || (alias.status=="CURRENT" && (alias.generation ?? 0)>1){
+                    guidedRequest=nil
+                    guard let fill=alias.fillID,model.aliasCarrier(spoolID:fill)?.id==alias.stableCarrierID else{status="Rolle nicht eindeutig bestätigt.";return}
+                    onSpool(fill);return
+                }
+                guard alias.status=="CURRENT" || alias.status=="RESERVED" else{guidedRequest=nil;status="QR nicht eindeutig oder frei.";return}
+            }
+            guidedRequest=nil
+            let identity=RollInfoPolicy.resolve(raw,endpoint:ep,stock:model.stock,carriers:state)
+            if cameraProof,case .carrier(let ref)=ep.classify(raw),let u=ep.carrierURL(ref),raw==u.absoluteString,
+               let job=PlacementPolicy.exactPendingClaim(model.onlinePoolEdits,origin:host,serverID:sid,carrierID:ref,spoolID:nil),let fill=job.operation.fillID{
+                onPool(PoolClaimInput(origin:host,hc:ref,scannedURL:u,preferredSpoolID:fill));return
+            }
+            switch identity{
+            case .spool(let id),.carrier(_,let id,_):onSpool(id)
+            case .pack(_,let id,let consumed):
+                if consumed{status="Dieses Refill wurde bereits übernommen. Bitte den aktuellen HC-QR der Rolle lesen."}else{onSpool(id)}
+            case .freeCarrier(let ref):
+                guard cameraProof,state.poolAvailable,let u=ep.carrierURL(ref),raw==u.absoluteString else{status="Ein freier QR muss mit der Kamera vom Aufkleber gelesen werden.";return}
+                onPool(PoolClaimInput(origin:host,hc:ref,scannedURL:u,preferredSpoolID:nil))
+            case .unknown:
+                if case .product(let code)=ep.classify(raw){choiceCode=code;showInventory=true;status="Artikel erkannt, noch keine physische Rolle. Passende vorhandene Rolle auswählen oder neu aufnehmen."}
+                else{status="Keine eindeutige Rolle. Den genauen QR/HL-Code prüfen oder aus dem Bestand auswählen."}
+            }
+        }
     }
     private func resolve(_ raw:String,cameraProof:Bool){
+        if intent == .guided{resolveGuided(raw,cameraProof:cameraProof);return}
+        guard let ep=model.endpoint else{return}
+        if model.aliasFresh,let sid=model.verifiedServerID,case .carrier(let ref)=ep.classify(raw){
+            let host=model.origin,request=UUID()
+            guidedRequest=request;guidedChecking=true
+            Task{
+                let a=await model.aliasLookup(ref,host:host,serverID:sid)
+                guard guidedRequest==request,host==model.origin,model.verifiedServerID==sid else{return}
+                guidedRequest=nil;guidedChecking=false
+                guard let a=a else{status="Alias-Serverbeleg fehlt.";return}
+                if a.status=="RETIRED"{status="Alter QR stillgelegt. Neuer QR erforderlich.";return}
+                if a.status=="REPLACEMENT_PENDING" || (a.status=="CURRENT" && (a.generation ?? 0)>1){
+                    guard let id=a.fillID,model.aliasCarrier(spoolID:id)?.id==a.stableCarrierID else{return};onSpool(id);return
+                }
+                resolveLegacy(raw,cameraProof:cameraProof)
+            }
+            return
+        }
+        resolveLegacy(raw,cameraProof:cameraProof)
+    }
+    private func resolveLegacy(_ raw:String,cameraProof:Bool){
         guard let ep=model.endpoint else{return}
         choiceCode=nil;let scan=ep.classify(raw)
         if cameraProof,case .carrier(let ref)=scan,let url=ep.carrierURL(ref),raw==url.absoluteString,
@@ -170,6 +329,107 @@ private struct AssignmentScanPage:View {
     }
 }
 
+@MainActor private struct GuidedRolePage:View {
+    @ObservedObject var model:Lager
+    let role:GuidedRoleInput
+    let onAction:(GuidedRoleAction)->Void
+    let onBack:()->Void
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var kind:CarrierKindSnapshot?
+    @MainActor static func route(model:Lager,role:GuidedRoleInput)->GuidedRoleRoute{
+        guard role.origin==model.origin,role.serverID==model.verifiedServerID,model.mobileRow(role.spoolID)?.rowIdentity==role.rowIdentity,let ep=model.endpoint else{return .held}
+        let pools=model.onlinePoolEdits.filter{$0.operation.fillID==role.spoolID}
+        let attachments=model.onlineCarrierEdits.filter{$0.operation.fillID==role.spoolID}
+        let pool=pools.count==1 && pools.first?.status == .uncertain && pools.first?.serverID==role.serverID
+        let current=model.carriers?.carriers.first(where:{$0.currentFillID==role.spoolID})
+        let attachment=attachments.count==1 && attachments.first.map{job in
+            guard job.status == .uncertain,job.serverID==role.serverID else{return false}
+            if job.operation.action == .issue{return current==nil || job.matchedReceipt?.carrierID==current?.id}
+            return current?.id==job.operation.carrierRef && current?.epoch==job.operation.epoch
+        }==true
+        let other=(model.hasShelfPendingWork(spoolID:role.spoolID) && !pool && !attachment) || (pool && attachment) ||
+            model.pending?.spoolID==role.spoolID || model.onlineBambuManualEdits.contains(where:{$0.spoolID==role.spoolID}) ||
+            model.onlineRefillEdits.contains(where:{$0.operation.oldFillID==role.spoolID || $0.operation.newFillID==role.spoolID}) ||
+            model.queuedEdits.contains(where:{$0.operation.spoolID==role.spoolID}) ||
+            model.onlinePoolEdits.contains(where:{$0.operation.fillID != role.spoolID}) || model.onlineCarrierEdits.contains(where:{$0.operation.fillID != role.spoolID})
+        return GuidedRolePolicy.classify(fresh:model.freshPhysical,stock:model.stock,spoolID:role.spoolID,endpoint:ep,slots:model.slots,carriers:model.carriers,pendingLabel:pool,pendingCarrier:attachment,pendingOther:other)
+    }
+    private var plan:GuidedRoleRoute{Self.route(model:model,role:role)}
+    private var spool:Spool?{model.stock.first(where:{$0.id==role.spoolID && $0.archived != true})}
+    private var ready:Bool{model.freshPhysical && role.serverID==model.verifiedServerID && !model.busy && !model.dataMutationBusy && !model.mutationBusy}
+    var body:some View {
+        NavigationStack{
+            ScrollView{VStack(alignment:.leading,spacing:16){
+                if let s=spool{Text(s.hl+" · "+s.title).font(.headline);MaterialColorSwatches(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name,spoolDesign:model.spoolDesign(for:s));Text(RollInfoPolicy.weightDescription(s)).font(.caption)}
+                nextStep
+                Button("Zurück zur Rollenauswahl",action:onBack).buttonStyle(.bordered)
+            }.padding(20)}.navigationTitle("Nächster Schritt").navigationBarTitleDisplayMode(.inline)
+                .toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){dismiss()}}}
+        }.task{await loadKind()}
+         .onChange(of:scenePhase){phase in if phase == .active{Task{await model.refresh(allowReplay:false);await loadKind()}}}
+    }
+    private func loadKind() async{
+        guard role.origin==model.origin,role.serverID==model.verifiedServerID else{return}
+        let result=await model.readCarrierKind(spoolID:role.spoolID)
+        guard role.origin==model.origin,role.serverID==model.verifiedServerID,result?.spoolID==role.spoolID,result?.rowIdentity==role.rowIdentity else{kind=nil;return}
+        kind=result
+    }
+    private func primary(_ title:String,_ action:GuidedRoleAction)->some View {
+        Button{onAction(action)}label:{Text(title).frame(maxWidth:.infinity,minHeight:44)}.buttonStyle(.borderedProminent).controlSize(.large).disabled(!ready)
+    }
+    @ViewBuilder private var nextStep:some View{
+        switch plan{
+        case .pendingLabel:
+            Text("QR-Zuordnung noch offen").font(.title2.bold());Text("Denselben vorgedruckten Aufkleber lesen. Keine neue ID.")
+            primary("Denselben QR prüfen",.label)
+        case .pendingCarrier:
+            Text("Bestandsbestätigung steht aus").font(.title2.bold());Text("Der Originalvorgang wird geprüft. Keine zweite Anfrage.")
+            primary("Vorgang fortsetzen",.carrier)
+        case .pendingOther:
+            Text("Ein Vorgang ist noch offen").font(.title2.bold());Text("Zuerst den bestehenden Vorgang klären, nicht erneut zuordnen.")
+            primary("Offenen Vorgang anzeigen",.originalPending)
+        case .protectedOriginal:
+            Text("Original-Bambu-RFID geschützt").font(.title2.bold());Text("Keine manuelle RFID- oder Druckerzuordnung. Details und freigegebene Beschreibung ansehen.")
+            primary("Rollen-Info / Spulentyp",.detail)
+        case .unbound:
+            Text("Rolle erfasst, QR noch nicht zugeordnet").font(.title2.bold());Text("Vorhandenen freien QR scannen oder exakten HC-Code eingeben. Danach Verpackungszustand und Lagerort.")
+            primary("QR-Etikett zuordnen",.label)
+        case .packagingFoil:
+            Text("Noch eingeschweißt").font(.title2.bold());Text("Gleiche HC-ID, QR auf Folie. Erst nach Auspacken optional NFC und Aktivierung.")
+            primary("Verpackung / Etikett fortsetzen",.carrier)
+            Button("QR auf Folie ersetzen"){onAction(.aliasReplacement)}.buttonStyle(.bordered).disabled(!ready)
+        case .inactiveCarrier:
+            Text("Etikett bereits zugeordnet").font(.title2.bold());Text("Noch eingeschweißt oder ausgepackt? Den echten Zustand bestätigen; keine neue ID.")
+            primary("Verpackungszustand wählen",.carrier)
+        case .activeCarrier:
+            Text("Träger aktiv").font(.title2.bold())
+            if spool?.remainingWeight==0{
+                Text("Rolle leer. Stilllegung ist derzeit nicht serverseitig freigegeben.")
+                if let kind,kind.serverID==role.serverID,kind.spoolID==role.spoolID,kind.carrierKind == .reusable{
+                    Button("Refill prüfen"){
+                        Task{await loadKind();if self.kind?.carrierKind == .reusable,ready{onAction(.refill)}}
+                    }.buttonStyle(.borderedProminent).controlSize(.large).disabled(!ready)
+                }
+            }
+            primary("Lagerort / Drucker zuweisen oder freigeben",.placement)
+            Button("QR/NFC fehlt oder beschädigt"){onAction(.detail)}.buttonStyle(.bordered).disabled(!ready)
+            Button("Neuen QR verwenden / noch eingeschweißt"){onAction(.aliasReplacement)}.buttonStyle(.bordered).disabled(!ready)
+            Text(model.aliasFresh && model.aliasCanBegin(spoolID:role.spoolID) ? "Neuer QR mit ausdrücklicher physischer Bestätigung möglich.":"QR-Wechsel noch nicht serverseitig freigegeben. Ein aktiver HC wird nicht automatisch auf Verpackungsfolie zurückgesetzt.").font(.caption).foregroundStyle(.secondary)
+        case .refillPack:
+            Text("Refill-Packung bereit").font(.title2.bold());Text("Nur vorhandener RP-QR, kein NFC. Die Packung bleibt dieselbe.")
+            primary("Refill-Etikett / Lagerort",.pack)
+        case .locationOnly:
+            Text("Rolle hat einen gemeldeten Standort").font(.title2.bold());Text("Nur den aktuell freigegebenen Ort oder Druckerplatz prüfen.")
+            primary("Ort / Freigabe prüfen",.placement)
+        case .held:
+            Text("Rolle derzeit nicht eindeutig freigegeben").font(.title2.bold())
+            Text("Serverstand oder physische Zuordnung unklar. Keine neue ID oder Ortsänderung.")
+            Button("Serverstand prüfen"){Task{await model.refresh(allowReplay:false);await loadKind()}}.buttonStyle(.borderedProminent).disabled(model.busy || model.mutationBusy || model.dataMutationBusy)
+            if ready{Button("Rollen-Info ansehen"){onAction(.detail)}.buttonStyle(.bordered)}
+        }
+    }
+}
 private struct NativePlacementPage:View {
     @ObservedObject var model:Lager
     let origin:String

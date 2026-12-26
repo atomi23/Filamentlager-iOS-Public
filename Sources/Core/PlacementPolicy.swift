@@ -23,6 +23,37 @@ public struct ManualPoolClaimBinding:Equatable {
         return Self.make(serverID:self.serverID,spoolID:spoolID,rowIdentity:self.rowIdentity,raw:carrierID,endpoint:endpoint,state:state)==self
     }
 }
+/// A read-only recommendation for the next existing protected workflow; never grants permission to mutate.
+public enum GuidedRoleRoute:Equatable {
+    case pendingLabel,pendingCarrier,pendingOther,protectedOriginal,packagingFoil,inactiveCarrier,activeCarrier,unbound,refillPack,locationOnly,held
+}
+public enum GuidedRolePolicy {
+    public static func classify(fresh:Bool,stock:[Spool],spoolID:Int,endpoint:ServerEndpoint,slots:SlotState?,carriers:CarrierState?,pendingLabel:Bool,pendingCarrier:Bool,pendingOther:Bool)->GuidedRoleRoute {
+        guard fresh,stock.filter({$0.id==spoolID && $0.archived != true}).count==1,let slots,slots.fixture==false,slots.errors==[] else{return .held}
+        let rows=(slots.rows ?? []).filter{$0.id==spoolID}
+        guard rows.count==1,let row=rows.first,!row.archived else{return .held}
+        if row.rfidProtected || row.nativeBambuTagged==true{return .protectedOriginal}
+        if pendingOther{return .pendingOther}
+        if pendingLabel{return .pendingLabel}
+        if pendingCarrier{return .pendingCarrier}
+        guard let carriers,carriers.canPilot else{return .held}
+        let holders=carriers.carriers.filter{$0.currentFillID==spoolID}
+        if !holders.isEmpty{
+            guard holders.count==1,let c=holders.first,row.carrierID==c.id,row.carrierActive==c.active,let u=endpoint.carrierURL(c.id),
+                  PlacementPolicy.exactBoundLabel(raw:u.absoluteString,endpoint:endpoint,stock:stock,state:carriers)?.spoolID==spoolID else{return .held}
+            if c.active{return .activeCarrier}
+            return c.isPackagingFoil ? .packagingFoil:.inactiveCarrier
+        }
+        let packs=carriers.packs.filter{$0.fillID==spoolID && $0.state=="ready"}
+        if !packs.isEmpty{
+            guard packs.count==1,row.carrierID==nil,let p=packs.first,let u=endpoint.packURL(p.id),RollInfoPolicy.resolve(u.absoluteString,endpoint:endpoint,stock:stock,carriers:carriers) == .pack(p.id,spoolID,false) else{return .held}
+            return .refillPack
+        }
+        if row.carrierID==nil,row.localManualSlot==nil,row.manualBambuSlot==nil,PlacementPolicy.verifiedWithoutCarrier(state:carriers,stock:stock,spoolID:spoolID) && PlacementPolicy.offerExistingLabel(state:carriers,spoolID:spoolID){return .unbound}
+        if row.localManualSlot != nil || row.manualBambuSlot != nil{return .locationOnly}
+        return .held
+    }
+}
 /// Guided assignment only projects existing identities and the same exact legacy SlotOperation gates.
 public enum PlacementPolicy {
     public static func resolvedSpool(_ scan:ScanValue,stock:[Spool],carriers:CarrierState?)->Int? {
