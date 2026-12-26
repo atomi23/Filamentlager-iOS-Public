@@ -187,6 +187,252 @@ import UIKit
         }
     }
 
+
+    @Published private(set) var aliasProjection:AliasProjection?
+    @Published private(set) var aliasCapability:AliasReplacementCapability?
+    @Published private(set) var aliasStatus=""
+    @Published private(set) var aliasBusy=false
+    private var aliasFetched:Date?
+    private var aliasOrigin:String?
+    var aliasFresh:Bool{
+        guard let sid=verifiedServerID,let t=aliasFetched,aliasOrigin==origin,let a=aliasProjection else{return false}
+        return freshPhysical && Date().timeIntervalSince(t)<=45 && a.permits(sid)
+    }
+    func aliasCarrier(spoolID:Int)->Carrier? {
+        guard aliasFresh else{return nil}
+        return aliasProjection?.carrier(fill:spoolID)
+    }
+
+    var aliasPlacements:[AliasV2PlacementPending]{(offline.aliasPlacementPending ?? []).filter{$0.operation.pin.origin==origin}}
+    func aliasPlacementJob(_ spoolID:Int)->AliasV2PlacementPending? {
+        let found=aliasPlacements.filter{$0.operation.pin.fillID==spoolID || $0.operation.refill?.newFillID==spoolID}
+        return found.count==1 ? found.first:nil
+    }
+    private func persistAliasPlacement(_ job:AliasV2PlacementPending,clear:Bool=false)->Bool {
+        guard job.operation.pin.origin==origin,job.operation.pin.serverID==verifiedServerID else{return false}
+        var next=offline,jobs=next.aliasPlacementPending ?? []
+        let current=jobs.filter{$0.operation.pin.origin==origin}
+        guard current.count<=1,current.allSatisfy({$0.operation==job.operation}) else{return false}
+        jobs.removeAll{$0.operation.pin.origin==origin}
+        if !clear{jobs.append(job)}
+        next.aliasPlacementPending=jobs;return persist(next)
+    }
+    func aliasPlacementPin(spoolID:Int,raw:String) async->AliasV2PlacementPin? {
+        guard let ep=endpoint,let sid=verifiedServerID,aliasFresh,let cap=aliasCapability,let p=aliasProjection?.placement,
+              case .carrier(let id)=ep.classify(raw),ep.carrierURL(id)?.absoluteString==raw,
+              let info=await aliasLookup(id,host:origin,serverID:sid),aliasFresh,
+              let pin=AliasV2PlacementPin.make(projection:p,lookup:info,capability:cap,endpoint:ep,expectedServerID:sid,verifiedQR:raw,fresh:true),
+              pin.fillID==spoolID,aliasProjection?.placement.exact(pin,endpoint:ep)==true else{return nil}
+        return pin
+    }
+    func aliasPlacementReady(_ pin:AliasV2PlacementPin)->Bool {
+        guard storageReady,foreground,aliasFresh,!aliasBusy,!busy,!mutationBusy,!dataMutationBusy,aliasJobs.isEmpty,aliasPlacements.isEmpty,
+              pin.origin==origin,pin.serverID==verifiedServerID,let cap=aliasCapability,let p=aliasProjection?.placement,let ep=endpoint,
+              p.permits(cap,serverID:pin.serverID),p.exact(pin,endpoint:ep),!hasShelfPendingWork(spoolID:pin.fillID) else{return false}
+        return true
+    }
+    func saveAliasPlacement(_ op:AliasV2PlacementOperation) async->Bool {
+        guard aliasPlacementReady(op.pin),let p=aliasProjection?.placement,p.slots.revision==op.revision else{return false}
+        let job=AliasV2PlacementPending(operation:op)
+        guard persistAliasPlacement(job) else{return false}
+        return await retryAliasPlacement(job,allowPost:true)
+    }
+    func retryAliasPlacement(_ requested:AliasV2PlacementPending,allowPost:Bool) async->Bool {
+        let pin=requested.operation.pin
+        guard foreground,storageReady,aliasFresh,!aliasBusy,!busy,!mutationBusy,!dataMutationBusy,pin.origin==origin,pin.serverID==verifiedServerID,
+              let ep=endpoint,let original=aliasPlacements.first(where:{$0.operation==requested.operation}),original.id==requested.id else{return false}
+        aliasBusy=true;dataMutationBusy=true;let g=generation,e=lifecycle.epoch
+        defer{aliasBusy=false;dataMutationBusy=false}
+        var job=original
+        let api=LANClient(ep)
+        var read=try? await api.aliasPlacementReceipt(job.operation)
+        guard auxReadCurrent(g:g,epoch:e),origin==pin.origin,verifiedServerID==pin.serverID,aliasPlacements.contains(where:{$0.operation==job.operation}) else{return false}
+        if let receipt=read,job.record(receipt,endpoint:ep){
+            guard persistAliasPlacement(job) else{return false}
+        }
+        // Once any exact receipt is matched, the original request is never posted again.
+        if !job.matchedReceipt,allowPost{
+            let cap=try? await api.aliasReplacementCapability()
+            guard auxReadCurrent(g:g,epoch:e),origin==pin.origin,verifiedServerID==pin.serverID,aliasFresh,
+                  let cap=cap,cap.permits(expectedServerID:pin.serverID),
+                  let stored=aliasPlacements.first(where:{$0.operation==job.operation}),!stored.matchedReceipt,stored==job else{return false}
+            if let receipt=try? await api.aliasPlacementSubmit(stored,cap:cap),job.record(receipt,endpoint:ep){
+                guard auxReadCurrent(g:g,epoch:e),origin==pin.origin,verifiedServerID==pin.serverID,persistAliasPlacement(job) else{return false}
+            }
+        }
+        for delay in [0,500,1250]{
+            if delay>0{try? await Task.sleep(nanoseconds:UInt64(delay)*1_000_000)}
+            guard auxReadCurrent(g:g,epoch:e),origin==pin.origin else{return false}
+            await refresh(allowReplay:false)
+            guard auxReadCurrent(g:g,epoch:e),origin==pin.origin,verifiedServerID==pin.serverID,aliasFresh,let projection=aliasProjection?.placement,let cap=aliasCapability else{continue}
+            read=try? await api.aliasPlacementReceipt(job.operation)
+            guard auxReadCurrent(g:g,epoch:e),origin==pin.origin,verifiedServerID==pin.serverID,let receipt=read else{continue}
+            if job.record(receipt,endpoint:ep){guard persistAliasPlacement(job) else{return false}}
+            if receipt.confirmsCurrent(job.operation,projection:projection,bambuState:bambuManual,endpoint:ep,capability:cap,fresh:aliasFresh){
+                guard persistAliasPlacement(job,clear:true) else{return false}
+                aliasStatus="Zuordnung und Serverlesebestätigung verifiziert.";return true
+            }
+        }
+        aliasStatus="Serverbeleg oder native Bestätigung offen. Derselbe Vorgang bleibt gespeichert."
+        return false
+    }
+
+    var aliasJobs:[AliasDurableOperation]{(offline.aliasOperations ?? []).filter{$0.origin==origin}}
+    func aliasPendingForRole(_ id:Int?)->Bool {
+        guard let id=id else{return false}
+        return aliasJobs.contains(where:{$0.fillID==id}) || aliasPlacementJob(id) != nil
+    }
+    func aliasRequiresV2(_ id:Int)->Bool{legacyAliasBlocked(id)}
+    private func legacyAliasBlocked(_ id:Int?)->Bool {
+        guard let id=id else{return false}
+        return aliasPendingForRole(id) || carriers?.carriers.contains(where:{$0.currentFillID==id && $0.aliasUpgradeRequired==true}) == true ||
+            aliasCarrier(spoolID:id)?.aliasStatus != nil
+    }
+    func aliasJob(_ spoolID:Int)->AliasDurableOperation? {
+        let j=aliasJobs.filter{$0.fillID==spoolID}
+        return j.count==1 ? j.first:nil
+    }
+    func aliasRoleMatches(origin host:String,serverID:String,spoolID:Int,rowIdentity:String)->Bool {
+        guard host==origin,verifiedServerID==serverID,let row=mobileRow(spoolID),row.valid,row.rowIdentity==rowIdentity,
+              stock.filter({$0.id==spoolID && $0.archived != true}).count==1,
+              let slot=slots?.rows?.first(where:{$0.id==spoolID}),!slot.rfidProtected,slot.nativeBambuTagged != true else{return false}
+        return aliasFresh
+    }
+    func aliasCanBegin(spoolID:Int)->Bool {
+        guard foreground,storageReady,aliasFresh,!aliasBusy,!busy,!mutationBusy,!dataMutationBusy,aliasJobs.isEmpty,aliasPlacements.isEmpty,
+              !hasShelfPendingWork(spoolID:spoolID),onlineCarrierEdits.isEmpty,onlinePoolEdits.isEmpty,onlineRefillEdits.isEmpty,
+              onlineBambuManualEdits.isEmpty,pending==nil,
+              let row=slots?.rows?.first(where:{$0.id==spoolID}),row.eligible,row.localManualSlot==nil,row.manualBambuSlot==nil,
+              !row.rfidProtected,row.nativeBambuTagged != true,
+              let c=aliasCarrier(spoolID:spoolID),c.aliasStatus != "REPLACEMENT_PENDING" else{return false}
+        return c.currentFillID==spoolID
+    }
+    private func persistAlias(_ job:AliasDurableOperation,complete:Bool=false)->Bool{
+        guard job.valid,job.origin==origin,job.serverID==verifiedServerID else{return false}
+        var next=offline;var jobs=next.aliasOperations ?? []
+        let existing=jobs.filter{$0.origin==job.origin}
+        guard existing.count<=1,existing.allSatisfy({$0.fillID==job.fillID && $0.serverID==job.serverID && $0.rowIdentity==job.rowIdentity}) else{return false}
+        jobs.removeAll{$0.origin==job.origin}
+        if complete{
+            var finished=next.aliasCompleted ?? []
+            finished.removeAll{$0.origin==job.origin && $0.serverID==job.serverID && $0.fillID==job.fillID && $0.action==job.action}
+            finished.append(job);next.aliasCompleted=finished
+        }else{jobs.append(job)}
+        next.aliasOperations=jobs;return persist(next)
+    }
+    func aliasCompletedReplacement(spoolID:Int,labelID:String,generation:Int)->AliasDurableOperation? {
+        guard let sid=verifiedServerID else{return nil}
+        let jobs=(offline.aliasCompleted ?? []).filter{$0.origin==origin && $0.serverID==sid && $0.fillID==spoolID && $0.action == .commit && $0.replacement?.newLabelID==labelID && $0.replacement.map{$0.generation+1}==generation}
+        return jobs.count==1 ? jobs.first:nil
+    }
+    func aliasLookup(_ id:String,host:String,serverID:String) async->AliasReplacementLabel? {
+        guard host==origin,serverID==verifiedServerID,aliasFresh,let ep=endpoint else{return nil}
+        let g=generation,e=lifecycle.epoch
+        guard let l=try? await LANClient(ep).aliasLookup(id),auxReadCurrent(g:g,epoch:e),host==origin,serverID==verifiedServerID,
+              l.schema=="hc-label-replacement-core-v1",l.enabled==true,l.fixtureOnly==false,l.serverID==serverID,l.labelID==id else{return nil}
+        return l
+    }
+    func aliasPlan(_ i:AliasReplacementIdentity,host:String,rowIdentity:String) async->AliasPlan? {
+        guard aliasCanBegin(spoolID:i.fillID),aliasRoleMatches(origin:host,serverID:i.serverID,spoolID:i.fillID,rowIdentity:rowIdentity),let ep=endpoint else{return nil}
+        let g=generation,e=lifecycle.epoch
+        guard let plan=try? await LANClient(ep).aliasPlan(i),auxReadCurrent(g:g,epoch:e),aliasRoleMatches(origin:host,serverID:i.serverID,spoolID:i.fillID,rowIdentity:rowIdentity),plan.matches(i) else{return nil}
+        return plan
+    }
+    func aliasReadback(_ job:AliasDurableOperation) async->AliasReplacementReadback? {
+        guard job.origin==origin,job.serverID==verifiedServerID,job.valid,aliasFresh,let stage=job.stageID,let ep=endpoint else{return nil}
+        let g=generation,e=lifecycle.epoch
+        guard let result=try? await LANClient(ep).aliasReadback(stage),auxReadCurrent(g:g,epoch:e),job.origin==origin,job.serverID==verifiedServerID,
+              result.enabled==true,result.fixtureOnly==false,result.serverID==job.serverID else{return nil}
+        return result
+    }
+    func aliasProgress(_ job:AliasDurableOperation,_ result:AliasReplacementReadback)->AliasReplacementProgress {
+        guard let i=job.replacement,let stage=job.stageID else{return .hold}
+        return AliasReplacementProgress.evaluate(result,for:i,stage:stage,proof:job.proofID,commit:job.action == .commit ? job.id:nil)
+    }
+    func aliasActivationPlan(_ id:String,host:String,serverID:String) async->AliasActivationPlan? {
+        guard host==origin,serverID==verifiedServerID,aliasFresh,let ep=endpoint else{return nil}
+        let g=generation,e=lifecycle.epoch
+        guard let p=try? await LANClient(ep).aliasActivationPlan(id),auxReadCurrent(g:g,epoch:e),host==origin,serverID==verifiedServerID,p.serverID==serverID,p.enabled else{return nil}
+        return p
+    }
+    private func aliasReceiptKey(_ job:AliasDurableOperation)->String{job.origin+"|"+job.serverID+"|"+job.id}
+    func aliasReceiptMatched(_ job:AliasDurableOperation)->Bool{(offline.aliasMatchedReceipts ?? []).contains(aliasReceiptKey(job))}
+    private func recordAliasReceipt(_ job:AliasDurableOperation)->Bool {
+        guard aliasJob(job.fillID)==job else{return false}
+        if aliasReceiptMatched(job){return true}
+        var next=offline,ids=next.aliasMatchedReceipts ?? []
+        ids.append(aliasReceiptKey(job));next.aliasMatchedReceipts=ids
+        return persist(next)
+    }
+    func aliasReadOnlyRecovery(_ job:AliasDurableOperation) async->AliasReplacementProgress {
+        guard aliasJob(job.fillID)==job,job.origin==origin,job.serverID==verifiedServerID else{return .hold}
+        if job.action == .activate{
+            guard let ep=endpoint,aliasFresh else{return .hold}
+            let g=generation,e=lifecycle.epoch
+            guard let result=try? await LANClient(ep).aliasActivationReadback(job.id),auxReadCurrent(g:g,epoch:e),aliasJob(job.fillID)==job,
+                  AliasHistoricalReceiptPolicy.provesActivation(job,receipt:result),recordAliasReceipt(job) else{return .hold}
+            guard result.matches(job) else{return .hold}
+            if persistAlias(job,complete:true){return .finished};return .hold
+        }
+        guard let result=await aliasReadback(job),aliasJob(job.fillID)==job else{return .hold}
+        if AliasHistoricalReceiptPolicy.proves(job,readback:result){guard recordAliasReceipt(job) else{return .hold}}
+        let progress=aliasProgress(job,result)
+        if progress != .hold,!aliasReceiptMatched(job){return .hold}
+        if progress == .finished{
+            guard persistAlias(job,complete:true) else{return .hold}
+        }
+        return progress
+    }
+    func startAliasOperation(_ job:AliasDurableOperation) async->AliasReplacementProgress {
+        guard job.valid,!aliasBusy,!busy,!mutationBusy,!dataMutationBusy,storageReady,
+              aliasRoleMatches(origin:job.origin,serverID:job.serverID,spoolID:job.fillID,rowIdentity:job.rowIdentity) else{return .hold}
+        if job.action == .stage || job.action == .activate {
+            guard aliasCanBegin(spoolID:job.fillID) else{return .hold}
+        }else{
+            guard let earlier=aliasJob(job.fillID),earlier.stageID==job.stageID,earlier.replacement==job.replacement,
+                  let rb=await aliasReadback(earlier),aliasJob(job.fillID)==earlier,
+                  !aliasBusy,!busy,!dataMutationBusy,!mutationBusy,
+                  aliasRoleMatches(origin:job.origin,serverID:job.serverID,spoolID:job.fillID,rowIdentity:job.rowIdentity) else{return .hold}
+            let p=aliasProgress(earlier,rb)
+            guard (job.action == .proof && earlier.action == .stage && p == .needsPhysicalProof) ||
+                  (job.action == .commit && earlier.action == .proof && p == .needsCommit) else{return .hold}
+            // A newer snapshot after creating the payload must not silently change the original request.
+            guard let wire=try? JSONSerialization.jsonObject(with:job.body) as? [String:Any],wire["snapshot_token"] as? String==rb.snapshotToken else{return .hold}
+        }
+        guard persistAlias(job) else{return .hold}
+        return await submitAliasOperation(job)
+    }
+    func retryAliasOperation(_ job:AliasDurableOperation) async->AliasReplacementProgress {
+        guard aliasJob(job.fillID)==job,!aliasBusy,!busy,!mutationBusy,!dataMutationBusy else{return .hold}
+        let status=await aliasReadOnlyRecovery(job)
+        if status != .hold{return status}
+        // No background retry. Same confirmed body/UUID only, after fresh read.
+        guard aliasJob(job.fillID)==job,!aliasReceiptMatched(job) else{return .hold}
+        return await submitAliasOperation(job)
+    }
+    private func submitAliasOperation(_ job:AliasDurableOperation) async->AliasReplacementProgress {
+        guard foreground,storageReady,!aliasBusy,!busy,!mutationBusy,!dataMutationBusy,aliasJob(job.fillID)==job,
+              aliasRoleMatches(origin:job.origin,serverID:job.serverID,spoolID:job.fillID,rowIdentity:job.rowIdentity),let ep=endpoint else{return .hold}
+        aliasBusy=true;dataMutationBusy=true;let g=generation,e=lifecycle.epoch
+        defer{aliasBusy=false;dataMutationBusy=false}
+        aliasStatus="Bestätigung wird geprüft."
+        let api=LANClient(ep)
+        let cap=try? await api.aliasReplacementCapability()
+        guard auxReadCurrent(g:g,epoch:e),aliasRoleMatches(origin:job.origin,serverID:job.serverID,spoolID:job.fillID,rowIdentity:job.rowIdentity),aliasJob(job.fillID)==job,!aliasReceiptMatched(job),
+              let cap=cap,cap.permits(expectedServerID:job.serverID) else{return .hold}
+        do{try await api.aliasSubmit(job,cap:cap)}catch{aliasStatus="Antwort offen. Derselbe Vorgang bleibt gespeichert."}
+        guard auxReadCurrent(g:g,epoch:e),origin==job.origin,verifiedServerID==job.serverID,aliasJob(job.fillID)==job else{return .hold}
+        // Always read current receipt, even if the POST reply was lost.
+        for pause in [0,250,650]{
+            if pause>0{try? await Task.sleep(nanoseconds:UInt64(pause)*1_000_000)}
+            guard !Task.isCancelled,auxReadCurrent(g:g,epoch:e),aliasJob(job.fillID)==job else{return .hold}
+            let checked=await aliasReadOnlyRecovery(job)
+            if checked != .hold{aliasStatus="Serverbeleg verifiziert.";return checked}
+        }
+        aliasStatus="Serverlesebestätigung noch offen. Keine zweite Rolle anlegen."
+        return .hold
+    }
+
     private let disk=OfflineDisk(file:FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0].appendingPathComponent("FilamentlagerOffline/v1.json"))
     private var storageReady=true
     private var lifecycle=InventoryReadLifecycle()
@@ -227,7 +473,7 @@ import UIKit
         } else if lifecycle.canRead {deferredRead=true}
     }
     func markStale(){
-        lastSync=nil;usageEstimate=nil;reviewFetched=nil;bambuManualFetched=nil
+        lastSync=nil;usageEstimate=nil;reviewFetched=nil;bambuManualFetched=nil;aliasFetched=nil;aliasProjection=nil;aliasOrigin=nil;aliasCapability=nil
         if !origin.isEmpty{status="Verbindung wird geprüft"}
     }
     private var catalogReadID:UUID?
@@ -251,7 +497,7 @@ import UIKit
         MobileEditorInput(origin:origin,spool:spool,row:mobileRow(spool.id),baselineAt:baseline?.fetchedAt)
     }
     func hasShelfPendingWork(spoolID:Int,excludingQueuedID:String?=nil)->Bool {
-        pending?.spoolID==spoolID ||
+        aliasJobs.contains(where:{$0.fillID==spoolID}) || aliasPlacementJob(spoolID) != nil || pending?.spoolID==spoolID ||
         onlinePoolEdits.contains(where:{$0.operation.fillID==spoolID}) ||
         onlineCarrierEdits.contains(where:{$0.operation.fillID==spoolID}) ||
         onlineBambuManualEdits.contains(where:{$0.spoolID==spoolID}) ||
@@ -303,7 +549,7 @@ import UIKit
     }
     private func replayEdits(ep:ServerEndpoint,serverID:String,g:UUID,epoch:UUID,onlyID:String?=nil) async {
         guard lifecycle.accepts(epoch,cancelled:Task.isCancelled),storageReady,!mutationBusy,!dataMutationBusy,origin==ep.origin.absoluteString,generation==g else{return}
-        let jobs=offline.replayable(origin:origin,serverID:serverID).filter{(onlyID==nil || $0.id==onlyID) && ($0.requiresNoCarrier != true || onlyID==$0.id)}
+        let jobs=offline.replayable(origin:origin,serverID:serverID).filter{!aliasPendingForRole($0.operation.spoolID) && (onlyID==nil || $0.id==onlyID) && ($0.requiresNoCarrier != true || onlyID==$0.id)}
         guard !jobs.isEmpty else{return}
         dataMutationBusy=true
         defer{dataMutationBusy=false}
@@ -397,7 +643,7 @@ import UIKit
     }
     var canReservePool:Bool {poolReady && carriers?.labelPoolCapability?.canReserve==true}
     func eligiblePoolSpool(_ id:Int)->Bool {
-        guard poolReady,!queuedEdits.contains(where:{$0.operation.spoolID==id}),let state=carriers,let row=state.rows?.first(where:{$0.id==id}) else{return false}
+        guard !legacyAliasBlocked(id),poolReady,!queuedEdits.contains(where:{$0.operation.spoolID==id}),let state=carriers,let row=state.rows?.first(where:{$0.id==id}) else{return false}
         return state.poolClaimEligible(row)
     }
     func reservePool(confirmed:Bool) async {
@@ -425,7 +671,7 @@ import UIKit
         guard !busy,!mutationBusy,!dataMutationBusy,job.status == .uncertain else{return};await submitPool(job)
     }
     private func submitPool(_ job:PendingPool) async {
-        guard foreground,job.origin==origin,verifiedServerID==job.serverID,let ep=endpoint,!mutationBusy,!dataMutationBusy,
+        guard !legacyAliasBlocked(job.operation.fillID),foreground,job.origin==origin,verifiedServerID==job.serverID,let ep=endpoint,!mutationBusy,!dataMutationBusy,
               let original=onlinePoolEdits.first(where:{$0.id==job.id && $0.status == .uncertain && $0.operation==job.operation && $0.serverID==job.serverID}) else{mutationStatus="Offener Etikettvorgang: erst denselben Server bestätigen.";return}
         dataMutationBusy=true;let g=generation
         defer{dataMutationBusy=false}
@@ -501,7 +747,7 @@ import UIKit
         return CarrierSetupInput(origin:origin,spoolID:carrier.currentFillID,expectedCarrierID:carrier.id,expectedEpoch:carrier.epoch,expectedServerID:sid)
     }
     func canStartCarrier(spoolID:Int)->Bool {
-        guard verifiedServerID != nil,!busy,!dataMutationBusy,!mutationBusy,onlineCarrierEdits.isEmpty,onlineProductEdits.isEmpty,onlineRefillEdits.isEmpty,onlinePoolEdits.isEmpty,
+        guard !legacyAliasBlocked(spoolID),verifiedServerID != nil,!busy,!dataMutationBusy,!mutationBusy,onlineCarrierEdits.isEmpty,onlineProductEdits.isEmpty,onlineRefillEdits.isEmpty,onlinePoolEdits.isEmpty,
               !queuedEdits.contains(where:{$0.operation.spoolID==spoolID}),let state=carriers else{return false}
         if let carrier=state.carriers.first(where:{$0.currentFillID==spoolID}),!carrier.active,let ep=endpoint {
             return state.pilotURL(endpoint:ep,carrier:carrier) != nil
@@ -522,7 +768,7 @@ import UIKit
         await submitCarrier(job)
     }
     func activateCarrier(_ carrier:Carrier,verified:URL?,confirmed:Bool) async {
-        guard let sid=verifiedServerID,storageReady,!busy,!dataMutationBusy,!mutationBusy,onlineCarrierEdits.isEmpty,onlineProductEdits.isEmpty,onlineRefillEdits.isEmpty,onlinePoolEdits.isEmpty,verified != nil,pilotURL(carrier)==verified,let state=carriers,let ep=endpoint,
+        guard !legacyAliasBlocked(carrier.currentFillID),let sid=verifiedServerID,storageReady,!busy,!dataMutationBusy,!mutationBusy,onlineCarrierEdits.isEmpty,onlineProductEdits.isEmpty,onlineRefillEdits.isEmpty,onlinePoolEdits.isEmpty,verified != nil,pilotURL(carrier)==verified,let state=carriers,let ep=endpoint,
               let op=CarrierOperation.makeActivate(state:state,carrier:carrier,endpoint:ep,verified:verified,confirmed:confirmed) else{mutationStatus="Träger, Etikett und aktueller Serverstand nicht eindeutig.";return}
         let job=PendingCarrierEdit(origin:origin,serverID:sid,operation:op,status:.uncertain,message:"Antwort ausstehend")
         var data=offline;data.carrierEdits=(data.carrierEdits ?? [])+[job]
@@ -530,7 +776,7 @@ import UIKit
         await submitCarrier(job)
     }
     func canMarkPackaging(_ carrier:Carrier)->Bool {
-        guard storageReady,verifiedServerID != nil,!busy,!dataMutationBusy,!mutationBusy,onlineCarrierEdits.isEmpty,onlineProductEdits.isEmpty,onlineRefillEdits.isEmpty,onlinePoolEdits.isEmpty,onlineBambuManualEdits.isEmpty,let state=carriers,let ep=endpoint,pilotURL(carrier) != nil else{return false}
+        guard !legacyAliasBlocked(carrier.currentFillID),storageReady,verifiedServerID != nil,!busy,!dataMutationBusy,!mutationBusy,onlineCarrierEdits.isEmpty,onlineProductEdits.isEmpty,onlineRefillEdits.isEmpty,onlinePoolEdits.isEmpty,onlineBambuManualEdits.isEmpty,let state=carriers,let ep=endpoint,pilotURL(carrier) != nil else{return false}
         return CarrierOperation.makeMarkPackaging(state:state,carrier:carrier,endpoint:ep,confirmed:true) != nil
     }
     func markPackaging(_ carrier:Carrier,confirmed:Bool) async {
@@ -539,7 +785,7 @@ import UIKit
         var data=offline;data.carrierEdits=(data.carrierEdits ?? [])+[job];guard persist(data) else{return};await submitCarrier(job)
     }
     func activatePackaged(_ carrier:Carrier,qr:URL?,nfc:URL?,confirmed:Bool) async {
-        guard let sid=verifiedServerID,storageReady,!busy,!dataMutationBusy,!mutationBusy,onlineCarrierEdits.isEmpty,onlineProductEdits.isEmpty,onlineRefillEdits.isEmpty,onlinePoolEdits.isEmpty,onlineBambuManualEdits.isEmpty,pilotURL(carrier) != nil,let state=carriers,let ep=endpoint,let op=CarrierOperation.makeActivatePackaged(state:state,carrier:carrier,endpoint:ep,qr:qr,nfc:nfc,confirmed:confirmed) else{mutationStatus="Dauerhafte Anbringung und QR-/NFC-Readback nicht eindeutig.";return}
+        guard !legacyAliasBlocked(carrier.currentFillID),let sid=verifiedServerID,storageReady,!busy,!dataMutationBusy,!mutationBusy,onlineCarrierEdits.isEmpty,onlineProductEdits.isEmpty,onlineRefillEdits.isEmpty,onlinePoolEdits.isEmpty,onlineBambuManualEdits.isEmpty,pilotURL(carrier) != nil,let state=carriers,let ep=endpoint,let op=CarrierOperation.makeActivatePackaged(state:state,carrier:carrier,endpoint:ep,qr:qr,nfc:nfc,confirmed:confirmed) else{mutationStatus="Dauerhafte Anbringung und QR-/NFC-Readback nicht eindeutig.";return}
         let job=PendingCarrierEdit(origin:origin,serverID:sid,operation:op,status:.uncertain,message:"Antwort ausstehend")
         var data=offline;data.carrierEdits=(data.carrierEdits ?? [])+[job];guard persist(data) else{return};await submitCarrier(job)
     }
@@ -588,7 +834,7 @@ import UIKit
         return false
     }
     private func submitCarrier(_ job:PendingCarrierEdit,isRetry:Bool=false) async {
-        guard foreground,job.origin==origin,verifiedServerID==job.serverID,let ep=endpoint,!dataMutationBusy,!mutationBusy else{mutationStatus="Trägervorgang bleibt offen. Denselben Server zuerst aktuell online bestätigen.";return}
+        guard !legacyAliasBlocked(job.operation.fillID),foreground,job.origin==origin,verifiedServerID==job.serverID,let ep=endpoint,!dataMutationBusy,!mutationBusy else{mutationStatus="Trägervorgang bleibt offen. Denselben Server zuerst aktuell online bestätigen.";return}
         dataMutationBusy=true;let g=generation
         defer{dataMutationBusy=false}
         if isRetry {
@@ -626,15 +872,15 @@ import UIKit
         pending==nil && onlineRefillEdits.isEmpty && onlineCarrierEdits.isEmpty && onlineProductEdits.isEmpty && onlinePoolEdits.isEmpty
     }
     func canIssuePack(_ spoolID:Int)->Bool {
-        guard refillReady,!queuedEdits.contains(where:{$0.operation.spoolID==spoolID}),let state=carriers,let row=state.rows?.first(where:{$0.id==spoolID}) else{return false}
+        guard !legacyAliasBlocked(spoolID),refillReady,!queuedEdits.contains(where:{$0.operation.spoolID==spoolID}),let state=carriers,let row=state.rows?.first(where:{$0.id==spoolID}) else{return false}
         return RefillPolicy.canIssuePack(state:state,row:row)
     }
     func canReleaseForRefill(_ carrier:Carrier,scan:String)->Bool {
-        guard refillReady,!queuedEdits.contains(where:{$0.operation.spoolID==carrier.currentFillID}),let state=carriers,let ep=endpoint else{return false}
+        guard !legacyAliasBlocked(carrier.currentFillID),refillReady,!queuedEdits.contains(where:{$0.operation.spoolID==carrier.currentFillID}),let state=carriers,let ep=endpoint else{return false}
         return RefillPolicy.canRelease(state:state,carrier:carrier,endpoint:ep,scan:scan)
     }
     func canCompleteRefill(_ carrier:Carrier,pack:RefillPack,carrierScan:String,packScan:String)->Bool {
-        guard refillReady,!queuedEdits.contains(where:{$0.operation.spoolID==carrier.currentFillID || $0.operation.spoolID==pack.fillID}),
+        guard !legacyAliasBlocked(carrier.currentFillID),!legacyAliasBlocked(pack.fillID),refillReady,!queuedEdits.contains(where:{$0.operation.spoolID==carrier.currentFillID || $0.operation.spoolID==pack.fillID}),
               let state=carriers,let ep=endpoint else{return false}
         return RefillPolicy.canRefill(state:state,carrier:carrier,pack:pack,endpoint:ep,carrierScan:carrierScan,packScan:packScan)
     }
@@ -653,7 +899,7 @@ import UIKit
         await startRefill(op)
     }
     private func startRefill(_ op:RefillOperation) async {
-        guard refillReady,let sid=verifiedServerID else{return}
+        guard !legacyAliasBlocked(op.oldFillID),!legacyAliasBlocked(op.newFillID),refillReady,let sid=verifiedServerID else{return}
         let job=PendingRefill(origin:origin,serverID:sid,operation:op,status:.uncertain,message:"Antwort ausstehend")
         var data=offline;data.refillEdits=(data.refillEdits ?? [])+[job]
         guard persist(data) else{return};await submitRefill(job)
@@ -663,7 +909,7 @@ import UIKit
         await submitRefill(job)
     }
     private func submitRefill(_ job:PendingRefill) async {
-        guard foreground,job.origin==origin,verifiedServerID==job.serverID,let ep=endpoint,!mutationBusy,!dataMutationBusy else{mutationStatus="Refill-Vorgang offen: erst denselben Server aktuell online bestätigen.";return}
+        guard !legacyAliasBlocked(job.operation.oldFillID),!legacyAliasBlocked(job.operation.newFillID),foreground,job.origin==origin,verifiedServerID==job.serverID,let ep=endpoint,!mutationBusy,!dataMutationBusy else{mutationStatus="Refill-Vorgang offen: erst denselben Server aktuell online bestätigen.";return}
         dataMutationBusy=true;let g=generation
         defer{dataMutationBusy=false}
         do{
@@ -1161,7 +1407,7 @@ import UIKit
         return SlotEditorInput(slot:slot,origin:origin,serverID:sid,revision:st.revision,snapshotToken:token)
     }
     func saveSlot(input:SlotEditorInput,spoolID:Int,confirmed:Bool) async {
-        guard confirmed,storageReady,let sid=verifiedServerID,PlacementPolicy.sameServerBinding(expected:input.serverID,current:sid),(input.preferredSpoolID==nil || input.preferredSpoolID==spoolID),!busy,!mutationBusy,!dataMutationBusy,pending==nil,onlineBambuManualEdits.isEmpty,onlineCarrierEdits.isEmpty,onlineRefillEdits.isEmpty,onlinePoolEdits.isEmpty,input.origin==origin,freshPhysical,
+        guard !legacyAliasBlocked(spoolID),confirmed,storageReady,let sid=verifiedServerID,PlacementPolicy.sameServerBinding(expected:input.serverID,current:sid),(input.preferredSpoolID==nil || input.preferredSpoolID==spoolID),!busy,!mutationBusy,!dataMutationBusy,pending==nil,onlineBambuManualEdits.isEmpty,onlineCarrierEdits.isEmpty,onlineRefillEdits.isEmpty,onlinePoolEdits.isEmpty,input.origin==origin,freshPhysical,
               let state=slots,state.revision==input.revision,state.snapshotToken==input.snapshotToken,
               let row=state.rows?.first(where:{$0.id==spoolID}),
               let op=SlotOperation.make(state:state,reference:row.reference,spoolID:spoolID,slot:input.slot.slot,action:input.slot.spoolID==nil ? .assign:.release) else{
@@ -1177,7 +1423,7 @@ import UIKit
         await submitPending(job)
     }
     private func submitPending(_ job:PendingSlot) async {
-        guard storageReady,foreground,!mutationBusy,!dataMutationBusy,onlineBambuManualEdits.isEmpty,onlineCarrierEdits.isEmpty,onlineRefillEdits.isEmpty,onlinePoolEdits.isEmpty,job.origin==origin,PlacementPolicy.sameServerBinding(expected:job.serverID,current:verifiedServerID),let ep=endpoint,ep.origin.absoluteString==job.origin else{return}
+        guard !legacyAliasBlocked(job.spoolID),storageReady,foreground,!mutationBusy,!dataMutationBusy,onlineBambuManualEdits.isEmpty,onlineCarrierEdits.isEmpty,onlineRefillEdits.isEmpty,onlinePoolEdits.isEmpty,job.origin==origin,PlacementPolicy.sameServerBinding(expected:job.serverID,current:verifiedServerID),let ep=endpoint,ep.origin.absoluteString==job.origin else{return}
         let g=generation
         mutationBusy=true;mutationStatus="Zentrale Zuordnung wird gespeichert …"
         defer{if generation==g{mutationBusy=false}}
@@ -1252,7 +1498,7 @@ import UIKit
         return BambuManualPolicy.canReplaceOriginal(state:manual,central:central,spoolID:id,slot:slot,originalID:originalID)
     }
     func saveBambuPlacement(spoolID:Int,slot:String,action:BambuManualAction,revision:Int,token:String,confirmed:Bool,slotClearConfirmed:Bool=false,historicalConfirmed:Bool=false,replacementOriginalID:Int?=nil,replacementConfirmed:Bool=false) async {
-        guard confirmed,storageReady,bambuManualFresh,!busy,!mutationBusy,!dataMutationBusy,pending==nil,onlineBambuManualEdits.isEmpty,onlineCarrierEdits.isEmpty,onlineRefillEdits.isEmpty,onlinePoolEdits.isEmpty,let sid=verifiedServerID,let state=bambuManual,state.revision==revision,state.snapshotToken==token,let central=slots,!queuedEdits.contains(where:{$0.operation.spoolID==spoolID}),stock.contains(where:{$0.id==spoolID && $0.archived != true}),let op=BambuManualOperation.make(state:state,central:central,spoolID:spoolID,slot:slot,action:action,confirmed:true,slotClearConfirmed:slotClearConfirmed,historicalConfirmed:historicalConfirmed,replacementOriginalID:replacementOriginalID,replacementConfirmed:replacementConfirmed) else{bambuManualStatus="Zuordnung nicht mehr eindeutig. Serverstand neu prüfen; keine Änderung gesendet.";return}
+        guard !legacyAliasBlocked(spoolID),confirmed,storageReady,bambuManualFresh,!busy,!mutationBusy,!dataMutationBusy,pending==nil,onlineBambuManualEdits.isEmpty,onlineCarrierEdits.isEmpty,onlineRefillEdits.isEmpty,onlinePoolEdits.isEmpty,let sid=verifiedServerID,let state=bambuManual,state.revision==revision,state.snapshotToken==token,let central=slots,!queuedEdits.contains(where:{$0.operation.spoolID==spoolID}),stock.contains(where:{$0.id==spoolID && $0.archived != true}),let op=BambuManualOperation.make(state:state,central:central,spoolID:spoolID,slot:slot,action:action,confirmed:true,slotClearConfirmed:slotClearConfirmed,historicalConfirmed:historicalConfirmed,replacementOriginalID:replacementOriginalID,replacementConfirmed:replacementConfirmed) else{bambuManualStatus="Zuordnung nicht mehr eindeutig. Serverstand neu prüfen; keine Änderung gesendet.";return}
         let job=PendingBambuManual(origin:origin,serverID:sid,spoolID:spoolID,operation:op,status:.uncertain,message:nil)
         var next=offline;next.bambuManualEdits=(next.bambuManualEdits ?? [])+[job];guard persist(next) else{return}
         await submitBambuManual(job)
@@ -1260,7 +1506,7 @@ import UIKit
     func retryBambuManual(_ job:PendingBambuManual) async {guard job.status == .uncertain else{return};await submitBambuManual(job)}
     func discardBambuManualConflict(_ job:PendingBambuManual){guard !dataMutationBusy,job.origin==origin,job.status == .conflict else{return};var next=offline;next.bambuManualEdits=(next.bambuManualEdits ?? []).filter{$0.id != job.id};_ = persist(next)}
     private func submitBambuManual(_ job:PendingBambuManual) async {
-        guard foreground,storageReady,job.origin==origin,job.serverID==verifiedServerID,bambuManualFresh,(job.operation.routeVersion==1 || bambuManual?.isV2==true),!busy,!mutationBusy,!dataMutationBusy,let ep=endpoint else{bambuManualStatus="Denselben Server online bestätigen; Vorgang bleibt gespeichert.";return}
+        guard !legacyAliasBlocked(job.spoolID),foreground,storageReady,job.origin==origin,job.serverID==verifiedServerID,bambuManualFresh,(job.operation.routeVersion==1 || bambuManual?.isV2==true),!busy,!mutationBusy,!dataMutationBusy,let ep=endpoint else{bambuManualStatus="Denselben Server online bestätigen; Vorgang bleibt gespeichert.";return}
         dataMutationBusy=true;let g=generation;defer{dataMutationBusy=false}
         do {
             let receipt=try await LANClient(ep).saveBambuManual(job.operation)
@@ -1295,7 +1541,7 @@ import UIKit
         return true
     }
     func remove(_ v: String) {
-        guard !mutationBusy,!dataMutationBusy,pendingByOrigin[v]==nil,offline.queued(origin:v).isEmpty,!(offline.productEdits ?? []).contains(where:{$0.origin==v}),!(offline.carrierEdits ?? []).contains(where:{$0.origin==v}),!(offline.refillEdits ?? []).contains(where:{$0.origin==v}),!(offline.enrollmentEdits ?? []).contains(where:{$0.origin==v}),!(offline.poolEdits ?? []).contains(where:{$0.origin==v}),!(offline.newProductEdits ?? []).contains(where:{$0.origin==v}),!(offline.v5Edits ?? []).contains(where:{$0.origin==v}),!(offline.reviewEdits ?? []).contains(where:{$0.origin==v}),!(offline.carrierKindEdits ?? []).contains(where:{$0.origin==v}),!(offline.bambuManualEdits ?? []).contains(where:{$0.origin==v}) else{mutationStatus="Offenen Vorgang zuerst auflösen.";return}
+        guard !mutationBusy,!dataMutationBusy,!(offline.aliasOperations ?? []).contains(where:{$0.origin==v}),!(offline.aliasPlacementPending ?? []).contains(where:{$0.operation.pin.origin==v}),pendingByOrigin[v]==nil,offline.queued(origin:v).isEmpty,!(offline.productEdits ?? []).contains(where:{$0.origin==v}),!(offline.carrierEdits ?? []).contains(where:{$0.origin==v}),!(offline.refillEdits ?? []).contains(where:{$0.origin==v}),!(offline.enrollmentEdits ?? []).contains(where:{$0.origin==v}),!(offline.poolEdits ?? []).contains(where:{$0.origin==v}),!(offline.newProductEdits ?? []).contains(where:{$0.origin==v}),!(offline.v5Edits ?? []).contains(where:{$0.origin==v}),!(offline.reviewEdits ?? []).contains(where:{$0.origin==v}),!(offline.carrierKindEdits ?? []).contains(where:{$0.origin==v}),!(offline.bambuManualEdits ?? []).contains(where:{$0.origin==v}) else{mutationStatus="Offenen Vorgang zuerst auflösen.";return}
         var next=offline;next.snapshots.removeValue(forKey:v);next.baselines.removeValue(forKey:v);next.enrollmentDrafts?.removeValue(forKey:v)
         guard persist(next) else{mutationStatus="Lokalen Servercache nicht sicher entfernbar.";return}
         servers.removeAll{$0 == v}; UserDefaults.standard.set(servers, forKey:"servers"); serverNames.removeValue(forKey:v); UserDefaults.standard.set(serverNames,forKey:"serverNames")
@@ -1359,6 +1605,14 @@ import UIKit
             bambuManualProjectionChecked=true
             if let manual=manual{bambuManual=manual;bambuManualFetched=Date();bambuManualServerID=mobile.serverID}
             else{bambuManual=nil;bambuManualFetched=nil;bambuManualServerID=nil}
+            let capability=try? await api.aliasReplacementCapability()
+            guard readCurrent(g:g,host:host,epoch:epoch,id:readID) else{return}
+            if capability?.permits(expectedServerID:mobile.serverID)==true {
+                let v=try? await api.aliasProjection()
+                guard readCurrent(g:g,host:host,epoch:epoch,id:readID) else{return}
+                if let v=v,v.permits(mobile.serverID){aliasProjection=v;aliasFetched=Date();aliasOrigin=host;aliasCapability=capability}
+                else{aliasProjection=nil;aliasFetched=nil;aliasOrigin=nil;aliasCapability=nil}
+            }else{aliasProjection=nil;aliasFetched=nil;aliasOrigin=nil;aliasCapability=nil}
         }
         guard readCurrent(g:g,host:host,epoch:epoch,id:readID) else{return}
         if readOK {lastSync=Date();status="Bestand synchronisiert"}
@@ -1406,7 +1660,7 @@ import UIKit
         return ExactExistingLabelReprint.make(serverID:sid,spoolID:spoolID,endpoint:ep,stock:stock,state:state)
     }
     func ownNFC(_ c:Carrier) -> URL? {
-        guard let ep=endpoint else{return nil}
+        guard !legacyAliasBlocked(c.currentFillID),let ep=endpoint else{return nil}
         return CarrierNFCPolicy.verifiedURL(endpoint:ep,carrier:c,fresh:freshPhysical,busy:busy || mutationBusy || dataMutationBusy || !onlineCarrierEdits.isEmpty || !onlineRefillEdits.isEmpty)
     }
 }
@@ -1437,6 +1691,7 @@ struct MainView: View {
     @State private var stockDetail:StockDetailInput?
     @State private var labelChooser=false
     @State private var assignmentInput:AssignmentInput?
+    @State private var showManualHome=false
     @State private var rollInfo=false
     @State private var inventoryReview=false
     @State private var cameraPoolProof:PoolClaimInput?
@@ -1556,7 +1811,7 @@ struct MainView: View {
         )
     }
     private var assignmentSheetView:AnyView {
-        AnyView(AnyView(enrollmentSheetView).sheet(item:$assignmentInput,onDismiss:{Task{await model.finishGuidedEvidence()}}){input in NativeAssignmentWizard(model:model,nfc:nfc,input:input)})
+        AnyView(AnyView(enrollmentSheetView).sheet(item:$assignmentInput,onDismiss:{Task{await model.finishGuidedEvidence()}}){input in NativeAssignmentWizard(model:model,nfc:nfc,input:input,onOpenPending:{assignmentInput=nil;selectedTab=3;menuStatusActive=true})})
     }
     private var rollInfoSheetView:AnyView {
         AnyView(AnyView(assignmentSheetView).sheet(isPresented:$rollInfo){NativeRollInfo(model:model,origin:model.origin)}.sheet(isPresented:$inventoryReview){NativeInventoryReview(model:model,origin:model.origin)})
@@ -1675,6 +1930,13 @@ struct MainView: View {
             ScrollView {
                 VStack(alignment:.leading,spacing:8){
                     DashboardStatus(name:model.serverNames[model.origin] ?? "Filamentlager",fresh:model.freshPhysical,checking:model.busy,count:model.freshPhysical ? model.stock.count:nil,needsReview:model.reviewFresh && model.reviewState?.scopeActive==true ? model.reviewNeedsIDs.count:nil)
+                    Button{
+                        nfc.cancel();assignmentInput=AssignmentInput(origin:model.origin,intent:.guided)
+                    }label:{
+                        HStack{Image(systemName:"sparkle.magnifyingglass").font(.title2);VStack(alignment:.leading,spacing:3){Text("Assistent starten").font(.title2.bold());Text("Rolle erkennen, passenden nächsten Schritt ausführen").font(.caption)};Spacer();Image(systemName:"chevron.right")}
+                            .frame(maxWidth:.infinity,minHeight:50,alignment:.leading)
+                    }.buttonStyle(.borderedProminent).controlSize(.large).disabled(model.endpoint==nil)
+                    DisclosureGroup("Manuelle Aktionen",isExpanded:$showManualHome){
                     DashboardEqualRowLayout(singleColumn:dashboardTypeSize.isAccessibilitySize,spacing:8){
                     homeAction("Rolle erfassen",detail:"Zustand und Foto, dann Schritt für Schritt",icon:"plus.circle.fill"){
                         assignmentInput=AssignmentInput(origin:model.origin,intent:.newRoll)
@@ -1686,6 +1948,7 @@ struct MainView: View {
                     homeAction("Bestand durchsuchen",detail:"Rollen, Farben und Restbestand",icon:"shippingbox"){selectedTab=0}
                     homeAction("Rollen-Info",detail:"NFC oder QR lesen · nur anzeigen",icon:"info.circle.fill"){nfc.cancel();rollInfo=true}
                     homeAction("Bestand prüfen",detail:"Vorhandene Rollen bestätigen",icon:"checklist"){inventoryReview=true}
+                    }
                     }
                     if model.endpoint==nil{Text("Server im Menü verbinden.").font(.caption).foregroundStyle(.secondary)}
                 }.padding(.horizontal,12).padding(.vertical,8)
@@ -2349,7 +2612,12 @@ struct MainView: View {
         }
     }
     @ViewBuilder private func carrierScanResult(_ id:String)->some View {
-        if let carrier=model.carriers?.carriers.first(where:{$0.id==id}){carrierRow(carrier)}
+        if model.aliasFresh,let migrated=model.aliasProjection?.state.carriers.first(where:{$0.aliasLabelID==id && $0.aliasStatus != nil}){
+            Text("Aktuelles Etikett: "+id).font(.headline)
+            Button("Rolle im Assistenten öffnen"){assignmentInput=AssignmentInput(origin:model.origin,intent:.guided,preferredSpoolID:migrated.currentFillID)}.buttonStyle(.borderless)
+        }else if model.aliasFresh,model.aliasProjection?.state.carriers.contains(where:{$0.id==id && ($0.aliasGeneration ?? 0)>1})==true{
+            Text("Alter QR stillgelegt. Bitte den neuen Aufkleber lesen.")
+        }else if let carrier=model.carriers?.carriers.first(where:{$0.id==id && $0.aliasUpgradeRequired != true}){carrierRow(carrier)}
         else if model.carriers?.labelPool?.contains(where:{$0.id==id && $0.state=="reserved"})==true {
             Text("Freier vorgedruckter HC-QR: "+id).font(.headline)
             if let proof=cameraPoolProof,proof.hc==id,proof.origin==model.origin{

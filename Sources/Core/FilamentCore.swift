@@ -202,9 +202,15 @@ public struct Carrier: Codable, Identifiable {
     public let label: CarrierLabel?
     public let attachmentStatus:String?
     public let packagingFoil:CarrierPackagingProof?
+    public let stableCarrierID:String?
+    public let aliasLabelID:String?
+    public let aliasGeneration:Int?
+    public let aliasStatus:String?
+    public let aliasStageOp:String?
+    public let aliasUpgradeRequired:Bool?
     public var isPackagingFoil:Bool{!active && attachmentStatus=="PACKAGING_FOIL" && packagingFoil?.matches(self)==true}
     public var attachmentText:String{isPackagingFoil ? "Auf Verpackungsfolie · inaktiv":active ? "Aktiv":"Noch nicht aktiviert"}
-    enum CodingKeys: String,CodingKey { case carrierID="carrier_id", currentFillID="current_fill_id"; case epoch,active,label,history,release,attachmentStatus="attachment_status",packagingFoil="packaging_foil" }
+    enum CodingKeys: String,CodingKey { case carrierID="carrier_id", currentFillID="current_fill_id"; case epoch,active,label,history,release,attachmentStatus="attachment_status",packagingFoil="packaging_foil",stableCarrierID="stable_carrier_id",aliasLabelID="label_id",aliasGeneration="label_generation",aliasStatus="alias_status",aliasStageOp="stage_op",aliasUpgradeRequired="alias_upgrade_required" }
 }
 public struct RefillPack: Codable, Identifiable {
     public var id: String { packID }
@@ -429,6 +435,51 @@ public final class LANClient {
               let final=http.url,endpoint.owns(final),data.count<=12*1024*1024 else{throw APIError.badResponse}
         return try JSONDecoder().decode(T.self,from:data)
     }
+    public func aliasReplacementCapability() async throws->AliasReplacementCapability{try await get("/slots/carriers/api/v2/alias/capability",as:AliasReplacementCapability.self)}
+    public func aliasProjection() async throws->AliasProjection{try await get(AliasWire.prefix+"state",as:AliasProjection.self)}
+    public func aliasLookup(_ id:String) async throws->AliasReplacementLabel{
+        guard ServerEndpoint.validCarrier(id) else{throw APIError.invalidData}
+        return try await get(AliasWire.prefix+"lookup/"+id,as:AliasReplacementLabel.self)
+    }
+    public func aliasReadback(_ stage:String) async throws->AliasReplacementReadback{
+        guard UUID(uuidString:stage) != nil else{throw APIError.invalidData}
+        return try await get(AliasWire.prefix+"replacement/"+stage,as:AliasReplacementReadback.self)
+    }
+    public func aliasActivationPlan(_ id:String) async throws->AliasActivationPlan{
+        guard ServerEndpoint.validCarrier(id) else{throw APIError.invalidData}
+        return try await get(AliasWire.prefix+"activation-plan/"+id,as:AliasActivationPlan.self)
+    }
+    public func aliasActivationReadback(_ id:String) async throws->AliasActivationReceipt{
+        guard UUID(uuidString:id) != nil else{throw APIError.invalidData}
+        return try await get(AliasWire.prefix+"activation-receipt/"+id,as:AliasActivationReceipt.self)
+    }
+    private func aliasSend(_ action:String,body:Data,serverID:String,cap:AliasReplacementCapability) async throws->Data {
+        guard cap.permits(expectedServerID:serverID),let r=AliasWire.request(endpoint:endpoint,action:action,body:body) else{throw APIError.invalidData}
+        let (data,response)=try await session.data(for:r)
+        guard let http=response as? HTTPURLResponse,http.statusCode==200,http.url==r.url,data.count<=512*1024 else{throw APIError.badResponse};return data
+    }
+    public func aliasPlan(_ identity:AliasReplacementIdentity) async throws->AliasPlan {
+        let cap=try await aliasReplacementCapability()
+        let data=try await aliasSend("plan",body:AliasWire.makePlan(identity),serverID:identity.serverID,cap:cap)
+        return try JSONDecoder().decode(AliasPlan.self,from:data)
+    }
+
+    public func aliasPlacementReceipt(_ op:AliasV2PlacementOperation) async throws->AliasV2PlacementReceiptEnvelope {
+        guard UUID(uuidString:op.id) != nil,op.pin.origin==endpoint.origin.absoluteString else{throw APIError.invalidData}
+        return try await get(AliasWire.prefix+"mutation-receipt/"+op.id,as:AliasV2PlacementReceiptEnvelope.self)
+    }
+    public func aliasPlacementSubmit(_ pending:AliasV2PlacementPending,cap:AliasReplacementCapability) async throws->AliasV2PlacementReceipt {
+        let req=try pending.operation.postRequest(endpoint:endpoint,capability:cap,verifiedServerID:pending.operation.pin.serverID,matchedReceipt:pending.matchedReceipt)
+        let (data,response)=try await session.data(for:req)
+        guard let h=response as? HTTPURLResponse,h.statusCode==200,h.url==req.url,data.count<=512*1024 else{throw APIError.badResponse}
+        return try JSONDecoder().decode(AliasV2PlacementReceipt.self,from:data)
+    }
+    public func aliasSubmit(_ job:AliasDurableOperation,cap:AliasReplacementCapability) async throws {
+        guard job.valid,job.origin==endpoint.origin.absoluteString else{throw APIError.invalidData}
+        // Durable body is reused byte-for-byte; success alone never closes pending before authoritative GET.
+        _ = try await aliasSend(job.action.rawValue,body:job.body,serverID:job.serverID,cap:cap)
+    }
+
     public func stock() async throws->[Spool]{try await get("/api/v1/spool",as:[Spool].self)}
     public func slots() async throws->SlotState{try await get("/slots/api/state",as:SlotState.self)}
     public func carriers() async throws->CarrierState{try await get("/slots/carriers/api/state",as:CarrierState.self)}

@@ -12,6 +12,10 @@ import Combine
     @State private var camera=false
     @State private var cameraValue:String?
     @State private var raw:String?
+    @State private var aliasResult:AliasReplacementLabel?
+    @State private var aliasChecking=false
+    @State private var aliasWizard=false
+    @State private var aliasSpoolID:Int?
     @State private var printedLabel:SpoolPrintedLabelSN?
     @State private var carrierKindState:CarrierKindSnapshot?
     @State private var carrierSetup:CarrierSetupInput?
@@ -20,6 +24,14 @@ import Combine
     @State private var originalServerID:String?
     private var result:RollInfoIdentity? {
         guard origin==model.origin,let ep=model.endpoint,let value=raw else{return nil}
+        if aliasChecking{return nil}
+        if let a=aliasResult,case .carrier(let ref)=ep.classify(value),ref==a.labelID{
+            if a.status=="RETIRED" || a.status=="UNKNOWN"{return .unknown}
+            if ["CURRENT","REPLACEMENT_PENDING"].contains(a.status),let id=a.fillID,(a.generation ?? 0)>1 || a.status=="REPLACEMENT_PENDING"{
+                guard model.aliasFresh,model.aliasCarrier(spoolID:id)?.id==a.stableCarrierID else{return .unknown}
+                return .carrier(a.labelID,id,a.active==true)
+            }
+        }
         return RollInfoPolicy.resolve(value,endpoint:ep,stock:model.stock,carriers:model.carriers)
     }
     var body:some View {
@@ -28,6 +40,7 @@ import Combine
                 if origin != model.origin{Text("Server gewechselt. Bitte neu öffnen.")}
                 else if let id=originalID,let sid=originalServerID {BambuAliasWizard(model:model,origin:origin,serverID:sid,spoolID:id,onDone:{originalID=nil;originalServerID=nil})}
                 else if choosingOriginal {originalChoices}
+                else if aliasChecking{ProgressView("Etikett wird serverseitig gelesen")}
                 else if let value=result {details(value)}
                 else{startPage}
                 if model.busy{ProgressView("Bestand wird gelesen …")}
@@ -38,6 +51,8 @@ import Combine
                 .toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){nfc.cancel();dismiss()}}}
         }.sheet(isPresented:$camera,onDismiss:{if let v=cameraValue{cameraValue=nil;read(v)}}){CodeScanner{value in cameraValue=value;camera=false}}
         .sheet(item:$carrierSetup){input in NativeAssignmentWizard(model:model,nfc:nfc,input:AssignmentInput(origin:input.origin,intent:.placement,carrierSetup:input))}
+        .sheet(isPresented:$aliasWizard){if let id=aliasSpoolID{AliasReplacementAvailabilityPage(model:model,nfc:nfc,origin:origin,spoolID:id)}}
+
         .onReceive(nfc.$result.compactMap{$0}){value in guard waitingNFC else{return};waitingNFC=false;read(value)}
         .onChange(of:scenePhase){phase in if phase == .background{waitingNFC=false;nfc.cancel()}}
         .task{await model.refresh(allowReplay:false)}
@@ -52,16 +67,28 @@ import Combine
         Button("Bambu-Rolle kennzeichnen"){choosingOriginal=true;Task{await model.refresh(allowReplay:false)}}.buttonStyle(.bordered)
     }}
     private func big(_ title:String,icon:String,action:@escaping()->Void)->some View {Button(action:action){Label(title,systemImage:icon).frame(maxWidth:.infinity,minHeight:44)}.buttonStyle(.borderedProminent).controlSize(.large)}
-    private func read(_ value:String){guard origin==model.origin else{return};raw=value;printedLabel=nil;carrierKindState=nil;Task{await model.refresh(allowReplay:false)}}
+    private func read(_ value:String){
+        guard origin==model.origin else{return};raw=value;aliasResult=nil;printedLabel=nil;carrierKindState=nil;aliasChecking=true
+        Task{
+            await model.refresh(allowReplay:false)
+            guard raw==value,origin==model.origin else{return}
+            if model.aliasFresh,let ep=model.endpoint,let sid=model.verifiedServerID,case .carrier(let id)=ep.classify(value){
+                let a=await model.aliasLookup(id,host:origin,serverID:sid)
+                guard raw==value,origin==model.origin,model.verifiedServerID==sid else{return}
+                aliasResult=a
+            }
+            aliasChecking=false
+        }
+    }
     @ViewBuilder private func details(_ value:RollInfoIdentity)->some View {
         switch value {
         case .spool(let id):roll(id,label:nil)
         case .carrier(let ref,let id,let active):roll(id,label:ref+" · "+(model.carriers?.carriers.first(where:{$0.id==ref})?.attachmentText ?? (active ? "Aktiv":"Noch nicht aktiviert")))
         case .freeCarrier(let ref):Text("Freier HC-Aufkleber").font(.largeTitle.bold());Text(ref).font(.headline.monospaced());Text("Noch keiner Rolle zugeordnet.")
         case .pack(let ref,let id,let consumed):roll(id,label:ref+" · "+(consumed ? "Refill bereits übernommen":"Refill-Packung bereit"))
-        case .unknown:Text("Nicht eindeutig erkannt").font(.title2.bold());Text("Keine eindeutige physische Rolle oder kein bekanntes Etikett auf diesem Server. Ein Artikelbarcode allein bezeichnet keine einzelne Rolle.")
+        case .unknown:Text(aliasResult?.status=="RETIRED" ? "Alter QR stillgelegt":"Nicht eindeutig erkannt").font(.title2.bold());Text("Keine eindeutige physische Rolle oder kein bekanntes Etikett auf diesem Server. Ein Artikelbarcode allein bezeichnet keine einzelne Rolle.")
         }
-        big("Weitere Rolle lesen",icon:"qrcode.viewfinder"){raw=nil;printedLabel=nil;carrierKindState=nil;waitingNFC=false;nfc.cancel()}
+        big("Weitere Rolle lesen",icon:"qrcode.viewfinder"){raw=nil;aliasResult=nil;aliasChecking=false;printedLabel=nil;carrierKindState=nil;waitingNFC=false;nfc.cancel()}
         Button("Serverstand aktualisieren"){Task{await model.refresh(allowReplay:false)}}.buttonStyle(.bordered).disabled(model.busy)
     }
     @ViewBuilder private func roll(_ id:Int,label:String?)->some View {
@@ -81,7 +108,9 @@ import Combine
             if let label=label {Text(label).font(.caption.monospaced())}
             else if let c=model.carriers?.carriers.first(where:{$0.currentFillID==id}),let ep=model.endpoint,let link=ep.carrierURL(c.id),RollInfoPolicy.resolve(link.absoluteString,endpoint:ep,stock:model.stock,carriers:model.carriers) == .carrier(c.id,id,c.active) {Text(c.id+" · "+c.attachmentText).font(.caption.monospaced())}
             else{Text("Kein bekannter HC-Träger").font(.caption)}
-            if let c=model.carriers?.carriers.first(where:{$0.currentFillID==id}),!c.active {
+            if model.aliasRequiresV2(id){
+                Button("Etikett / Standort im Assistenten"){aliasSpoolID=id;aliasWizard=true}.buttonStyle(.borderedProminent)
+            }else if let c=model.carriers?.carriers.first(where:{$0.currentFillID==id}),!c.active,c.aliasUpgradeRequired != true {
                 Button("Etikett einrichten / Verpackungszustand wählen"){
                     guard origin==model.origin,let setup=model.existingCarrierAttachmentInput(c) else{return}
                     nfc.cancel();waitingNFC=false;carrierSetup=setup

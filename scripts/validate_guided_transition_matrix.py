@@ -10,7 +10,7 @@ L=(P/"Sources/Core/LabelPool.swift").read_text(encoding="utf-8")
 class TransitionMatrix(unittest.TestCase):
  def test_old_new_role_single_label_path(self):
   self.assertIn("case .label(let id):",A)
-  self.assertIn("guard let expected=input.labelServerID,let actual=model.verifiedServerID else{return false}",A)
+  self.assertIn("guard let expected=input.labelServerID ?? guidedServerID,let actual=model.verifiedServerID else{return false}",A)
   self.assertNotIn("Regal / Lagerort bearbeiten",N)
   self.assertIn("onVerified:{id in routeNewRoll(id)}",A)
   self.assertIn("QR-Etikett zuordnen",S)
