@@ -21,3 +21,7 @@ assert not re.findall(nozzle,'Druck temp: 190-220 F',re.I)
 assert not re.findall(bed,'Bed Temp: 60-70 F',re.I)
 assert re.findall(bed,'Druckbett-Temperatur: 60-70\u00b0C',re.I)==[('60','70')]
 print('B30 actual German nozzle and explicit-unit negatives PASS')
+
+assert 'extension LabelFacts {\n    internal static func nozzleKey' in e
+assert e.count('func nozzleKey(')==1
+print('B30 shared nozzle-key internal access PASS')

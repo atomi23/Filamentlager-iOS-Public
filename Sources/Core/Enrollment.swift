@@ -280,10 +280,6 @@ private extension LabelFacts {
         default:return "Düse (°C)"+(field=="nozzle" ? "":" · "+String(field.dropFirst(7))+" mm/s")
         }
     }
-    static func nozzleKey(_ band:LabelTemperatureBand)->String {
-        guard let a=band.speedMin,let b=band.speedMax else{return "nozzle"}
-        return "nozzle \(a)–\(b)"
-    }
     var readings:[String:[String]] {
         var result=alternatives ?? [:]
         func add(_ field:String,_ value:String?){
@@ -343,6 +339,13 @@ private extension LabelFacts {
             else{nozzleBands.append(band)}
             nozzleMin=nozzleBands.first?.min;nozzleMax=nozzleBands.first?.max
         }
+    }
+}
+
+extension LabelFacts {
+    internal static func nozzleKey(_ band:LabelTemperatureBand)->String {
+        guard let a=band.speedMin,let b=band.speedMax else{return "nozzle"}
+        return "nozzle \(a)–\(b)"
     }
 }
 
