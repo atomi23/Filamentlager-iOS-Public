@@ -13,14 +13,14 @@ class GuidedContinuation(unittest.TestCase):
   for forbidden in ("submit", "saveSlot", "saveGuidedLocation", "retry", "issueCarrier"):
    self.assertNotIn(forbidden,remember)
   self.assertIn("desiredShelf=remembered.location",A);self.assertIn("desiredShelf==nil{desiredShelf=value}",A);self.assertIn("else if locationVerified {summary}",A);self.assertIn("stockPin?.verifiedShelf==nil",A)
-  self.assertIn("if let pin=savedRole,pin.spoolID==id{stage = .stockShelf(pin)}",A)
+  self.assertIn("savedRole=finished;stage = .stockShelf(finished)",A)
  def test_active_nfc_same_role_only(self):
   self.assertIn("identity==model.guidedActiveNFCIdentity(url)",M);self.assertIn("guard confirmed,exact,phase == .active",M);self.assertIn("nfc.writeGuarded(pin.url",M);self.assertIn("expectedIdentity:identity",S);self.assertIn("identity.spoolID==s.id",S)
   gate=L.split("func guidedActiveNFCIdentity(",1)[1].split("func nfcRequiresRefresh",1)[0]
   for required in ("freshPhysical", "holders.count==1", "c.active", "row.valid", "!physical.rfidProtected", "physical.nativeBambuTagged != true"):
    self.assertIn(required,gate)
   self.assertIn("savedRole=remembered;stage = .activeNFC(remembered,identity)",A);self.assertIn("onFinished:{nfc.cancel();stage = .stockShelf(pin)}",A)
-  self.assertIn("QR zugeordnet. Möchtest du jetzt den eigenen NFC beschreiben",A);self.assertIn("Ohne NFC weiter / nächste Rolle",A);self.assertIn("if carrier.isPackagingFoil",A)
+  self.assertIn("QR zugeordnet. Möchtest du jetzt den eigenen NFC beschreiben",A);self.assertIn("Ohne NFC weiter / nächste Rolle",A);self.assertIn("case .foil:",A)
   self.assertIn("Direkt auf der Rolle",G);self.assertIn("Eigenen NFC beschreiben?",G);self.assertIn("page = .write",G)
   accept=G.split("private func accept(_ raw:",1)[1].split("private func activate()",1)[0]
   self.assertLess(accept.index("if temporaryMode"),accept.index("GuidedPermanentReadNext.resolve"))

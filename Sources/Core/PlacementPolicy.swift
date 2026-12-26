@@ -54,6 +54,21 @@ public enum GuidedRolePolicy {
         return .held
     }
 }
+/// Post-storage presentation only; never authorizes a carrier, tag, or location mutation.
+public enum GuidedShelfLabelDecision:Equatable {
+    case qr,attachment,foil,active,refill,finish,hold
+    public static func resolve(verified:Bool,route:GuidedRoleRoute,qrDeferred:Bool,attachmentFinished:Bool=false)->Self {
+        guard verified else{return .hold}
+        switch route {
+        case .unbound:return qrDeferred ? .finish:.qr
+        case .inactiveCarrier:return .attachment
+        case .packagingFoil:return .foil
+        case .activeCarrier:return attachmentFinished ? .finish:.active
+        case .refillPack:return .refill
+        default:return .hold
+        }
+    }
+}
 /// Guided assignment only projects existing identities and the same exact legacy SlotOperation gates.
 public enum PlacementPolicy {
     public static func resolvedSpool(_ scan:ScanValue,stock:[Spool],carriers:CarrierState?)->Int? {

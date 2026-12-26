@@ -16,7 +16,7 @@ class TransitionMatrix(unittest.TestCase):
   self.assertIn("QR-Etikett zuordnen",S)
   self.assertIn("onContinueCarrier:{value in routeCommittedClaim(value)}",A)
   self.assertIn("onPlacement:{id in",A)
-  self.assertIn("if let pin=savedRole,pin.spoolID==id{stage = .stockShelf(pin)}",A)
+  self.assertIn("savedRole=finished;stage = .stockShelf(finished)",A)
   self.assertIn("else{routeExistingRoll(id)}",A)
  def test_foil_active_protected_and_conflict(self):
   self.assertIn("case .activeCarrier:",A)

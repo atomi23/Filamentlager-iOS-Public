@@ -1946,3 +1946,25 @@ extension CoreTests {
         XCTAssertFalse(gate.permits(sessionID:session,now:Double.nan,identityCurrent:true))
     }
 }
+
+
+extension CoreTests {
+    func testB29ShelfRequiresExplicitQRDecisionForVerifiedUnboundRole() {
+        XCTAssertEqual(GuidedShelfLabelDecision.resolve(verified:true,route:.unbound,qrDeferred:false),.qr)
+        XCTAssertEqual(GuidedShelfLabelDecision.resolve(verified:true,route:.unbound,qrDeferred:true),.finish)
+        XCTAssertEqual(GuidedShelfLabelDecision.resolve(verified:true,route:.inactiveCarrier,qrDeferred:false),.attachment)
+        XCTAssertEqual(GuidedShelfLabelDecision.resolve(verified:true,route:.packagingFoil,qrDeferred:false),.foil)
+        XCTAssertEqual(GuidedShelfLabelDecision.resolve(verified:true,route:.activeCarrier,qrDeferred:false),.active)
+        XCTAssertEqual(GuidedShelfLabelDecision.resolve(verified:true,route:.activeCarrier,qrDeferred:false,attachmentFinished:true),.finish)
+        XCTAssertEqual(GuidedShelfLabelDecision.resolve(verified:false,route:.activeCarrier,qrDeferred:false,attachmentFinished:true),.hold)
+        XCTAssertEqual(GuidedShelfLabelDecision.resolve(verified:true,route:.refillPack,qrDeferred:false),.refill)
+        let held:[GuidedRoleRoute] = [.pendingLabel,.pendingCarrier,.pendingOther,.protectedOriginal,.locationOnly,.held]
+        for route in held {
+            XCTAssertEqual(GuidedShelfLabelDecision.resolve(verified:true,route:route,qrDeferred:true),.hold)
+        }
+        let ready:[GuidedRoleRoute] = [.unbound,.inactiveCarrier,.packagingFoil,.activeCarrier,.refillPack]
+        for route in ready {
+            XCTAssertEqual(GuidedShelfLabelDecision.resolve(verified:false,route:route,qrDeferred:true),.hold)
+        }
+    }
+}

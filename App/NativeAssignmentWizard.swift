@@ -18,7 +18,7 @@ private struct GuidedRoleInput {
     let spoolID:Int
 }
 private enum GuidedRoleAction {case label,carrier,placement,stock,pack,detail,refill,originalPending,aliasReplacement}
-private struct SavedRoleContinuation:Equatable {let origin:String;let serverID:String;let rowIdentity:String;let spoolID:Int;let newRole:Bool;var claimedSetup:CarrierSetupInput?=nil;var verifiedShelf:GuidedShelfReturn?=nil}
+private struct SavedRoleContinuation:Equatable {let origin:String;let serverID:String;let rowIdentity:String;let spoolID:Int;let newRole:Bool;var claimedSetup:CarrierSetupInput?=nil;var verifiedShelf:GuidedShelfReturn?=nil;var qrDeferred=false;var labelWorkflowFinished=false}
 private enum AssignmentStage {
     case savedRoleWait(SavedRoleContinuation), stockShelf(SavedRoleContinuation), scan, claim(PoolClaimInput), setup(CarrierSetupInput), activeNFC(SavedRoleContinuation,GuidedActiveNFCIdentity), location(Int), shelf(Int), intake(IntakeWizardInput), label(Int), pack(Int), guidedRole(GuidedRoleInput), guidedDetail(Int), guidedRefill(RefillSetupInput), guidedAliasReplacement(Int), preprintedAlias(AliasReplacementInput)
 }
@@ -86,7 +86,14 @@ private enum AssignmentStage {
                 NativePoolClaim(model:model,nfc:nfc,input:proof,onContinueCarrier:{value in routeCommittedClaim(value)},onExistingBound:{value in stage = .preprintedAlias(value)},onStored:optionalStockCallback(proof))
             case .setup(let carrier):
                 GuidedCarrierFinish(model:model,nfc:nfc,input:carrier,onPlacement:{id in
-                    if let pin=savedRole,pin.spoolID==id{stage = .stockShelf(pin)}
+                    if let pin=savedRole,pin.spoolID==id{
+                        var finished=pin
+                        if let setup=pin.claimedSetup,Self.claimMatches(pin,model:model),model.freshPhysical,
+                           model.carriers?.carriers.contains(where:{$0.currentFillID==id && $0.id==setup.expectedCarrierID && $0.epoch==setup.expectedEpoch && $0.active})==true {
+                            finished.labelWorkflowFinished=true
+                        }
+                        savedRole=finished;stage = .stockShelf(finished)
+                    }
                     else{routeExistingRoll(id)}
                 })
             case .activeNFC(let pin,let identity):
@@ -190,7 +197,12 @@ private enum AssignmentStage {
         pin.claimedSetup=value
         if let prior=savedRole,prior.spoolID==pin.spoolID,prior.serverID==sid,prior.rowIdentity==rowIdentity{pin.verifiedShelf=prior.verifiedShelf}
         guard Self.claimMatches(pin,model:model) else{return}
-        optionalPool=nil;savedRole=pin;stage = .stockShelf(pin)
+        optionalPool=nil;savedRole=pin
+        if let verified=pin.verifiedShelf,rememberedShelf(pin,value:verified.location) != nil,
+           model.carriers?.carriers.contains(where:{$0.currentFillID==pin.spoolID && !$0.active})==true {
+            stage = .setup(value);return
+        }
+        stage = .stockShelf(pin)
     }
     fileprivate static func claimMatches(_ pin:SavedRoleContinuation,model:Lager)->Bool {
         guard let setup=pin.claimedSetup else{return true}
@@ -311,6 +323,11 @@ private enum AssignmentStage {
         nfc.cancel()
         if hasPendingClaimForRole(id){return}
         guard model.guidedShelfReady(spoolID:id,requiresNoCarrier:true) else{return}
+        if let pin=savedRole,pin.spoolID==id,let verified=pin.verifiedShelf {
+            guard let remembered=rememberedShelf(pin,value:verified.location) else{return}
+            var deferred=remembered;deferred.qrDeferred=true
+            savedRole=deferred;stage = .stockShelf(deferred);return
+        }
         stage = .shelf(id)
     }
 }
@@ -700,7 +717,7 @@ private struct NativePlacementPage:View {
                 else if locationVerified {summary}
                 else if desiredSlot != nil || desiredShelf != nil || hasOwnLocationPending {pendingPage}
                 else if initialShelf {
-                    if shelfAllowed && showShelf {shelfPage}
+                    if shelfAllowed {shelfPage}
                     else {shelfOnlyHoldPage}
                 }
                 else if let t=target {slotConfirmation(t)}
@@ -712,6 +729,9 @@ private struct NativePlacementPage:View {
             }.padding(20)}.formKeyboard().navigationTitle("Rolle zuweisen").navigationBarTitleDisplayMode(.inline)
                 .toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){dismiss()}.disabled(saving)}}
         }.interactiveDismissDisabled(saving)
+        .onChange(of:shelfAllowed){allowed in
+            if initialShelf && allowed && shelf.isEmpty{shelf=spool?.location ?? (stockPin==nil ? "":"Regal")}
+        }
         .task{
             if let pin=stockPin,let remembered=pin.verifiedShelf,remembered.matches(origin:pin.origin,serverID:pin.serverID,spoolID:pin.spoolID,rowIdentity:pin.rowIdentity){
                 desiredShelf=remembered.location
@@ -845,9 +865,23 @@ private struct NativePlacementPage:View {
         }
         if model.pending==nil && !model.queuedEdits.contains(where:{$0.operation.spoolID==spoolID}){Button(initialShelf ? "Zurück zur Rollenauswahl":"Zurück zur Ortswahl"){desiredSlot=nil;desiredShelf=nil;showShelf=false;if initialShelf{onRescan()}}.buttonStyle(.bordered)}
     }}
-    private var askOwnNFCAtStockSummary:Bool {
-        guard stockPin != nil,onOptionalLabel != nil,let c=model.carriers?.carriers.first(where:{$0.currentFillID==spoolID}) else{return false}
-        return !c.active && !c.isPackagingFoil
+    private var shelfLabelDecision:GuidedShelfLabelDecision {
+        guard let pin=stockPin else{return .finish}
+        guard locationVerified,stockPinMatches,onOptionalLabel != nil else{return .hold}
+        let role=GuidedRoleInput(origin:pin.origin,serverID:pin.serverID,rowIdentity:pin.rowIdentity,spoolID:pin.spoolID)
+        let route=GuidedRolePage.route(model:model,role:role)
+        // A known refill may have no temporary RP yet; only offer the existing pack workflow after exact shelf verification.
+        if route == .held,let state=model.carriers,state.canPilot,
+           let rows=state.rows,rows.filter({$0.id==spoolID}).count==1,let refill=rows.first(where:{$0.id==spoolID}),
+           refill.packageForm=="refill",refill.eligible,!refill.rfidProtected,refill.nativeBambuTagged != true,
+           refill.carrierID==nil,refill.localManualSlot==nil,refill.manualBambuSlot==nil,
+           !state.carriers.contains(where:{$0.currentFillID==spoolID || $0.history?.contains(where:{$0.fillID==spoolID})==true}),
+           !state.packs.contains(where:{$0.fillID==spoolID}),!model.hasShelfPendingWork(spoolID:spoolID){return .refill}
+        return GuidedShelfLabelDecision.resolve(verified:locationVerified,route:route,qrDeferred:pin.qrDeferred,attachmentFinished:pin.labelWorkflowFinished)
+    }
+    private func completeDecision(_ expected:GuidedShelfLabelDecision,next:Bool){
+        guard shelfLabelDecision==expected else{return}
+        completeLocation(next:next)
     }
     private var summary:some View {VStack(alignment:.leading,spacing:15){
         Label(stockPin==nil ? "Standort zentral bestätigt":"Im Bestand / Lagerort bestätigt",systemImage:"checkmark.circle.fill").font(.title2.bold()).foregroundStyle(.green)
@@ -855,14 +889,42 @@ private struct NativePlacementPage:View {
         if let value=desiredShelf{Text(value).font(.headline)}
         if let s=spool,let grams=s.remainingWeight {Text((s.extra?.decodedRemainingProvenance=="user_estimate" ? "Geschätzter Rest: ":"Erfasster Rest: ")+String(format:"%.0f g",grams))}
         Text("Keine Druckerbefehle gesendet.").font(.caption)
-        if askOwnNFCAtStockSummary,let onOptionalLabel {
+        switch shelfLabelDecision {
+        case .qr:
+            Text("QR-Code jetzt zuordnen?").font(.title2.bold())
+            Text("Lagerort ist bereits gespeichert. Scanne den QR-Aufkleber für genau diese Rolle; danach wählst du Folie oder direkt auf der Rolle.")
+            if let onOptionalLabel{big("QR scannen / zuordnen"){if let value=desiredShelf{onOptionalLabel(value)}}.disabled(saving || !locationVerified)}
+            Button("Ohne QR weiter / nächste Rolle"){completeDecision(.qr,next:true)}.buttonStyle(.bordered).disabled(saving || !locationVerified)
+            Button("Ohne QR später fortsetzen"){completeDecision(.qr,next:false)}.buttonStyle(.borderless).disabled(saving || !locationVerified)
+        case .attachment:
+            Text("Wo klebt der QR-Sticker?").font(.title2.bold())
+            Text("Bestätige erst Verpackungsfolie oder dauerhaft direkt auf der Rolle. NFC wird nur bei dauerhaftem Etikett angeboten.")
+            if let onOptionalLabel{big("Aufkleberposition prüfen"){if let value=desiredShelf{onOptionalLabel(value)}}.disabled(saving || !locationVerified)}
+            Button("Etikett später fertigstellen / nächste Rolle"){completeDecision(.attachment,next:true)}.buttonStyle(.bordered).disabled(saving || !locationVerified)
+            Button("Später fortsetzen"){completeDecision(.attachment,next:false)}.buttonStyle(.borderless).disabled(saving || !locationVerified)
+        case .foil:
+            Text("QR auf Verpackungsfolie bestätigt. Kein NFC vor dem Auspacken.").font(.headline)
+            big("Fertig"){completeDecision(.foil,next:false)}.disabled(saving)
+            Button("Nächste Rolle"){completeDecision(.foil,next:true)}.buttonStyle(.bordered).disabled(saving)
+        case .active:
             Text("QR zugeordnet. Möchtest du jetzt den eigenen NFC beschreiben?").font(.headline)
-            big("NFC beschreiben"){if let value=desiredShelf{onOptionalLabel(value)}}.disabled(saving || !locationVerified)
-            if onNextRoll != nil{Button("Ohne NFC weiter / nächste Rolle"){completeLocation(next:true)}.buttonStyle(.bordered).disabled(saving || !locationVerified)}
-            Button("Später abschließen"){completeLocation(next:false)}.buttonStyle(.borderless).disabled(saving || !locationVerified)
-        }else{
-            big("Fertig"){completeLocation(next:false)}.disabled(saving)
-            if stockPin != nil,onNextRoll != nil {Button("Nächste Rolle"){completeLocation(next:true)}.buttonStyle(.bordered).disabled(saving)}
+            if let onActiveNFC,let c=model.carriers?.carriers.first(where:{$0.currentFillID==spoolID && $0.active}),model.ownNFC(c) != nil {
+                big("Optional eigenen NFC beschreiben / prüfen"){if let value=desiredShelf{onActiveNFC(value)}}.disabled(saving || !locationVerified)
+            }
+            Button("Ohne NFC weiter / nächste Rolle"){completeDecision(.active,next:true)}.buttonStyle(.bordered).disabled(saving || !locationVerified)
+            Button("Später abschließen"){completeDecision(.active,next:false)}.buttonStyle(.borderless).disabled(saving || !locationVerified)
+        case .refill:
+            Text("Nachfüllpack: QR ohne NFC. Keine neue Spule anlegen.").font(.headline)
+            if let onOptionalLabel{big("Nachfüllpack / QR prüfen"){if let value=desiredShelf{onOptionalLabel(value)}}.disabled(saving || !locationVerified)}
+            Button("Ohne weiteren QR abschließen"){completeDecision(.refill,next:false)}.buttonStyle(.bordered).disabled(saving)
+            Button("Nächste Rolle"){completeDecision(.refill,next:true)}.buttonStyle(.bordered).disabled(saving)
+        case .finish:
+            if stockPin?.qrDeferred==true{Text("QR ausdrücklich auf später verschoben.").font(.caption)}
+            big("Fertig"){completeDecision(.finish,next:false)}.disabled(saving)
+            if stockPin != nil,onNextRoll != nil {Button("Nächste Rolle"){completeDecision(.finish,next:true)}.buttonStyle(.bordered).disabled(saving)}
+        case .hold:
+            Text("Etikettstatus oder Serverstand noch nicht eindeutig. Dieselbe Rolle bleibt gespeichert.").foregroundStyle(.orange)
+            big("Serverstand prüfen"){Task{await model.userRefresh()}}.disabled(saving || model.busy || model.mutationBusy || model.dataMutationBusy)
         }
         if stockPin != nil,desiredShelf != nil,shelfAllowed{Button("Lagerort ändern"){desiredShelf=nil;showShelf=true;shelf=spool?.location ?? "Regal"}.buttonStyle(.bordered).disabled(saving)}
         if let pin=model.savedEnrollmentContinuation(spoolID:spoolID),
@@ -871,20 +933,6 @@ private struct NativePlacementPage:View {
                 guard !saving,stockPinMatches,locationVerified else{return};saving=true
                 Task{await model.finishGuidedEvidenceForCompletedRole(spoolID);saving=false;message=model.mobileStatus}
             }.buttonStyle(.bordered).disabled(saving)
-        }
-        if stockPin != nil,let onOptionalLabel=onOptionalLabel,
-           model.carriers?.carriers.contains(where:{$0.currentFillID==spoolID && $0.active}) != true {
-            if let carrier=model.carriers?.carriers.first(where:{$0.currentFillID==spoolID}){
-                if carrier.isPackagingFoil {
-                    Text("QR auf Verpackungsfolie – erst nach dem Auspacken NFC.").font(.caption)
-                    Button("Folie / Auspacken prüfen"){if let value=desiredShelf{onOptionalLabel(value)}}.buttonStyle(.bordered).disabled(saving || !locationVerified)
-                }
-            }else{
-                Button("Optional QR / NFC fertigstellen"){if let value=desiredShelf{onOptionalLabel(value)}}.buttonStyle(.bordered).disabled(saving || !locationVerified)
-            }
-        }
-        if stockPin != nil,let onActiveNFC,let c=model.carriers?.carriers.first(where:{$0.currentFillID==spoolID && $0.active}),model.ownNFC(c) != nil {
-            Button("Optional eigenen NFC beschreiben / prüfen"){if let value=desiredShelf{onActiveNFC(value)}}.buttonStyle(.bordered).disabled(saving || !locationVerified)
         }
         if stockPin != nil,let onPrinter,model.carriers?.carriers.contains(where:{$0.currentFillID==spoolID && $0.active})==true{
             Button("Optional am Drucker einsetzen",action:onPrinter).buttonStyle(.bordered).disabled(saving || !locationVerified)
@@ -928,7 +976,7 @@ private struct IntakeLabelPage:View {
             ScrollView{VStack(alignment:.leading,spacing:18){
                 Text("Etikett der Rolle prüfen").font(.largeTitle.bold())
                 if let spool=model.stock.first(where:{$0.id==spoolID}){Text(spool.hl+" · "+spool.title).font(.headline)}
-                Text("Scanne den vorhandenen QR. Ein passender Aufkleber bleibt erhalten. Nur einen freien Code neu zuordnen. NFC ist freiwillig.")
+                Text("Scanne den vorhandenen oder freien QR, um seine ID dieser Rolle zuzuordnen. Ein passender Aufkleber bleibt erhalten. Danach bestätigst du, wo der Sticker klebt, und prüfst den tatsächlich aufgeklebten QR. NFC ist freiwillig.")
                 if hasRolePendingClaim{Text("Zuordnung noch offen. Denselben aufgeklebten QR scannen, um genau den bisherigen Vorgang wieder zu prüfen.").foregroundStyle(.orange)}
                 Button("Vorhandenen QR-Code scannen"){guard !checking else{return};retained=nil;lastScanned=nil;pending=nil;camera=true}.buttonStyle(.borderedProminent).controlSize(.large).disabled(checking || origin != model.origin)
                 TextField("HC-Code eingeben",text:$manualHC).textInputAutocapitalization(.characters).autocorrectionDisabled().textFieldStyle(.roundedBorder)
