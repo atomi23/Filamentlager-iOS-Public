@@ -31,7 +31,7 @@ class FoilRecovery(unittest.TestCase):
   self.assertIn("operation.fillID==input.spoolID",G)
   self.assertIn("ScrollView{VStack",G);self.assertIn(".fixedSize(horizontal:false,vertical:true)",G)
   self.assertIn("ScrollView{VStack",A);self.assertIn("shelfFresh && PlacementPolicy.shelfAllowed",A)
-  self.assertIn("model.guidedShelfReady(spoolID:spoolID,requiresNoCarrier:initialShelf)",A);self.assertIn("pending?.spoolID==spoolID",M)
+  self.assertIn("model.guidedShelfReady(spoolID:spoolID,requiresNoCarrier:requiresNoCarrier)",A);self.assertIn("pending?.spoolID==spoolID",M)
   self.assertIn("await model.refresh(allowReplay:false)",A)
   self.assertIn("guidedOnly:true",A)
   self.assertIn("onlyID:job.id",M)
@@ -62,3 +62,5 @@ class FoilRecovery(unittest.TestCase):
   self.assertIn("c.packagingFoil?.operationID==job.id",recover)
   self.assertIn("startTemporary()",recover)
 if __name__=="__main__":unittest.main()
+
+assert "initialShelf && stockPin==nil" in A

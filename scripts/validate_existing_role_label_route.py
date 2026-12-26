@@ -47,7 +47,9 @@ offline=(r/'Sources/Core/OfflineStore.swift').read_text(encoding='utf8')
 assert 'func guidedShelfReady' in m and 'onlinePoolEdits.contains(where:' in m.split('func hasShelfPendingWork',1)[1].split('func guidedShelfReady',1)[0]
 assert 'requiresNoCarrier' in offline and 'job.requiresNoCarrier==true' in m
 assert 'guidedShelfReady(spoolID:row.spoolID' in m
-assert 'requiresNoCarrier:initialShelf' in s
+assert 'requiresNoCarrier:requiresNoCarrier' in s
 assert 'else if initialShelf' in s and 'shelfOnlyHoldPage' in s
 assert 'onlyID==job.id' in m
 print("PASS no-carrier shelf race guard and explicit replay-only proof, no printer destination fallback")
+
+assert "initialShelf && stockPin==nil" in s

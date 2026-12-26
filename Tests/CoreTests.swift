@@ -1725,3 +1725,24 @@ extension PhysicalRoleIntakeTests {
         XCTAssertTrue(canClear(stored:a,actualRow:row,actualServer:sid,bound:true,pending:false))
     }
 }
+
+
+extension CoreTests {
+    func testMatchingNFCWriteReadbackWaitsForSameFreshIdentity() throws {
+        let c=try XCTUnwrap(try pilotState(active:false).carriers.first)
+        let sid="11111111-2222-4333-8444-555555555555", other="11111111-2222-4333-8444-666666666666"
+        let url=try XCTUnwrap(URL(string:"https://filament.example.lan/c/HC-ABCDEF0123456789"))
+        let foreign=try XCTUnwrap(URL(string:"https://filament.example.lan/c/HC-0000000000000000"))
+        func advance(_ current:URL?,server:String=sid,epoch:Int?=nil,front:Bool=true,attached:Bool=true,value:URL?=nil)->Bool {
+            GuidedFinishPolicy.canAdvanceVerifiedWrite(value:value ?? url,expected:url,currentURL:current,foreground:front,attached:attached,expectedServerID:sid,expectedCarrierID:c.id,expectedEpoch:epoch ?? c.epoch,fillID:c.currentFillID,currentServerID:server,carrier:c)
+        }
+        XCTAssertFalse(advance(nil)) // exact local result retained while refresh owns the server state
+        XCTAssertTrue(advance(url))
+        XCTAssertFalse(advance(url,server:other))
+        XCTAssertFalse(advance(url,epoch:c.epoch+1))
+        XCTAssertFalse(advance(url,front:false))
+        XCTAssertFalse(advance(url,attached:false))
+        XCTAssertFalse(advance(url,value:foreign))
+        XCTAssertFalse(advance(foreign))
+    }
+}

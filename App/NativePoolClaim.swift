@@ -211,8 +211,8 @@ struct NativePoolClaim:View {
         return pins.isEmpty || (pins.count==1 && pins.first?.spoolID==id && pins.first?.rowIdentity==rowIdentity)
     }
     private func continueExactClaim(_ id:Int,serverID:String){
-        guard manualScopeMatches,input.origin==model.origin,model.verifiedServerID==serverID,model.onlinePoolEdits.isEmpty,
-              !boundConflict,bound?.currentFillID==id else{return}
+        guard manualScopeMatches,input.origin==model.origin,model.verifiedServerID==serverID,model.freshPhysical,model.onlinePoolEdits.isEmpty,
+              !boundConflict,bound?.currentFillID==id,let row=model.mobileRow(id),selectedRowIdentity==nil || selectedRowIdentity==row.rowIdentity else{return}
         if let c=bound,let ep=model.endpoint,let state=model.carriers,
            let exact=PlacementPolicy.exactBoundLabel(raw:input.scannedURL.absoluteString,endpoint:ep,stock:model.stock,state:state),
            exact.spoolID==id,exact.carrierID==c.id,exact.epoch==c.epoch {
@@ -225,7 +225,7 @@ struct NativePoolClaim:View {
                 guard model.freshPhysical,GuidedIntakeRecoveryPolicy.clearClaimedDraftLink(stored:UUID(uuidString:raw),selected:linkedDraftID,expectedSpool:expectedSpool,actualSpool:id,expectedRow:expectedRow,actualRow:model.mobileRow(id)?.rowIdentity,expectedServer:input.expectedServerID,actualServer:model.verifiedServerID,canonicalBound:exact.carrierID==input.hc && exact.epoch==c.epoch,pending:!model.onlinePoolEdits.isEmpty || pendingDraft) else{photoStatus="Aufnahme und QR sind noch nicht exakt gemeinsam bestätigt. Denselben Code erneut prüfen; Verknüpfung bleibt erhalten.";return}
                 UserDefaults.standard.removeObject(forKey:key)
             }
-            let next=CarrierSetupInput(origin:input.origin,spoolID:id,expectedCarrierID:c.id,expectedEpoch:c.epoch,expectedServerID:serverID)
+            let next=CarrierSetupInput(origin:input.origin,spoolID:id,expectedCarrierID:c.id,expectedEpoch:c.epoch,expectedServerID:serverID,expectedRowIdentity:row.rowIdentity)
             if let onContinueCarrier{onContinueCarrier(next)}else{setup=next}
         }
     }
@@ -415,7 +415,7 @@ struct NativePoolClaim:View {
         Section("Zugeordnete Rolle"){
             if let spool=model.stock.first(where:{$0.id==carrier.currentFillID}){Text(spool.hl+" · "+spool.title).font(.headline)}
             Text(carrier.attachmentText)
-            Button(carrier.active ? "Weiter zum Lagerort":"Weiter: Verpackungszustand wählen"){
+            Button(onContinueCarrier != nil || carrier.active ? "Weiter zum Lagerort":"Weiter: Verpackungszustand wählen"){
                 guard let sid=model.verifiedServerID else{return};continueExactClaim(carrier.currentFillID,serverID:sid)
             }.buttonStyle(.borderless).disabled(input.origin != model.origin || (!carrier.active && !model.canStartCarrier(spoolID:carrier.currentFillID)))
             Text("Noch eingeschweißt: QR auf Folie wählen. Erst nach Auspacken optional NFC und Aktivierung.").font(.caption)

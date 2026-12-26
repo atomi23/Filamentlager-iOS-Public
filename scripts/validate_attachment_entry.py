@@ -25,7 +25,7 @@ class AttachmentEntry(unittest.TestCase):
   self.assertIn("NativeAssignmentWizard",R)
   self.assertIn("canOpenExistingCarrierAttachment(c)",S)
  def test_foil_explicit_not_auto(self):
-  self.assertIn("Noch eingeschweißt – QR auf Folie",G)
+  self.assertIn("Auf der Verpackungsfolie (noch eingeschweißt)",G)
   self.assertIn("if packaged{startTemporary()}else{mark(c)}",G)
   self.assertIn("page = .read",G.split("private func startTemporary()",1)[1].split("private func mark(",1)[0])
   self.assertIn("carrier?.active==true",G)

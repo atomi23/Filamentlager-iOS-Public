@@ -151,6 +151,10 @@ public enum GuidedFinishPolicy {
         guard let sid=expectedServerID,let epoch=expectedEpoch,let current=currentCarrier else{return false}
         return currentServerID==sid && current.id==id && current.epoch==epoch && current.currentFillID==expectedFillID
     }
+    /// Local NFC write/readback merely unlocks final attachment verification; it cannot activate a carrier.
+    public static func canAdvanceVerifiedWrite(value:URL,expected:URL?,currentURL:URL?,foreground:Bool,attached:Bool,expectedServerID:String?,expectedCarrierID:String?,expectedEpoch:Int?,fillID:Int,currentServerID:String?,carrier:Carrier?)->Bool {
+        foreground && attached && value==expected && currentURL==value && expectedCarrierID != nil && carrier?.active==false && existingIdentityMatches(expectedServerID:expectedServerID,expectedCarrierID:expectedCarrierID,expectedEpoch:expectedEpoch,expectedFillID:fillID,currentServerID:currentServerID,currentCarrier:carrier)
+    }
     public static func exactAttachment(raw:String,expected:URL,current:URL?,attached:Bool)->Bool {
         attached && current==expected && raw==expected.absoluteString
     }
