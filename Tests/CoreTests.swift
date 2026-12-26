@@ -1784,7 +1784,27 @@ extension CoreTests {
         d.absorbLabel(LabelFacts.parse("ABS\nOrange\nPrinting Temperature 200–220°C"))
         let conflict=try XCTUnwrap(d.labelConflicts.first(where:{$0.id=="nozzle"}))
         d.confirmedLabelEvidence=true;XCTAssertNil(ProductLabelEvidence.from(d))
-        XCTAssertTrue(conflict.options.contains("240-270"));d.resolveLabelConflict(conflict.id,choosing:"240-270")
-        XCTAssertTrue(d.labelConflicts.isEmpty);d.confirmedLabelEvidence=true;XCTAssertEqual(ProductLabelEvidence.from(d)?.nozzleBands.first?.minC,240)
+        // A conflict button passes the exact canonical option (en dash), not a newly typed range.
+        XCTAssertEqual(Set(conflict.options),Set(["240\u{2013}270","200\u{2013}220"]))
+        d.resolveLabelConflict(conflict.id,choosing:"240-270")
+        XCTAssertEqual(d.labelConflicts.count,1);XCTAssertNil(ProductLabelEvidence.from(d))
+        let chosen=try XCTUnwrap(conflict.options.first(where:{$0=="240\u{2013}270"}))
+        d.resolveLabelConflict(conflict.id,choosing:chosen)
+        XCTAssertTrue(d.labelConflicts.isEmpty);XCTAssertFalse(d.confirmedLabelEvidence)
+        d.confirmedLabelEvidence=true
+        let evidence=try XCTUnwrap(ProductLabelEvidence.from(d))
+        XCTAssertEqual(evidence.nozzleBands.first?.minC,240);XCTAssertEqual(evidence.nozzleBands.first?.maxC,270)
+    }
+    func testRecoveryTemperatureSeparatorsDoNotCreateFalseConflict() throws {
+        var d=EnrollmentDraft(origin:endpoint.origin.absoluteString,serverID:nil)
+        for separator in ["-","\u{2013}","\u{2014}"] {
+            let facts=LabelFacts.parse("ABS\nPrinting Temperature: 240\(separator)270\u{00B0}C")
+            XCTAssertEqual(facts.nozzleMin,240);XCTAssertEqual(facts.nozzleMax,270)
+            d.absorbLabel(facts)
+        }
+        XCTAssertTrue(d.labelConflicts.isEmpty);d.confirmedLabelEvidence=true
+        let evidence=try XCTUnwrap(ProductLabelEvidence.from(d))
+        XCTAssertEqual(evidence.nozzleBands.count,1)
+        XCTAssertEqual(evidence.nozzleBands.first?.minC,240);XCTAssertEqual(evidence.nozzleBands.first?.maxC,270)
     }
 }
