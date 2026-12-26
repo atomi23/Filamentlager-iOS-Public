@@ -41,9 +41,9 @@ class AttachmentEntry(unittest.TestCase):
   self.assertIn("GuidedFinishPolicy.existingIdentityMatches",G)
  def test_scheduled_mutations_recheck_captured_identity_and_proof(self):
   mark=G.split("private func mark(",1)[1].split("private func startWrite(",1)[0].split("Task{",1)[1].split("await model.markPackaging",1)[0]
-  self.assertIn("guard sameCurrentCarrier(c,serverID:sid)",mark)
+  self.assertIn("guard scenePhase == .active,sameCurrentCarrier(c,serverID:sid)",mark)
   self.assertIn("model.canMarkPackaging(c)",mark)
   activate=G.split("private func activate()",1)[1].split("private func recover(",1)[0].split("Task{",1)[1].split("await model.activatePackaged",1)[0]
-  for token in ["guard sameCurrentCarrier(c,serverID:sid)","proof==scanned","url==scanned","packaged==wasPackaged","qrProof==capturedQR","nfcProof==capturedNFC","attached,!temporaryMode"]:
+  for token in ["guard scenePhase == .active,sameCurrentCarrier(c,serverID:sid)","proof==scanned","url==scanned","packaged==wasPackaged","qrProof==capturedQR","nfcProof==capturedNFC","attached,!temporaryMode"]:
    self.assertIn(token,activate)
 if __name__=="__main__":unittest.main()

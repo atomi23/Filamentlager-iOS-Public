@@ -8,27 +8,39 @@ struct IntakeWizardInput:Identifiable {
     var draft:EnrollmentDraft?=nil
     var photoAlreadyCaptured=false
     var forceSpool=false
+    var preselectedAdditional=false
 }
-private struct IntakeExistingReviewChoice:Identifiable {let id:Int}
+private struct IntakeExistingReviewChoice:Identifiable {let id:Int;let serverID:String;let rowIdentity:String;let productID:Int?}
 private enum IntakePage:Equatable {
-    case resume,condition,photo,photoReview,form,known,catalog,vendor,material,name,color,customColor,diameter,nominal,remainingSource,remainingValue,densitySource,densityValue,vendorPermission,review
+    case resume,physicalIntent,existingRole,condition,photo,photoReview,form,known,catalog,vendor,material,name,color,customColor,diameter,nominal,remainingSource,remainingValue,densitySource,densityValue,vendorPermission,review
 }
 @MainActor struct NativeIntakeWizard:View {
     @ObservedObject var model:Lager
     let input:IntakeWizardInput
     let onVerified:(Int)->Void
+    let onExisting:(Int)->Void
+    let onDraftChoice:((EnrollmentDraft)->Bool)?
+    let acceptVerified:((VerifiedEnrollmentResult)->Bool)?
     @Environment(\.dismiss) private var dismiss
     @State private var draft:EnrollmentDraft
-    @State private var page:IntakePage = .condition
+    @State private var page:IntakePage = .physicalIntent
+    @State private var physicalIntent:IntakePhysicalRoleIntent = .undecided
+    @State private var newPhysicalConfirmed=false
+    @State private var intentServerID:String?
+    @State private var existingSearch=""
+    @State private var existingSelection:IntakeExistingReviewChoice?
     @State private var history:[IntakePage]=[]
     @State private var started=false
     @State private var photo:PhotosPickerItem?
+    @State private var photoTicket=UUID()
+    @State private var photoTransferTask:Task<Void,Never>?
     @State private var camera=false
     @State private var photoBytes:Data?
     @State private var busy=false
     @State private var progressText=""
     @State private var handedOff=false
     @Environment(\.scenePhase) private var scenePhase
+    private var knownUsedReady:Bool{draft.condition != .used || KnownUsedEnrollmentCapability.densityValid(known?.densityProvenance)}
     private var pendingEnrollment:PendingEnrollment?{model.onlineEnrollments.first{$0.draftID==draft.draftID}}
     private var pendingV5:PendingV5?{model.onlineV5Edits.first{$0.draftID==draft.draftID}}
     private var hasPending:Bool{pendingEnrollment != nil || pendingV5 != nil}
@@ -53,13 +65,13 @@ private enum IntakePage:Equatable {
     @State private var customHex=""
     @State private var exactHex=false
     @State private var replaceDraft=false
-    init(model:Lager,input:IntakeWizardInput,onVerified:@escaping(Int)->Void){
-        self.model=model;self.input=input;self.onVerified=onVerified
+    init(model:Lager,input:IntakeWizardInput,onVerified:@escaping(Int)->Void,onExisting:((Int)->Void)?=nil,onDraftChoice:((EnrollmentDraft)->Bool)?=nil,acceptVerified:((VerifiedEnrollmentResult)->Bool)?=nil){
+        self.model=model;self.input=input;self.onVerified=onVerified;self.onExisting=onExisting ?? onVerified;self.onDraftChoice=onDraftChoice;self.acceptVerified=acceptVerified
         _draft=State(initialValue:input.draft ?? model.makeEnrollmentDraft())
     }
     var body:some View {
         NavigationStack {
-            VStack(alignment:.leading,spacing:18){
+            ScrollView{VStack(alignment:.leading,spacing:18){
                 Text("Schritt \(history.count+1)").font(.caption.bold()).foregroundStyle(.secondary)
                 Text(title).font(.largeTitle.bold()).fixedSize(horizontal:false,vertical:true)
                 if input.origin != model.origin{Text("Server gewechselt. Entwurf nicht auf einen anderen Server übertragen.").foregroundStyle(.orange)}
@@ -69,9 +81,10 @@ private enum IntakePage:Equatable {
                 if !note.isEmpty{Text(note).font(.caption).foregroundStyle(.secondary)}
                 Spacer(minLength:12)
                 footer
-            }.padding(20).navigationTitle("Rolle erfassen").navigationBarTitleDisplayMode(.inline)
+            }.padding(20)}.scrollDismissesKeyboard(.interactively).navigationTitle("Rolle erfassen").navigationBarTitleDisplayMode(.inline)
                 .toolbar{
                     ToolbarItem(placement:.cancellationAction){Button("Entwurf sichern"){saveAndClose()}.disabled(busy)}
+                    ToolbarItemGroup(placement:.keyboard){Spacer();Button("Fertig"){dismissKeyboard()}}
                     ToolbarItem(placement:.primaryAction){if !history.isEmpty{Button("Zurück"){back()}.disabled(busy || hasPending)}}
                 }
         }
@@ -81,18 +94,31 @@ private enum IntakePage:Equatable {
                 kindCapability=await model.readCarrierKindCapability()
             }
         }
-        .onChange(of:model.verifiedServerID){_ in if !busy{finishVerified()}}
-        .onChange(of:scenePhase){phase in if phase == .active,!busy{finishVerified()}}
+        .onChange(of:model.verifiedServerID){sid in if let expected=intentServerID,let actual=sid,expected != actual{newPhysicalConfirmed=false;intentServerID=nil};if !busy{finishVerified()}}
+        .onChange(of:model.verifiedEnrollmentResult?.spoolID){_ in if !busy{finishVerified()}}
+        .onChange(of:newPhysicalConfirmed){value in intentServerID=value ? model.verifiedServerID:nil}
+        .onChange(of:scenePhase){phase in if phase == .background,!hasPending{newPhysicalConfirmed=false};if phase == .active,!busy{finishVerified()}}
         .sheet(item:$existingReviewChoice,onDismiss:finishExistingReview){choice in
-            NativeInventoryReview(model:model,origin:input.origin,initialSpoolID:choice.id,onConfirmedExisting:{id in
+            NativeInventoryReview(model:model,origin:input.origin,initialSpoolID:choice.id,expectedServerID:choice.serverID,expectedRowIdentity:choice.rowIdentity,onConfirmedExisting:{id in
                 guard id==choice.id,input.origin==model.origin else{return}
-                existingReviewVerifiedID=id;existingReviewChoice=nil
+                existingReviewVerifiedID=id;existingSelection=choice;existingReviewChoice=nil
             })
         }
         .sheet(isPresented:$camera,onDismiss:{if let bytes=photoBytes{photoBytes=nil;readPhoto(bytes)}}){ManufacturerPhotoCamera{data in photoBytes=data;camera=false}}
-        .onChange(of:photo){item in if let item=item{Task{if let data=try? await item.loadTransferable(type:Data.self){readPhoto(data)}}}}
+        .onChange(of:photo){item in
+            photoTransferTask?.cancel();photoTicket=UUID()
+            guard let item=item,page == .photo,!handedOff else{return}
+            let ticket=photoTicket,expectedDraft=draft.draftID;busy=true;progressText="Foto wird geladen";note=""
+            photoTransferTask=Task{
+                do{let bytes=try await item.loadTransferable(type:Data.self)
+                    guard !Task.isCancelled,photoTicket==ticket,photo==item,draft.draftID==expectedDraft,page == .photo,input.origin==model.origin,!handedOff else{return}
+                    busy=false;guard let bytes=bytes else{note="Foto konnte nicht geladen werden. Erneut auswählen oder manuell fortfahren.";return};readPhoto(bytes)
+                }catch{guard photoTicket==ticket else{return};busy=false;note="Foto konnte nicht geladen werden. Erneut auswählen oder manuell fortfahren."}
+            }
+        }
+        .onDisappear{photoTransferTask?.cancel();photoTicket=UUID()}
         .confirmationDialog("Vorhandenen Entwurf ersetzen?",isPresented:$replaceDraft,titleVisibility:.visible){
-            Button("Neue Aufnahme beginnen",role:.destructive){page = .condition;history=[];persistDraft()}
+            Button("Neue Aufnahme beginnen",role:.destructive){guard chooseDraft(draft),model.saveEnrollmentDraft(draft,replacing:true) else{note=model.mobileStatus.isEmpty ? "Entwurf oder QR nicht eindeutig.":model.mobileStatus;return};physicalIntent = .undecided;newPhysicalConfirmed=false;page = .physicalIntent;history=[]}
             Button("Abbrechen",role:.cancel){}
         }message:{Text("Es gibt bereits einen lokalen Entwurf. Du kannst ihn stattdessen fortsetzen.")}
         .interactiveDismissDisabled(busy)
@@ -100,6 +126,8 @@ private enum IntakePage:Equatable {
     private var title:String {
         switch page {
         case .resume:return "Entwurf fortsetzen?"
+        case .physicalIntent:return "Welche physische Rolle?"
+        case .existingRole:return "Vorhandene Rolle auswählen"
         case .condition:return "Ist die Rolle neu oder gebraucht?"
         case .photo:return "Herstelleretikett fotografieren"
         case .photoReview:return "Etikett erkannt – bitte prüfen"
@@ -124,6 +152,8 @@ private enum IntakePage:Equatable {
     @ViewBuilder private var question:some View {
         switch page {
         case .resume:resumeQuestion
+        case .physicalIntent:physicalIntentQuestion
+        case .existingRole:existingRoleQuestion
         case .condition:conditionQuestion
         case .photo:photoQuestion
         case .photoReview:photoReviewQuestion
@@ -150,10 +180,76 @@ private enum IntakePage:Equatable {
             if let saved=model.savedEnrollmentDraft {
                 Text("\(saved.vendor ?? "") · \(saved.name)").font(.headline)
                 Text("Vorhandene Angaben bleiben erhalten. Nicht belegte Dichte wird erneut eingeordnet.").font(.caption)
-                big("Entwurf fortsetzen"){draft=saved;page = .condition;history=[];note=""}
+                big("Entwurf fortsetzen"){guard chooseDraft(saved) else{return};draft=saved;physicalIntent = .undecided;newPhysicalConfirmed=false;page = hasPending ? .review:.physicalIntent;history=[];note=""}
             }
-            big("Neue Rolle beginnen"){replaceDraft=true}
+            big("Neue Rolle beginnen"){replaceDraft=true}.disabled(model.onlineEnrollments.contains(where:{$0.draftID==model.savedEnrollmentDraft?.draftID}) || model.onlineV5Edits.contains(where:{$0.draftID==model.savedEnrollmentDraft?.draftID}))
         }
+    }
+
+    private var physicalIntentQuestion:some View {
+        VStack(alignment:.leading,spacing:12){
+            Text("Ist genau diese Rolle schon im Lager erfasst? Ein Produktbarcode oder S/N ist keine einzelne Rollen-ID.")
+            ForEach(model.savedEnrollmentContinuations,id:\.operationID){pin in
+                big("Bereits gespeicherte HL-"+String(format:"%06d",pin.spoolID)+" abschließen"){
+                    guard !busy else{return};busy=true;Task{await model.refresh(allowReplay:false);busy=false;guard model.enrollmentContinuationReady(pin),input.origin==model.origin,!handedOff else{note="Dieselbe Rolle noch nicht frisch bestätigt.";return};handedOff=true;onExisting(pin.spoolID)}
+                }
+            }
+            big("Vorhandene physische Rolle"){physicalIntent = .existing;newPhysicalConfirmed=false;go(.existingRole)}
+            big("Weitere physische Rolle hinzufügen"){physicalIntent = .additional;newPhysicalConfirmed=false;go(.condition)}
+        }
+    }
+    private var existingRoleQuestion:some View {
+        VStack(alignment:.leading,spacing:8){
+            Text("Wähle dieselbe physische Rolle. Es wird keine neue HL-ID angelegt.").font(.caption)
+            TextField("HL, Material, Farbe",text:$existingSearch).textFieldStyle(.roundedBorder)
+            ScrollView{VStack(alignment:.leading,spacing:8){
+                ForEach(existingSpools(product:nil).filter{existingSearch.isEmpty || $0.hl.localizedCaseInsensitiveContains(existingSearch) || $0.title.localizedCaseInsensitiveContains(existingSearch)}){spool in
+                    existingRoleButton(spool,product:nil)
+                }
+            }}.frame(maxHeight:320)
+            if !model.reviewFresh || model.verifiedServerID==nil{
+                Button("Bestand aktuell prüfen"){Task{await model.refresh(allowReplay:false)}}.buttonStyle(.bordered)
+            }
+        }
+    }
+    private func existingSpools(product:EnrollmentProduct?)->[Spool] {
+        let ids=PhysicalRoleIntakePolicy.visibleExistingIDs(stock:model.stock,productID:product?.productID,expectedIDs:product?.existingSpoolIDs)
+        return model.stock.filter{ids.contains($0.id)}
+    }
+    private func existingRoleButton(_ spool:Spool,product:EnrollmentProduct?)->some View {
+        let route=PhysicalRoleIntakePolicy.route(spoolID:spool.id,stock:model.stock,review:model.reviewState,carriers:model.carriers,fresh:model.freshPhysical && model.reviewFresh,serverID:model.verifiedServerID)
+        return Button{
+            chooseExistingPhysicalRole(spool,product:product)
+        }label:{
+            VStack(alignment:.leading,spacing:3){
+                Text(spool.hl+" · "+spool.title).font(.headline)
+                if let carrier=model.carriers?.carriers.first(where:{$0.currentFillID==spool.id}){Text("Vorhandenes HC-Etikett · "+carrier.attachmentText).font(.caption)}
+                Text(route == .review ? "Vorhandene Rolle bestätigen":model.reviewState?.rows.first(where:{$0.spoolID==spool.id})?.reviewStatus=="NOT_SCOPED" ? "Vorhandene Rolle auswählen":"Bereits erfasst – dieselbe Rolle verwenden").font(.caption)
+            }.frame(maxWidth:.infinity,alignment:.leading)
+        }.buttonStyle(.bordered).disabled(route == .hold || busy)
+    }
+    private func chooseExistingPhysicalRole(_ spool:Spool,product:EnrollmentProduct?){
+        guard !hasPending,!handedOff,!busy,input.origin==model.origin,scenePhase == .active,let sid=model.verifiedServerID,
+              product==nil || product?.serverID==sid,
+              existingSpools(product:product).contains(where:{$0.id==spool.id}),
+              let row=model.reviewState?.rows.first(where:{$0.id==spool.id && !$0.archived}) else{return}
+        let route=PhysicalRoleIntakePolicy.route(spoolID:spool.id,stock:model.stock,review:model.reviewState,carriers:model.carriers,fresh:model.freshPhysical && model.reviewFresh,serverID:sid)
+        guard route != .hold else{note="Rollenidentität nicht frisch bestätigt.";return}
+        physicalIntent = .existing;newPhysicalConfirmed=false
+        let pin=IntakeExistingReviewChoice(id:spool.id,serverID:sid,rowIdentity:row.rowIdentity,productID:product?.productID)
+        existingSelection=pin
+        if route == .review{
+            existingReviewChoice=pin
+        }else{finishExistingSelection(pin)}
+    }
+    private func finishExistingSelection(_ pin:IntakeExistingReviewChoice){
+        guard !hasPending,!handedOff,input.origin==model.origin,scenePhase == .active,model.freshPhysical,model.reviewFresh,model.verifiedServerID==pin.serverID,
+              model.stock.filter({$0.id==pin.id && $0.archived != true && (pin.productID==nil || $0.filament?.id==pin.productID)}).count==1,
+              model.reviewState?.rows.contains(where:{$0.id==pin.id && !$0.archived && $0.rowIdentity==pin.rowIdentity && ($0.reviewStatus=="NOT_SCOPED" || $0.reviewStatus=="CONFIRMED" && $0.markerValid)})==true else{
+            note="Vorhandene Rolle noch nicht exakt bestätigt. Entwurf bleibt erhalten.";return
+        }
+        // Existing physical role: deliberately no enrollment or new HL.
+        model.dropEnrollmentDraft(draft);handedOff=true;onExisting(pin.id)
     }
     private var conditionQuestion:some View {
         VStack(spacing:12){
@@ -245,23 +341,16 @@ private enum IntakePage:Equatable {
     private func knownMatch(_ product:EnrollmentProduct)->KnownProductMatch {
         KnownProductMatchPolicy.evaluate(draft,product:product,verifiedServerID:model.verifiedServerID,knownColorHex:knownColorHex(product))
     }
-    private func knownReviewIDs(_ product:EnrollmentProduct)->[Int] {
-        guard model.reviewFresh,let state=model.reviewState,state.valid,state.scopeActive,state.serverID==product.serverID else{return []}
-        return product.existingSpoolIDs.filter{id in state.rows.contains(where:{$0.spoolID==id && !$0.archived && $0.reviewStatus=="NEEDS_REVIEW"}) && model.stock.contains(where:{$0.id==id && $0.filament?.id==product.productID})}
-    }
     private func finishExistingReview(){
-        guard let id=existingReviewVerifiedID else{return};existingReviewVerifiedID=nil
-        guard !hasPending,!handedOff,input.origin==model.origin,model.reviewFresh,let p=known,model.verifiedServerID==p.serverID,
-              p.existingSpoolIDs.contains(id),model.stock.contains(where:{$0.id==id && $0.filament?.id==p.productID}),model.reviewState?.rows.contains(where:{$0.spoolID==id && !$0.archived && $0.markerValid && $0.reviewStatus=="CONFIRMED"})==true else{note="Vorhandene Rolle noch nicht exakt bestätigt. Entwurf bleibt erhalten.";return}
-        // User explicitly chose the existing physical role; do not generate a new enrollment operation.
-        model.dropEnrollmentDraft(draft);handedOff=true;onVerified(id)
+        guard let id=existingReviewVerifiedID,let pin=existingSelection,id==pin.id else{return}
+        existingReviewVerifiedID=nil;finishExistingSelection(pin)
     }
     private var knownQuestion:some View {
         VStack(alignment:.leading,spacing:12){
             if let product=known {
                 let match=knownMatch(product)
                 let knownNameDiffers=match == .nameDiffers
-                let reviewIDs=knownReviewIDs(product)
+                let existing=existingSpools(product:product)
                 Text(product.product.vendor+" · "+product.product.name).font(.headline)
                 Text(product.product.material+" · "+KnownProductMatchPolicy.displayNumber(product.product.diameter)+" mm · "+KnownProductMatchPolicy.displayNumber(product.product.netGrams)+" g")
                 if product.product.name.localizedCaseInsensitiveContains("(Altbestand)"){Text("Altbestand ist eine alte Katalogbezeichnung, keine Rollen-ID.").font(.caption).foregroundStyle(.secondary)}
@@ -269,14 +358,20 @@ private enum IntakePage:Equatable {
                 if let evidence=knownEvidence{ForEach(evidence.lines,id:\.self){Text($0).font(.caption)}}
                 if match == .hardConflict{Text(product.reason ?? "Artikelcode, Hersteller, Material, Gewicht, Durchmesser, Kaufart oder bestätigte Farbe widersprechen sich. Bitte korrigieren.").font(.caption).foregroundStyle(.orange)}
                 if knownNameDiffers{Text("Bezeichnung auf dem Etikett weicht ab. Vergleiche die tatsächliche Farbe und das Produkt; nur bei Übereinstimmung bestätigen.").font(.caption).foregroundStyle(.orange)}
-                if !reviewIDs.isEmpty && match != .hardConflict {
-                    Text("Ist das eine der vorhandenen, noch nicht bestätigten Rollen?").font(.headline)
-                    ForEach(reviewIDs,id:\.self){id in Button("Vorhandene Rolle bestätigen · #\(id)"){guard model.saveEnrollmentDraft(draft) else{note="Entwurf konnte nicht sicher gesichert werden.";return};existingReviewChoice=IntakeExistingReviewChoice(id:id)}.buttonStyle(.bordered)}
-                    Text("Nur für eine weitere physische Rolle neu aufnehmen. Gedrucktes S/N kann identisch sein.").font(.caption)
-                }else if !model.reviewFresh && !product.existingSpoolIDs.isEmpty{
-                    Button("Bestandsprüfung aktualisieren"){Task{await model.refresh(allowReplay:false)}}.buttonStyle(.bordered)
+                if !existing.isEmpty && match != .hardConflict {
+                    Text("Ist es eine dieser bereits erfassten physischen Rollen?").font(.headline)
+                    ScrollView{VStack(alignment:.leading,spacing:6){
+                        ForEach(existing){spool in existingRoleButton(spool,product:product)}
+                    }}.frame(maxHeight:200)
+                    Text("Gedrucktes S/N und Artikelcode können sich wiederholen. Eine weitere physische Rolle bekommt eine eigene HL-ID.").font(.caption)
                 }
-                big(knownNameDiffers ? "Gleiches Produkt und Farbe bestätigen":(reviewIDs.isEmpty ? "Ja, genau dieses Produkt":"Weitere identische Rolle hinzufügen")){acceptKnown(product,confirmNameDifference:knownNameDiffers)}.disabled(match == .hardConflict)
+                if !model.reviewFresh && !product.existingSpoolIDs.isEmpty{
+                    Button("Bestand aktuell prüfen"){Task{await model.refresh(allowReplay:false)}}.buttonStyle(.bordered)
+                }
+                big(knownNameDiffers ? "Weitere physische Rolle hinzufügen (Produkt/Farbe bestätigt)":"Weitere physische Rolle hinzufügen"){
+                    physicalIntent = .additional;newPhysicalConfirmed=false
+                    acceptKnown(product,confirmNameDifference:knownNameDiffers)
+                }.disabled(match == .hardConflict || (!product.existingSpoolIDs.isEmpty && !model.reviewFresh))
                 Button("Code oder Etikett korrigieren"){known=nil;knownEvidence=nil;knownRejected=false;go(.photoReview)}.buttonStyle(.borderless)
             }
         }
@@ -401,8 +496,11 @@ private enum IntakePage:Equatable {
                 }
                 Button("Dichte ändern"){go(.densitySource)}.buttonStyle(.borderless)
             }
-            if known != nil && draft.condition == .used{Text("Gebrauchte Rolle zu bereits vorhandenem Produkt: serverseitig noch nicht freigegeben. Entwurf kann gespeichert werden.").font(.caption).foregroundStyle(.orange)}
-            else{Text("Mit Speichern bestätigst du die Produktdaten und genau eine bisher nicht registrierte physische Rolle. Keine Druckerzuordnung in diesem Schritt.").font(.caption)}
+            if known != nil && !knownUsedReady{Text("Gebrauchte Rolle zu bereits vorhandenem Produkt: Serverfreigabe fehlt. Entwurf bleibt erhalten.").font(.caption).foregroundStyle(.orange)}
+            else{
+                Text("Mit Speichern bestätigst du eine weitere, bisher nicht registrierte physische Rolle. Keine Druckerzuordnung in diesem Schritt.").font(.caption)
+                if !hasPending{Toggle("Diese physische Rolle ist noch nicht erfasst",isOn:$newPhysicalConfirmed).disabled(model.verifiedServerID==nil)}
+            }
         }
     }
     private var footer:some View {
@@ -415,8 +513,8 @@ private enum IntakePage:Equatable {
                     big("Aufnahme abschließen – aktuellen Typ behalten",action:acceptCurrentKind)
                 }
                 else if pendingRetry{big("Denselben Aufnahmevorgang prüfen",action:submit)}
-                else if known != nil && draft.condition == .used{big("Entwurf sichern",action:saveAndClose)}
-                else{big("Daten bestätigen und Rolle speichern",action:submit)}
+                else if known != nil && !knownUsedReady{big("Serverfreigabe erneut prüfen"){guard !busy,let product=known else{return};busy=true;Task{if let fresh=await model.loadKnownUsedEnrollmentProduct(product.productID){known=fresh;go(.known)}else{note="Serverfreigabe noch nicht verfügbar. Bitte später erneut prüfen."};busy=false}}}
+                else{big("Weitere physische Rolle speichern",action:submit).disabled(!PhysicalRoleIntakePolicy.permitsNew(intent:physicalIntent,physicalConfirmed:newPhysicalConfirmed))}
             }else if [.vendor,.material,.name,.diameter,.nominal,.remainingValue,.densityValue].contains(page){
                 big(page == .densityValue && draft.densityProvenance == .userApprovedMaterialEstimate ? "Schätzung ausdrücklich bestätigen":"Weiter",action:advance).disabled(!canAdvance || busy)
             }
@@ -436,15 +534,25 @@ private enum IntakePage:Equatable {
     }
     private var remainingName:String {switch draft.remainingProvenance{case .labelNominal:return "Etikett-Netto";case .measuredNet:return "netto gemessen";case .userEstimate:return "geschätzt";case nil:return "unbekannt"}}
     private func big(_ title:String,action:@escaping()->Void)->some View {Button(action:action){Text(title).frame(maxWidth:.infinity,minHeight:44)}.buttonStyle(.borderedProminent).controlSize(.large)}
+    private func chooseDraft(_ selected:EnrollmentDraft)->Bool {
+        guard onDraftChoice?(selected) != false else{note="Dieser Entwurf oder QR ist bereits anders verknüpft. Originalvorgang prüfen.";return false}
+        return true
+    }
     private func begin(){
         guard !started else{return};started=true
-        if let saved=model.savedEnrollmentDraft,model.onlineEnrollments.contains(where:{$0.draftID==saved.draftID}) || model.onlineV5Edits.contains(where:{$0.draftID==saved.draftID}){draft=saved;page = .review;return}
+        if let saved=model.savedEnrollmentDraft,model.onlineEnrollments.contains(where:{$0.draftID==saved.draftID}) || model.onlineV5Edits.contains(where:{$0.draftID==saved.draftID}){
+            if onDraftChoice != nil,saved.draftID != draft.draftID{page = .resume;return}
+            guard chooseDraft(saved) else{page = .resume;return};draft=saved;page = .review;return
+        }
         if input.forceSpool{draft.form = .spool}
-        if input.draft==nil && model.savedEnrollmentDraft != nil{page = .resume}else{page = .condition}
+        if let saved=model.savedEnrollmentDraft,saved.draftID != draft.draftID{page = .resume}
+        else if input.preselectedAdditional{guard chooseDraft(draft) else{page = .resume;return};physicalIntent = .additional;page = .condition}
+        else{page = .physicalIntent}
     }
-    private func go(_ next:IntakePage){if page != next{history.append(page);page=next};note="";persistDraft()}
-    private func back(){if let previous=history.popLast(){page=previous;note=""}}
-    private func persistDraft(){_ = model.saveEnrollmentDraft(draft)}
+    private func dismissKeyboard(){UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),to:nil,from:nil,for:nil)}
+    private func go(_ next:IntakePage){dismissKeyboard();if next != .photo{photoTransferTask?.cancel();photoTicket=UUID()};if next != .review{newPhysicalConfirmed=false};if page != next{history.append(page);page=next};note="";persistDraft()}
+    private func back(){newPhysicalConfirmed=false;if let previous=history.popLast(){page=previous;note=""}}
+    private func persistDraft(){if physicalIntent == .existing{return};if !model.saveEnrollmentDraft(draft){note=model.mobileStatus}}
     private func saveAndClose(){if model.saveEnrollmentDraft(draft){dismiss()}else{note="Entwurf konnte nicht sicher gespeichert werden."}}
     private func chooseCondition(_ condition:IntakeCondition){
         if draft.condition != condition{draft.remainingText=nil;draft.remainingProvenance=nil;draft.confirmedRemaining=false}
@@ -453,12 +561,13 @@ private enum IntakePage:Equatable {
         if input.photoAlreadyCaptured{afterPhoto()}else{go(.photo)}
     }
     private func readPhoto(_ bytes:Data){
-        guard !busy,input.origin==model.origin else{return};busy=true;progressText="Etikett wird erkannt …";note=""
+        guard !busy,input.origin==model.origin,page == .photo,!handedOff else{return};busy=true;progressText="Etikett wird erkannt .";note=""
+        photoTicket=UUID();let ticket=photoTicket,expectedDraft=draft.draftID
         Task{
-            do{let result=try await LabelOCR.recognize(bytes);guard input.origin==model.origin else{busy=false;return}
+            do{let result=try await LabelOCR.recognize(bytes);guard photoTicket==ticket,input.origin==model.origin,page == .photo,draft.draftID==expectedDraft,!handedOff else{return}
                 draft.absorbLabel(result.facts);catalogSearched=false;catalogOptions=[];known=nil;knownRejected=false
                 busy=false;afterPhoto()
-            }catch{busy=false;note="Etikett konnte nicht gelesen werden; nochmals fotografieren oder manuell weiter."}
+            }catch{guard photoTicket==ticket else{return};busy=false;note="Etikett konnte nicht gelesen werden; nochmals fotografieren oder manuell weiter."}
         }
     }
     private func afterPhoto(){if draft.labelFacts != nil{go(.photoReview)}else if draft.form==nil{go(.form)}else{afterForm()}}
@@ -470,7 +579,7 @@ private enum IntakePage:Equatable {
                 guard await waitForServer(),input.origin==model.origin else{busy=false;note="Server noch nicht verfügbar. Angaben bleiben gespeichert; bitte erneut prüfen.";return}
                 let found=await model.enrollmentMatches(code:draft.code)
                 guard input.origin==model.origin,scenePhase == .active else{busy=false;note="Prüfung unterbrochen. Angaben bleiben erhalten.";return}
-                if found.count==1{known=await model.loadEnrollmentProduct(found[0].id)}
+                if found.count==1{known=await model.loadEnrollmentProduct(found[0].id);if draft.condition == .used,let legacy=known,let v4=await model.loadKnownUsedEnrollmentProduct(legacy.productID){known=v4}}
                 guard input.origin==model.origin,scenePhase == .active else{busy=false;note="Prüfung unterbrochen. Angaben bleiben erhalten.";return}
                 if let product=known{
                     if let spoolID=product.existingSpoolIDs.first{progressText="Bekannte Etikettwerte werden gelesen …";knownEvidence=await model.readLabelEvidence(spoolID:spoolID)?.evidence}
@@ -511,6 +620,7 @@ private enum IntakePage:Equatable {
                     busy=true;progressText="Vorhandenes Produkt wird geprüft …";Task{
                         guard await waitForServer(),scenePhase == .active else{busy=false;note="Server noch nicht bereit. Entwurf bleibt gespeichert.";return}
                         known=await model.loadEnrollmentProduct(matches[0].id)
+                        if draft.condition == .used,let legacy=known,let v4=await model.loadKnownUsedEnrollmentProduct(legacy.productID){known=v4}
                         busy=false;guard input.origin==model.origin,scenePhase == .active else{return}
                         if known != nil{go(.known)}else{note="Vorhandenes Produkt derzeit nicht aufnehmbar. Entwurf bleibt gespeichert."}
                     };return
@@ -555,6 +665,7 @@ private enum IntakePage:Equatable {
     private func finishVerified(){
         guard !handedOff,scenePhase == .active,input.origin==model.origin,
               let result=model.verifiedEnrollmentResult,result.draftID==draft.draftID,result.origin==model.origin,result.serverID==model.verifiedServerID else{return}
+        guard acceptVerified?(result) != false else{note="Rolle bereits gespeichert. Derselbe QR und Entwurf müssen erneut eindeutig bestätigt werden.";return}
         handedOff=true;onVerified(result.spoolID)
     }
     private func acceptCurrentKind(){
@@ -568,8 +679,12 @@ private enum IntakePage:Equatable {
         }
     }
     private func submit(){
+        dismissKeyboard()
         guard !busy,!handedOff,input.origin==model.origin,!hasConflict else{return}
         finishVerified();guard !handedOff else{return}
+        guard chooseDraft(draft) else{return}
+        guard hasPending || (intentServerID != nil && intentServerID==model.verifiedServerID && PhysicalRoleIntakePolicy.permitsNew(intent:physicalIntent,physicalConfirmed:newPhysicalConfirmed)) else{note="Bitte ausdrücklich eine weitere physische Rolle bestätigen.";return}
+        guard hasPending || known==nil || knownUsedReady else{note="Serverfreigabe für gebrauchte Rolle fehlt.";return}
         guard submissionDecision(inFlight:busy) != .blocked else{note="Aufnahme derzeit nicht eindeutig freigegeben. Entwurf bleibt erhalten.";return}
         if !hasPending,known==nil,!IntakeDraftPolicy.confirmAutomaticDensity(&draft){
             note="Dichte fehlt oder wurde geändert. Bitte korrigieren.";go(.densitySource);return
@@ -580,16 +695,18 @@ private enum IntakePage:Equatable {
             guard await waitForServer() else{busy=false;note="Server gerade nicht erreichbar. Entwurf und ggf. Originalvorgang bleiben erhalten.";return}
             finishVerified();if handedOff{busy=false;return}
             let decision=submissionDecision(inFlight:false)
+            guard decision != .newOperation || (intentServerID != nil && intentServerID==model.verifiedServerID && PhysicalRoleIntakePolicy.permitsNew(intent:physicalIntent,physicalConfirmed:newPhysicalConfirmed)) else{busy=false;note="Keine neue physische Rolle bestätigt.";return}
             if decision == .retryEnrollment,let job=pendingEnrollment {
                 guard job.status == .uncertain else{busy=false;note="Originalvorgang abgelehnt. Bitte Konflikt prüfen.";return}
                 await model.retryEnrollment(job,deferEvidence:true)
             }else if decision == .retryV5,let job=pendingV5 {
                 guard job.status == .uncertain else{busy=false;note="Originalvorgang abgelehnt. Bitte Konflikt prüfen.";return}
                 await model.retryV5(job,deferEvidence:true)
-            }else if decision == .newOperation,let product=known,draft.condition == .sealed{
-                await model.saveEnrollment(product:product,draft:draft,confirmed:true,deferEvidence:true)
+            }else if decision == .newOperation,let product=known,knownUsedReady{
+                await model.saveEnrollment(product:product,draft:draft,confirmed:newPhysicalConfirmed,physicalIntent:physicalIntent,deferEvidence:true)
             }else if decision == .newOperation,known==nil,IntakeDraftPolicy.densityValid(draft),let preflight=await model.loadV5Preflight(printedLabelSN:draft.printedLabelSN,carrierKind:draft.carrierKind){
-                await model.saveV5(preflight:preflight,draft:draft,productConfirmed:true,physicalConfirmed:true,createVendor:createVendor,deferEvidence:true)
+                guard scenePhase == .active,input.origin==model.origin,model.verifiedServerID==preflight.serverID,PhysicalRoleIntakePolicy.permitsNew(intent:physicalIntent,physicalConfirmed:newPhysicalConfirmed) else{busy=false;return}
+                await model.saveV5(preflight:preflight,draft:draft,productConfirmed:true,physicalConfirmed:newPhysicalConfirmed,physicalIntent:physicalIntent,createVendor:createVendor,deferEvidence:true)
             }else{busy=false;note="Aufnahme derzeit nicht freigegeben. Entwurf bleibt gespeichert.";return}
             busy=false;finishVerified()
             if !handedOff{note=model.mobileStatus.isEmpty ? "Noch keine bestätigte Aufnahme. Entwurf bleibt gespeichert.":model.mobileStatus}

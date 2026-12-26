@@ -21,6 +21,7 @@ struct NativeEnrollmentEditor:View {
     @ObservedObject var model:Lager
     @Environment(\.dismiss) private var dismiss
     @State private var draft:EnrollmentDraft
+    @State private var physicalIntent:IntakePhysicalRoleIntent = .undecided
     @State private var choices:[EnrollmentChoice]=[]
     @State private var product:EnrollmentProduct?
     @State private var searching=false
@@ -40,7 +41,7 @@ struct NativeEnrollmentEditor:View {
         self.model=model;self.onVerified=onVerified;guided=input.guided;_draft=State(initialValue:input.draft)
     }
     private var canEnroll:Bool {
-        guard !saving,!model.dataMutationBusy,!model.mutationBusy,draft.origin==model.origin,confirmed,
+        guard PhysicalRoleIntakePolicy.permitsNew(intent:physicalIntent,physicalConfirmed:confirmed),!saving,!model.dataMutationBusy,!model.mutationBusy,draft.origin==model.origin,confirmed,
               let product=product,model.verifiedServerID==product.serverID,colorCompatible(product),let form=draft.form,
               let net=Double(draft.labelNet.replacingOccurrences(of:",",with:".")),
               !model.onlineEnrollments.contains(where:{$0.operation.productID==product.productID}) else{return false}
@@ -49,6 +50,13 @@ struct NativeEnrollmentEditor:View {
     var body:some View {
         NavigationStack {
             Form {
+                if physicalIntent != .additional {
+                    Section("Welche physische Rolle?"){
+                        Button("Vorhandene physische Rolle"){dismiss()}
+                        Text("Vorhandene Rolle im Assistenten auswählen; keine neue HL-ID.").font(.caption)
+                        Button("Weitere physische Rolle hinzufügen"){physicalIntent = .additional;confirmed=false;newPhysicalConfirmed=false}
+                    }
+                }else{
                 if !guided || product==nil{labelSection;productChoices;manualFactsSection}
                 if let product=product{
                     productSection(product)
@@ -58,6 +66,7 @@ struct NativeEnrollmentEditor:View {
                 }
                 else{newProductSection}
                 draftSection
+                }
             }
             .navigationTitle("Neue physische Rolle")
             .toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){dismiss()}.disabled(saving)}}
@@ -131,7 +140,7 @@ struct NativeEnrollmentEditor:View {
             Toggle("Hersteller anlegen, falls noch nicht vorhanden.",isOn:$createVendor)
             Button("Neues Produkt und Rolle verbindlich aufnehmen"){
                 saving=true;Task{
-                    await model.saveNewProduct(preflight:preflight,draft:draft,productConfirmed:newProductConfirmed,physicalConfirmed:newPhysicalConfirmed,createVendor:createVendor)
+                    await model.saveNewProduct(preflight:preflight,draft:draft,productConfirmed:newProductConfirmed,physicalConfirmed:newPhysicalConfirmed,physicalIntent:physicalIntent,createVendor:createVendor)
                     saving=false
                     if let result=model.verifiedEnrollmentResult,result.draftID==draft.draftID,result.origin==model.origin,result.serverID==model.verifiedServerID {if let onVerified=onVerified{onVerified(result.spoolID)}else{dismiss()}}
                 }
@@ -139,7 +148,7 @@ struct NativeEnrollmentEditor:View {
         }
     }
     private func canCreateProduct(_ preflight:NewProductPreflight)->Bool {
-        guard !saving,!model.busy,!model.dataMutationBusy,!model.mutationBusy,model.onlineNewProductEdits.isEmpty,model.verifiedServerID==preflight.serverID else{return false}
+        guard PhysicalRoleIntakePolicy.permitsNew(intent:physicalIntent,physicalConfirmed:newPhysicalConfirmed),!saving,!model.busy,!model.dataMutationBusy,!model.mutationBusy,model.onlineNewProductEdits.isEmpty,model.verifiedServerID==preflight.serverID else{return false}
         return NewProductOperation.make(preflight:preflight,draft:draft,productConfirmed:newProductConfirmed,physicalConfirmed:newPhysicalConfirmed,createVendor:createVendor) != nil
     }
     private var draftSection:some View {
@@ -210,7 +219,7 @@ struct NativeEnrollmentEditor:View {
             Toggle("Genau eine neue, versiegelte physische Rolle/Packung vor mir. Produkt, Kaufart, vorhandene Rollen und aufgedrucktes Nettogewicht abgeglichen.",isOn:$confirmed)
             Button("Neue Rolle online aufnehmen"){
                 saving=true
-                Task{await model.saveEnrollment(product:product,draft:draft,confirmed:confirmed);saving=false
+                Task{await model.saveEnrollment(product:product,draft:draft,confirmed:confirmed,physicalIntent:physicalIntent);saving=false
                     if let onVerified=onVerified{if let result=model.verifiedEnrollmentResult,result.draftID==draft.draftID,result.origin==model.origin,result.serverID==model.verifiedServerID{onVerified(result.spoolID)}}else{dismiss()}}
             }.disabled(!canEnroll)
             Text("Keine gebrauchte Rolle oder geschätzte Menge. Bei unklarer Antwort bleibt genau derselbe Vorgang gespeichert. Refill-Packungen anschließend mit eigenem RP-QR etikettieren; NFC gehört nur an HC-Träger.").font(.caption)

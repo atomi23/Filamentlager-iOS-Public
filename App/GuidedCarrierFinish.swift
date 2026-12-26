@@ -71,8 +71,8 @@ import Combine
         }.onAppear{if carrier != nil{page = .attach}}
         .task(id:autoRecoveryKey){await autoRecoverReadback()}
         .onChange(of:scenePhase){phase in
-            if phase != .active{autoRecoveryAttempted=nil;nfc.cancel();awaitingWrite=false;awaitingRead=false;expected=nil;proof=nil;qrProof=nil;nfcProof=nil;attached=false;temporaryMode=false;page = .attach}
-            else{resumePackagingReadback()}
+            if phase == .background{autoRecoveryAttempted=nil;nfc.cancel();awaitingWrite=false;awaitingRead=false;expected=nil;proof=nil;qrProof=nil;nfcProof=nil;attached=false;temporaryMode=false;page = .attach}
+            else if phase == .active{resumePackagingReadback()}
         }
         .onChange(of:existingIdentityMatches){matches in
             guard !matches else{resumePackagingReadback();return}
@@ -155,7 +155,7 @@ import Combine
         case .nfcVerify:
             Text("Dauerhaften NFC prüfen?").font(.largeTitle.bold())
             Text("Der auf der Rolle angebrachte QR wurde exakt gelesen. Wenn ein NFC vorhanden ist, lies jetzt denselben NFC am endgültigen Ort. QR allein bleibt möglich.")
-            big("NFC am endgültigen Ort lesen"){nfc.cancel();expected=url;awaitingRead=true;nfc.read(requireURI:true)}.disabled(url==nil || !attached || !NFCController.available)
+            big("NFC am endgültigen Ort lesen"){nfc.cancel();nfcProof=nil;proof=nil;expected=url;awaitingRead=true;nfc.read(requireURI:true)}.disabled(url==nil || !attached || !NFCController.available)
             Text(nfc.status).font(.caption)
             Button("Nur QR, ohne NFC bestätigen"){nfc.cancel();awaitingRead=false;nfcProof=nil;proof=qrProof;page = .activate}.buttonStyle(.bordered).disabled(qrProof==nil)
         case .packagingDone:
@@ -190,17 +190,17 @@ import Combine
         message="Rolle oder Verpackungszustand hat sich geändert. Bitte erneut prüfen. Nichts gesendet."
     }
     private func mark(_ c:Carrier){
-        guard existingIdentityMatches,!working,input.origin==model.origin,let sid=model.verifiedServerID,model.canMarkPackaging(c) else{return}
+        guard scenePhase == .active,existingIdentityMatches,!working,input.origin==model.origin,let sid=model.verifiedServerID,model.canMarkPackaging(c) else{return}
         working=true;progressText="Verpackungsfolie wird zentral bestätigt …";message=""
         Task{
-            guard sameCurrentCarrier(c,serverID:sid),model.canMarkPackaging(c) else{holdStaleAttachment();return}
+            guard scenePhase == .active,sameCurrentCarrier(c,serverID:sid),model.canMarkPackaging(c) else{holdStaleAttachment();return}
             await model.markPackaging(c,confirmed:true);working=false
             if existingIdentityMatches,input.origin==model.origin,model.verifiedServerID==sid,let current=carrier,current.id==c.id,
                current.currentFillID==input.spoolID,current.epoch==c.epoch,current.isPackagingFoil,!current.active,
                model.onlineCarrierEdits.isEmpty{startTemporary()}else{message=model.mutationStatus}
         }
     }
-    private func startWrite(_ rewrite:Bool){guard existingIdentityMatches,allowedTagRead,let e=url else{return};nfc.cancel();expected=e;proof=nil;qrProof=nil;nfcProof=nil;awaitingRead=false;awaitingWrite=true;nfc.write(e,rewriteOwnMatching:rewrite)}
+    private func startWrite(_ rewrite:Bool){guard scenePhase == .active,existingIdentityMatches,allowedTagRead,let e=url else{return};nfc.cancel();expected=e;proof=nil;qrProof=nil;nfcProof=nil;awaitingRead=false;awaitingWrite=true;nfc.write(e,rewriteOwnMatching:rewrite)}
     private func accept(_ raw:String,_ e:URL,cameraEvidence:Bool){
         guard existingIdentityMatches,url==e else{proof=nil;qrProof=nil;nfcProof=nil;return}
         if temporaryMode{
@@ -218,11 +218,11 @@ import Combine
         proof=e;page = .activate;message="Exakte HC-ID gelesen."
     }
     private func activate(){
-        guard existingIdentityMatches,!working,attached,!temporaryMode,let sid=model.verifiedServerID,let c=carrier,let scanned=proof,scanned==url,model.carriers?.poolActivationPermitted==true else{return}
+        guard scenePhase == .active,existingIdentityMatches,!working,attached,!temporaryMode,let sid=model.verifiedServerID,let c=carrier,let scanned=proof,scanned==url,model.carriers?.poolActivationPermitted==true else{return}
         let wasPackaged=packaged,capturedQR=qrProof,capturedNFC=nfcProof
         working=true
         Task{
-            guard sameCurrentCarrier(c,serverID:sid),attached,!temporaryMode,proof==scanned,url==scanned,packaged==wasPackaged,
+            guard scenePhase == .active,sameCurrentCarrier(c,serverID:sid),attached,!temporaryMode,proof==scanned,url==scanned,packaged==wasPackaged,
                   qrProof==capturedQR,nfcProof==capturedNFC,(!wasPackaged || capturedQR==scanned),model.carriers?.poolActivationPermitted==true else{holdStaleAttachment();return}
             if wasPackaged{await model.activatePackaged(c,qr:capturedQR,nfc:capturedNFC,confirmed:true)}
             else{await model.activateCarrier(c,verified:scanned,confirmed:attached)}

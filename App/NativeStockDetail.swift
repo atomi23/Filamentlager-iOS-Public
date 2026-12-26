@@ -189,7 +189,8 @@ private enum StockDetailAction:Identifiable {
             case .qr(let pin):DetailQRReprint(model:model,origin:input.origin,pin:pin)
             case .nfc(let url):DetailNFCWriter(model:model,nfc:nfc,origin:input.origin,url:url)
             case .bambu(let sid):NavigationStack {ScrollView{BambuAliasWizard(model:model,origin:input.origin,serverID:sid,spoolID:s.id,onDone:{action=nil}).padding(18)}.navigationTitle("Bambu-Rolle kennzeichnen").navigationBarTitleDisplayMode(.inline)}
-            case .review:NativeInventoryReview(model:model,origin:input.origin,initialSpoolID:s.id)
+            case .review:
+                if let sid=model.verifiedServerID,let row=model.reviewState?.rows.first(where:{$0.id==s.id && !$0.archived}){NativeInventoryReview(model:model,origin:input.origin,initialSpoolID:s.id,expectedServerID:sid,expectedRowIdentity:row.rowIdentity)}else{Text("Rollenidentität noch nicht eindeutig. Serverstand prüfen.")}
             case .spoolDesign:NativeSpoolDesignChoice(model:model,origin:input.origin,spoolID:s.id)
             case .aliasReplacement:AliasReplacementAvailabilityPage(model:model,nfc:nfc,origin:input.origin,spoolID:s.id)
             }

@@ -164,6 +164,7 @@ public struct OfflineData:Codable {
     public var refillEdits:[PendingRefill]?
     public var enrollmentEdits:[PendingEnrollment]?
     public var enrollmentDrafts:[String:EnrollmentDraft]?
+    public var enrollmentContinuations:[String:EnrollmentContinuation]?
     public var poolEdits:[PendingPool]?
     public var newProductEdits:[PendingNewProduct]?
     public var v5Edits:[PendingV5]?
@@ -177,6 +178,22 @@ public struct OfflineData:Codable {
     public var aliasMatchedReceipts:[String]?
     public var aliasPlacementPending:[AliasV2PlacementPending]?
     public init(){}
+    public func continuations(origin:String,serverID:String)->[EnrollmentContinuation] {
+        let values=(enrollmentContinuations ?? [:]).values.filter{$0.valid && $0.origin==origin && $0.serverID==serverID}
+        var unique:[String:EnrollmentContinuation]=[:];var ambiguous=Set<String>()
+        for pin in values{if let prior=unique[pin.operationID],prior != pin{ambiguous.insert(pin.operationID)};unique[pin.operationID]=pin}
+        return unique.values.filter{!ambiguous.contains($0.operationID)}.sorted{$0.spoolID<$1.spoolID}
+    }
+    public mutating func recordContinuation(_ pin:EnrollmentContinuation)->Bool {
+        guard pin.valid else{return false}
+        var values=enrollmentContinuations ?? [:]
+        guard !values.values.contains(where:{$0.operationID==pin.operationID && $0 != pin}) else{return false}
+        // Existing legacy origin-keyed pins remain visible and are never overwritten by another role.
+        values[pin.operationID]=pin;enrollmentContinuations=values;return true
+    }
+    public mutating func removeContinuation(_ pin:EnrollmentContinuation){
+        enrollmentContinuations=enrollmentContinuations?.filter{$0.value != pin}
+    }
     public func queued(origin:String)->[MobileQueuedEdit] {edits.filter{$0.origin==origin}}
     public func replayable(origin:String,serverID:String)->[MobileQueuedEdit] {
         edits.filter{$0.origin==origin && $0.operation.serverID==serverID && $0.status != .conflict && $0.operation.valid}

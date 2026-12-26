@@ -1,6 +1,15 @@
 import SwiftUI
 import Combine
 
+struct AliasReplacementInput:Identifiable {
+    let id=UUID()
+    let origin:String
+    let serverID:String
+    let rowIdentity:String
+    let spoolID:Int
+    let scannedURL:URL
+}
+
 /// Guided, exact physical QR exchange and later unpacking. No automatic physical writes.
 @MainActor struct AliasReplacementAvailabilityPage:View {
     @ObservedObject var model:Lager
@@ -8,11 +17,15 @@ import Combine
     let origin:String
     let spoolID:Int
     var onPlacement:(()->Void)?=nil
+    var initialFreeQR:URL?=nil
+    var expectedInputServerID:String?=nil
+    var expectedInputRowIdentity:String?=nil
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     private enum Page:Equatable {case entry,reserve,confirmStage,attach,commit,activate,done,hold,placement}
     private enum ScanPurpose:Equatable {case candidate,attached}
     @State private var page:Page = .entry
+    @State private var initialQRValid=true
     @State private var serverID:String?
     @State private var rowIdentity:String?
     @State private var mode:AliasReplacementMode?
@@ -76,7 +89,7 @@ import Combine
         }
         .task{await reload()}
         .onChange(of:scenePhase){phase in
-            if phase == .background{needsForegroundReload=true;clearPhysicalProof()}
+            if phase == .background{needsForegroundReload=true;initialQRValid=false;clearPhysicalProof()}
             else if phase == .active,needsForegroundReload{needsForegroundReload=false;Task{await reload()}}
         }
         .onChange(of:physicalSame){value in if !value{revokeReadbackProof()}}
@@ -198,6 +211,11 @@ import Combine
     }
     private func choose(_ m:AliasReplacementMode){
         guard scope,model.aliasCanBegin(spoolID:spoolID) else{return};clearPhysicalProof();mode=m;identity=nil;plan=nil;recovery=nil;activationPlan=nil;message="";page = .reserve
+        if initialQRValid,let qr=initialFreeQR,expectedInputServerID==serverID,expectedInputRowIdentity==rowIdentity{
+            initialQRValid=false
+            Task{await candidate(qr.absoluteString)}
+        }
+
     }
     private func startCamera(_ p:ScanPurpose){
         guard scope,!working else{return}
@@ -309,7 +327,8 @@ import Combine
         working=true
         await model.refresh(allowReplay:false)
         guard origin==model.origin,let sid=model.verifiedServerID,let row=model.mobileRow(spoolID),model.aliasFresh,
-              (serverID==nil || serverID==sid),(rowIdentity==nil || rowIdentity==row.rowIdentity) else{
+              (serverID==nil || serverID==sid),(rowIdentity==nil || rowIdentity==row.rowIdentity),
+              (expectedInputServerID==nil || expectedInputServerID==sid),(expectedInputRowIdentity==nil || expectedInputRowIdentity==row.rowIdentity) else{
             working=false;page = .hold;message="Serverfreigabe oder Rollenidentität nicht bestätigt.";return
         }
         serverID=sid;rowIdentity=row.rowIdentity

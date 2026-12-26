@@ -26,6 +26,7 @@ struct NativeBatchLabels:View {
     @State private var preparedRevision:Int?
     @State private var outputPresented=false
     @State private var printing=false
+    @State private var reserving=false
     @State private var shareItem:BatchShareItem?
     @State private var status=""
     @State private var confirmPartial=false
@@ -110,7 +111,8 @@ struct NativeBatchLabels:View {
                 Text("Vorgedruckte HC-QRs werden erst nach dem Aufkleben einer Rolle zugeordnet. 4×6, Originalgröße 100 %. Druckstatus wird lokal gespeichert.").font(.caption)
             }
             if !replacementMode && model.carriers?.poolAvailable==true && !existingMode {
-                Button("Bogen erstellen · 24 freie HC-Etiketten"){Task{await model.reservePool(confirmed:true);loadSelection()}}.buttonStyle(.borderless).disabled(!model.canReservePool)
+                Button("Bogen erstellen · 24 freie HC-Etiketten"){guard !reserving,model.canReservePool else{return};reserving=true;Task{await model.reservePool(confirmed:true);loadSelection();reserving=false}}.buttonStyle(.borderless).disabled(reserving || !model.canReservePool)
+                if reserving{ProgressView("Etiketten werden reserviert")}
                 if !model.mutationStatus.isEmpty{Text(model.mutationStatus).font(.caption)}
             }
             if !replacementMode{Toggle("Vorhandene zugeordnete HC/RP-Etiketten",isOn:$existingMode).onChange(of:existingMode){_ in invalidateFile();selected=[];loadSelection()}}

@@ -73,7 +73,7 @@ public struct NewProductOperation:Codable,Equatable {
         let encoder=JSONEncoder();encoder.outputFormatting=[.sortedKeys];r.httpBody=try encoder.encode(self);return r
     }
 }
-public struct NewProductReceipt:Decodable {
+public struct NewProductReceipt:Codable,Equatable {
     public let status:String
     public let operationID:String?
     public let serverID:String?
@@ -102,4 +102,5 @@ public struct PendingNewProduct:Codable,Identifiable,Equatable {
     public let operation:NewProductOperation
     public var status:MobileQueueStatus
     public var message:String?
+    public var matchedReceipt:NewProductReceipt?=nil
 }

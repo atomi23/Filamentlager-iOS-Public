@@ -613,7 +613,8 @@ extension CoreTests {
         draft.remainingText="1001";XCTAssertFalse(IntakeDraftPolicy.remainingValid(draft));draft.remainingText="650";draft.remainingProvenance = .labelNominal;XCTAssertFalse(IntakeDraftPolicy.remainingValid(draft))
         draft.condition = .sealed;XCTAssertFalse(IntakeDraftPolicy.remainingValid(draft));draft.remainingText="1000";XCTAssertTrue(IntakeDraftPolicy.remainingValid(draft))
         draft.condition = .unknown;XCTAssertFalse(IntakeDraftPolicy.remainingValid(draft))
-        let pending=PendingV5(origin:host,draftID:draft.draftID,operation:op,status:.uncertain,message:nil)
+        var pending=PendingV5(origin:host,draftID:draft.draftID,operation:op,status:.uncertain,message:nil);pending.matchedReceipt=receipt
+        XCTAssertTrue(try JSONDecoder().decode(PendingV5.self,from:JSONEncoder().encode(pending)).matchedReceipt?.matches(op)==true)
         var data=OfflineData();data.v5Edits=[pending];let restored=try JSONDecoder().decode(OfflineData.self,from:JSONEncoder().encode(data));XCTAssertEqual(restored.v5Edits?.first?.operation,op);XCTAssertTrue(restored.replayable(origin:host,serverID:server).isEmpty)
         XCTAssertEqual(IntakeDraftPolicy.materialDensityReference("PETG"),1.27);XCTAssertNil(IntakeDraftPolicy.materialDensityReference("PETG-CF"))
         let facts=LabelFacts.parse("Manufacturer: Eono\nPETG White 1.75 mm\n1kg\nDensity: 1.27 g/cm³")
@@ -1571,5 +1572,156 @@ extension AliasReplacementContractTests {
         XCTAssertEqual(AliasReplacementProgress.evaluate(historical,for:i,stage:op,proof:nil,commit:nil),.hold)
         readback["server_id"]=stage
         XCTAssertFalse(AliasHistoricalReceiptPolicy.proves(job,readback:try decode(AliasReplacementReadback.self,readback)))
+    }
+}
+
+
+final class PhysicalRoleIntakeTests:XCTestCase {
+    private let sid="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    private func decode<T:Decodable>(_ type:T.Type,_ value:Any)throws->T{try JSONDecoder().decode(type,from:JSONSerialization.data(withJSONObject:value))}
+    private func spool(_ id:Int,archived:Bool=false)throws->Spool {
+        try decode(Spool.self,["id":id,"archived":archived,"filament":["id":900,"name":"Example white","material":"PLA","article_number":"SYNTH-WHITE"],"article_number":"SYNTH-WHITE","extra":["hl_manufacturer_label_sn":"\"SYNTH-LOT-A\""]])
+    }
+    private func row(_ id:Int,_ status:String,protected:Bool=false)->[String:Any]{["spool_id":id,"row_identity":String(repeating:"a",count:64),"review_status":status,"marker_valid":status=="CONFIRMED","archived":false,"rfid_protected":protected,"carrier_active":false]}
+    private func review(_ rows:[[String:Any]])throws->InventoryReviewState {
+        func ids(_ state:String)->[Int]{rows.filter{$0["review_status"] as? String==state}.compactMap{$0["spool_id"] as? Int}}
+        return try decode(InventoryReviewState.self,["schema":"mobile-inventory-review-v1","server_id":sid,"snapshot_token":String(repeating:"b",count:64),"scope_active":true,"ledger_revision":1,"rows":rows,"confirmed_ids":ids("CONFIRMED"),"needs_review_ids":ids("NEEDS_REVIEW"),"not_scoped_ids":ids("NOT_SCOPED"),"archived_ids":[] as [Int]])
+    }
+    private func carriers(_ current:Int?=nil,active:Bool=true)throws->CarrierState {
+        let values:[[String:Any]]=current.map{[["carrier_id":"HC-ABCDEF0123456789","epoch":1,"active":active,"current_fill_id":$0]]} ?? []
+        return try decode(CarrierState.self,["fixture":false,"errors":[] as [String],"carrier_errors":[] as [String],"carriers":values,"packs":[] as [[String:Any]]])
+    }
+    func testConfirmedExistingCarrierIsNeverNewPhysicalRole()throws {
+        let stock=[try spool(101)],state=try review([row(101,"CONFIRMED")]),c=try carriers(101)
+        XCTAssertEqual(PhysicalRoleIntakePolicy.visibleExistingIDs(stock:stock,productID:900,expectedIDs:[101]),[101])
+        XCTAssertEqual(PhysicalRoleIntakePolicy.route(spoolID:101,stock:stock,review:state,carriers:c,fresh:true,serverID:sid),.existingCarrier)
+        XCTAssertFalse(PhysicalRoleIntakePolicy.permitsNew(intent:.undecided,physicalConfirmed:true))
+        XCTAssertFalse(PhysicalRoleIntakePolicy.permitsNew(intent:.existing,physicalConfirmed:true))
+        XCTAssertFalse(PhysicalRoleIntakePolicy.permitsNew(intent:.additional,physicalConfirmed:false))
+        XCTAssertTrue(PhysicalRoleIntakePolicy.permitsNew(intent:.additional,physicalConfirmed:true))
+    }
+    func testIdenticalBarcodeAndPrintedSNKeepSeparatePhysicalRows()throws {
+        let stock=[try spool(201),try spool(202),try spool(203,archived:true)]
+        let state=try review([row(201,"NEEDS_REVIEW"),row(202,"NOT_SCOPED")]);let c=try carriers()
+        XCTAssertEqual(PhysicalRoleIntakePolicy.visibleExistingIDs(stock:stock,productID:900),[201,202])
+        XCTAssertEqual(PhysicalRoleIntakePolicy.visibleExistingIDs(stock:stock+[try spool(201)],productID:900),[202])
+        XCTAssertEqual(PhysicalRoleIntakePolicy.route(spoolID:201,stock:stock,review:state,carriers:c,fresh:true,serverID:sid),.review)
+        XCTAssertEqual(PhysicalRoleIntakePolicy.route(spoolID:202,stock:stock,review:state,carriers:c,fresh:true,serverID:sid),.unbound)
+        XCTAssertEqual(PhysicalRoleIntakePolicy.route(spoolID:202,stock:stock,review:state,carriers:c,fresh:false,serverID:sid),.hold)
+        XCTAssertEqual(PhysicalRoleIntakePolicy.route(spoolID:202,stock:stock,review:state,carriers:c,fresh:true,serverID:"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"),.hold)
+    }
+    func testOriginalEnrollmentRecoveryIsNotNewAndInactiveCarrierStaysExisting()throws {
+        let stock=[try spool(301)],state=try review([row(301,"CONFIRMED")]),c=try carriers(301,active:false)
+        XCTAssertEqual(PhysicalRoleIntakePolicy.route(spoolID:301,stock:stock,review:state,carriers:c,fresh:true,serverID:sid),.existingCarrier)
+        XCTAssertEqual(IntakeSubmitDecision.choose(busy:false,handedOff:false,active:true,remainingValid:false,enrollment:nil,v5:.uncertain),.retryV5)
+        XCTAssertEqual(IntakeSubmitDecision.choose(busy:false,handedOff:true,active:true,remainingValid:true,enrollment:nil,v5:nil),.blocked)
+    }
+}
+
+
+extension PhysicalRoleIntakeTests {
+    func testKnownUsedContractKeepsOriginalWeightAndIdentity()throws {
+        XCTAssertTrue(KnownUsedEnrollmentCapability.usedWeightMatches(nominal:1000,remaining:999.9,used:0.1))
+        XCTAssertFalse(KnownUsedEnrollmentCapability.usedWeightMatches(nominal:1000,remaining:999.9,used:0.11))
+        let fields:[String:Any]=["vendor":"Synthetic Maker","name":"Synthetic Red","material":"PLA","diameter":1.75,"net_grams":900,"article_number":"SYNTH-RED","package_form":"spool"]
+        let raw:[String:Any]=["schema":"mobile-inventory-edit-v1","server_id":sid,"product_id":900,"product_row_identity":String(repeating:"a",count:64),"product":fields,"existing_spool_ids":[301],"eligible":true,"density_provenance":"legacy_unknown","density_value":1.25]
+        let product=try decode(EnrollmentProduct.self,raw)
+        func make(_ grams:Double,_ source:RemainingProvenance,_ confirm:Bool=true)->EnrollmentOperation?{EnrollmentOperation.make(product:product,confirmed:true,labelNet:900,form:.spool,article:"SYNTH-RED",serial:nil,location:nil,manufacturerLabelSN:"SYNTH-LOT-A",carrierKind:.unknown,condition:.used,remainingGrams:grams,remainingProvenance:source,confirmedRemaining:confirm)}
+        let op=try XCTUnwrap(make(270,.measuredNet));XCTAssertTrue(op.valid)
+        XCTAssertNil(make(901,.measuredNet));XCTAssertNil(make(270,.labelNominal));XCTAssertNil(make(270,.userEstimate,false))
+        let ep=try XCTUnwrap(ServerEndpoint("https://example.invalid"))
+        let request=try op.request(endpoint:ep);XCTAssertEqual(request.url?.path,"/mobile/api/v1/enroll/v4")
+        let body=try XCTUnwrap(try JSONSerialization.jsonObject(with:XCTUnwrap(request.httpBody)) as? [String:Any])
+        XCTAssertEqual(body["remaining_grams"] as? Double,270);XCTAssertEqual(body["condition"] as? String,"used");XCTAssertNil(body["expected_density_provenance"]);XCTAssertNil(body["expected_density_value"])
+        XCTAssertEqual(try JSONDecoder().decode(EnrollmentOperation.self,from:JSONEncoder().encode(op)),op)
+        var receipt:[String:Any]=["status":"APPLIED","operation_id":op.operationID,"server_id":sid,"product_id":900,"spool_id":302,"row_identity":String(repeating:"c",count:64),"spool_reference":"HL-000302","form":"spool","initial_weight":900,"remaining_weight":270,"replayed":false,"manufacturer_label_sn":"SYNTH-LOT-A","manufacturer_label_sn_provenance":"printed_label_repeatable","carrier_kind":"UNKNOWN","carrier_kind_revision":op.operationID,"condition":"used","density_provenance":"legacy_unknown","density_value":1.25,"remaining_provenance":"measured_net","automatic_usage_provenance_ok":false]
+        let applied=try decode(EnrollmentReceipt.self,receipt);XCTAssertTrue(applied.matches(op))
+        var pending=PendingEnrollment(origin:ep.origin.absoluteString,draftID:UUID(),operation:op,status:.uncertain,message:nil);pending.matchedReceipt=applied
+        let restored=try JSONDecoder().decode(PendingEnrollment.self,from:JSONEncoder().encode(pending));XCTAssertEqual(restored.matchedReceipt,applied);XCTAssertTrue(restored.matchedReceipt?.matches(restored.operation)==true)
+        XCTAssertEqual(restored.operation.operationID,op.operationID)
+        receipt["remaining_weight"]=900;XCTAssertFalse(try decode(EnrollmentReceipt.self,receipt).matches(op))
+        receipt["remaining_weight"]=270;receipt["automatic_usage_provenance_ok"]=true;XCTAssertFalse(try decode(EnrollmentReceipt.self,receipt).matches(op))
+    }
+    func testSavedContinuationRoundTripNeverRetargetsServerOrRow()throws {
+        let pin=EnrollmentContinuation(origin:"https://example.invalid",serverID:sid,rowIdentity:String(repeating:"a",count:64),operationID:"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",draftID:UUID(),spoolID:303)
+        var store=OfflineData();store.enrollmentContinuations=[pin.origin:pin]
+        let persisted=try JSONDecoder().decode(OfflineData.self,from:JSONEncoder().encode(store))
+        XCTAssertEqual(persisted.enrollmentContinuations?[pin.origin],pin)
+        XCTAssertTrue(pin.matches(origin:pin.origin,serverID:sid,rowIdentity:pin.rowIdentity,spoolID:303))
+        XCTAssertFalse(pin.matches(origin:pin.origin,serverID:nil,rowIdentity:pin.rowIdentity,spoolID:303))
+        XCTAssertFalse(pin.matches(origin:pin.origin,serverID:sid,rowIdentity:pin.rowIdentity,spoolID:304))
+    }
+}
+
+
+extension PhysicalRoleIntakeTests {
+    func testMultipleDeferredRolesKeepIndependentReceiptPins()throws {
+        let origin="https://example.invalid",row=String(repeating:"a",count:64)
+        let first=EnrollmentContinuation(origin:origin,serverID:sid,rowIdentity:row,operationID:"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",draftID:UUID(),spoolID:401)
+        let second=EnrollmentContinuation(origin:origin,serverID:sid,rowIdentity:row,operationID:"cccccccc-cccc-4ccc-8ccc-cccccccccccc",draftID:UUID(),spoolID:402)
+        var store=OfflineData();store.enrollmentContinuations=[origin:first] // migrate old origin-keyed receipt
+        XCTAssertTrue(store.recordContinuation(second))
+        let loaded=try JSONDecoder().decode(OfflineData.self,from:JSONEncoder().encode(store))
+        XCTAssertEqual(loaded.continuations(origin:origin,serverID:sid),[first,second])
+        XCTAssertFalse(first.matches(origin:origin,serverID:sid,rowIdentity:String(repeating:"d",count:64),spoolID:401))
+        var completed=loaded;completed.removeContinuation(second)
+        XCTAssertEqual(completed.continuations(origin:origin,serverID:sid),[first])
+        let tampered=EnrollmentContinuation(origin:origin,serverID:sid,rowIdentity:String(repeating:"d",count:64),operationID:first.operationID,draftID:first.draftID,spoolID:401)
+        XCTAssertFalse(completed.recordContinuation(tampered))
+        XCTAssertEqual(completed.continuations(origin:origin,serverID:sid),[first])
+    }
+}
+
+
+extension PhysicalRoleIntakeTests {
+    func testQRLinkTracksActualSelectedDraftAndPreservesOpenOriginal() {
+        let a=UUID(),b=UUID()
+        XCTAssertTrue(GuidedIntakeRecoveryPolicy.acceptsDraftLink(selected:a,prior:nil,otherLinked:[],held:[]))
+        XCTAssertTrue(GuidedIntakeRecoveryPolicy.acceptsDraftLink(selected:a,prior:b,otherLinked:[],held:[a]))
+        XCTAssertFalse(GuidedIntakeRecoveryPolicy.acceptsDraftLink(selected:b,prior:a,otherLinked:[],held:[a]))
+        XCTAssertFalse(GuidedIntakeRecoveryPolicy.acceptsDraftLink(selected:a,prior:nil,otherLinked:[a],held:[]))
+    }
+    func testLatePhotoAndStaleOccupiedLocationCannotAdvanceWrongContext() {
+        let a=UUID(),b=UUID()
+        XCTAssertFalse(GuidedIntakeRecoveryPolicy.acceptsPhoto(ticket:a,current:b,additional:true,scope:true,sheetOpen:false,completed:false))
+        XCTAssertFalse(GuidedIntakeRecoveryPolicy.acceptsPhoto(ticket:b,current:b,additional:true,scope:true,sheetOpen:true,completed:false))
+        XCTAssertTrue(GuidedIntakeRecoveryPolicy.acceptsPhoto(ticket:b,current:b,additional:true,scope:true,sheetOpen:false,completed:false))
+        XCTAssertTrue(GuidedIntakeRecoveryPolicy.needsLocationRead(shelfAllowed:false,reportedPlacement:true,verifiedFresh:false))
+        XCTAssertFalse(GuidedIntakeRecoveryPolicy.needsLocationRead(shelfAllowed:false,reportedPlacement:true,verifiedFresh:true))
+    }
+}
+
+
+extension PhysicalRoleIntakeTests {
+    func testCompletedRoleEvidenceNeverAutomaticallyRetriesAnAttemptedOrOtherJob()throws {
+        let origin="https://example.invalid",row=String(repeating:"a",count:64)
+        let pin=EnrollmentContinuation(origin:origin,serverID:sid,rowIdentity:row,operationID:"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",draftID:UUID(),spoolID:501)
+        let evidence=try decode(ProductLabelEvidence.self,["nozzle_bands":[] as [[String:Any]],"bed_range":["min_c":50,"max_c":60],"spool_heat_below_c":NSNull()])
+        var own=PendingLabelEvidence(origin:origin,serverID:sid,productID:900,spoolID:501,enrollmentRowIdentity:row,evidence:evidence)
+        let other=PendingLabelEvidence(origin:origin,serverID:sid,productID:900,spoolID:502,enrollmentRowIdentity:row,evidence:evidence)
+        XCTAssertNil(GuidedIntakeRecoveryPolicy.firstEvidence(for:pin,jobs:[other]))
+        XCTAssertEqual(GuidedIntakeRecoveryPolicy.firstEvidence(for:pin,jobs:[other,own]),own)
+        let snap=try decode(LabelEvidenceSnapshot.self,["schema":"mobile-inventory-edit-v1","server_id":sid,"product_id":900,"spool_id":501,"product_identity":String(repeating:"c",count:64),"spool_row_identity":row,"eligible":true,"evidence":NSNull()])
+        own.operation=try XCTUnwrap(LabelEvidenceOperation.make(snapshot:snap,evidence:evidence))
+        XCTAssertNil(GuidedIntakeRecoveryPolicy.firstEvidence(for:pin,jobs:[other,own]))
+        let restored=try JSONDecoder().decode(PendingLabelEvidence.self,from:JSONEncoder().encode(own))
+        XCTAssertEqual(restored.operation,own.operation)
+        XCTAssertNil(GuidedIntakeRecoveryPolicy.firstEvidence(for:pin,jobs:[restored]))
+    }
+}
+
+
+extension PhysicalRoleIntakeTests {
+    func testQRDraftLinkSurvivesPreselectionCancelAndRestartUntilExactClaim() {
+        let a=UUID(),replacement=UUID(),row=String(repeating:"a",count:64)
+        func canClear(stored:UUID?,actualRow:String?,actualServer:String?,bound:Bool,pending:Bool)->Bool {
+            GuidedIntakeRecoveryPolicy.clearClaimedDraftLink(stored:stored,selected:a,expectedSpool:601,actualSpool:601,expectedRow:row,actualRow:actualRow,expectedServer:sid,actualServer:actualServer,canonicalBound:bound,pending:pending)
+        }
+        XCTAssertFalse(canClear(stored:a,actualRow:row,actualServer:sid,bound:false,pending:false))
+        XCTAssertFalse(canClear(stored:a,actualRow:row,actualServer:sid,bound:true,pending:true))
+        XCTAssertFalse(canClear(stored:replacement,actualRow:row,actualServer:sid,bound:true,pending:false))
+        XCTAssertFalse(canClear(stored:a,actualRow:nil,actualServer:sid,bound:true,pending:false))
+        XCTAssertFalse(canClear(stored:a,actualRow:row,actualServer:nil,bound:true,pending:false))
+        XCTAssertTrue(canClear(stored:a,actualRow:row,actualServer:sid,bound:true,pending:false))
     }
 }
