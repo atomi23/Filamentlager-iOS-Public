@@ -37,7 +37,7 @@ check((width,height,depth,color_type)==(1024,1024,8,2),"app icon RGB opaque 1024
 pbx=(ROOT/"Filamentlager.xcodeproj/project.pbxproj").read_text()
 asset_id=hashlib.sha256(b"App/Assets.xcassetsbuild").hexdigest()[:24].upper()
 check("lastKnownFileType=folder.assetcatalog" in pbx and ("isa=PBXResourcesBuildPhase;buildActionMask=2147483647;files=("+asset_id) in pbx and pbx.count("ASSETCATALOG_COMPILER_APPICON_NAME=AppIcon")==2,"Xcode resource and AppIcon config")
-check(pbx.count("MARKETING_VERSION=0.1.21;CURRENT_PROJECT_VERSION=22")==2,"version 0.1.21 build 22")
+check(pbx.count("MARKETING_VERSION=0.2.3;CURRENT_PROJECT_VERSION=23")==2,"version 0.2.3 build 23")
 print("ICON_AND_COLOR_STATIC_PASS")
 check('endpoint.url("/mobile/api/v1/edit")' in source and 'get("/mobile/api/v1/state"' in source and 'options:.atomic' in source,"atomic mobile edit queue and restricted endpoint")
 check("markAttempt(id:" in ui and "canWriteNFC" in ui and "freshPhysical" in ui,"persisted retry and online physical gates")
@@ -92,12 +92,12 @@ check('raw==url.absoluteString' in mobile and 'confirming=true' in claim and 'cl
 check('rewriteMatching' in source and 'rewriteOwnMatching:true' in carrier and 'Aufgeklebten HC-QR mit Kamera prüfen' in carrier and 'poolActivationPermitted' in carrier,'same own URI rewrite and optional exact camera activation')
 check('preferredSpoolID:carrier.currentFillID' in carrier and 'input.preferredSpoolID==spoolID' in main and 'Lagerort auswählen' in mobile,'guided exact spool location')
 check("capturePoolCameraProof" in main and "raw==url.absoluteString" in main and "poolProof:proof" in main,"main QR scan exact proof route")
-check("QR-Sticker nachdrucken" in mobile and "activeQR(url)" in mobile and "NFC-Sticker erneuern" in mobile,"same-ID sticker replacement actions")
+check("QR-Sticker nachdrucken" in mobile and "activeQR(pin)" in mobile and "NFC-Sticker erneuern" in mobile,"same-ID sticker replacement actions")
 check('Bogen erstellen · 24 freie HC-Etiketten' in batch and 'BatchLabelPolicy.reserved' in batch,'automatic unbound batch default')
 check("ManufacturerPhotoCamera" in claim and "LabelOCR.recognize(data)" in claim and "verifiedEnrollmentResult" in main and "result.draftID==expected" in claim and "model.eligiblePoolSpool(result.spoolID)" in claim,"photo OCR guided enrollment resumes exact new verified HL with reserved HC")
 print("PREPRINT_POOL_STATIC_PASS")
 
-check('Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString")' in main and 'Bundle.main.object(forInfoDictionaryKey:"CFBundleVersion")' in main and 'appVersionSection' in main.split('private var serverTab:',1)[1].split('private var advancedWebSection:',1)[0],"installed bundle version and build visible in Server tab")
+check('Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString")' in main and p.get('CFBundleVersion')=='$(CURRENT_PROJECT_VERSION)' and 'appVersionSection' in main.split('private var serverTab:',1)[1].split('private var advancedWebSection:',1)[0],"installed public version visible, internal build retained in plist")
 print("INSTALLED_VERSION_STATIC_PASS")
 
 wizard=(ROOT/'App/EnrollmentDraftWizard.swift').read_text(encoding='utf-8')
@@ -203,7 +203,7 @@ check('confirmHistoricalOriginal' in manualUI and 'confirmReplacement' in manual
 print("DYNAMIC_AMS_V2_STATIC_PASS")
 
 check('hc-attachment-foil-v1' in source and 'mark_packaging' in source and 'activate_packaged' in source and 'physical_unpacked' in source and 'qr_readback' in source and 'nfc_readback' in source and 'PACKAGING_FOIL' in source,"server-persisted packaging marker and strict packaged activation contract")
-check('Noch auf der Verpackungsfolie' in finish and 'model.markPackaging(c,confirmed:true)' in finish and 'temporaryMode' in finish and 'case .packagingDone' in finish and 'model.activatePackaged(c,qr:qrProof,nfc:nfcProof,confirmed:true)' in finish and 'isPackagingFoil' in main,"temporary inactive foil etching and distinct permanent QR/NFC readback")
+check('Noch eingeschweißt – QR auf Folie' in finish and 'model.markPackaging(c,confirmed:true)' in finish and 'temporaryMode' in finish and 'case .packagingDone' in finish and 'model.activatePackaged(c,qr:capturedQR,nfc:capturedNFC,confirmed:true)' in finish and 'isPackagingFoil' in main,"temporary inactive foil etching and distinct permanent QR/NFC readback")
 check('PlacementPolicy.shelfAllowed' in assignment and 'mobile.allows(.location)' in assignment and 'shelfAllowed' in placement and 'row.assignable' in placement,"ordinary storage independent of printer activation, exact server-granted field and ownership")
 print("PACKAGING_FOIL_SHELF_STATIC_PASS")
 

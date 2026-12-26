@@ -63,6 +63,30 @@ public enum BatchLabelPolicy {
     }
 }
 
+/// One exact current issued identity for read-only QR display or an optional A4 same-ID reprint.
+public struct ExactExistingLabelReprint:Equatable {
+    public let serverID:String
+    public let label:BatchLabel
+    public let epoch:Int?
+    public let active:Bool?
+    public let foilOperationID:String?
+    public static func make(serverID:String,spoolID:Int,endpoint:ServerEndpoint,stock:[Spool],state:CarrierState)->ExactExistingLabelReprint? {
+        guard UUID(uuidString:serverID) != nil,state.canPilot,stock.filter({$0.id==spoolID && $0.archived != true}).count==1 else{return nil}
+        let rows=(state.rows ?? []).filter{$0.id==spoolID}
+        guard rows.count==1,let row=rows.first,!row.archived,!row.rfidProtected,row.nativeBambuTagged != true else{return nil}
+        let labels=BatchLabelPolicy.issued(state:state,endpoint:endpoint).filter{$0.spoolID==spoolID}
+        guard labels.count==1,let label=labels.first else{return nil}
+        if label.kind=="HC"{
+            let matches=state.carriers.filter{$0.currentFillID==spoolID}
+            guard matches.count==1,let c=matches.first,c.id==label.id,row.carrierID==c.id,row.carrierActive==c.active,c.epoch>0,
+                  RollInfoPolicy.resolve(label.url.absoluteString,endpoint:endpoint,stock:stock,carriers:state) == .carrier(c.id,spoolID,c.active) else{return nil}
+            return ExactExistingLabelReprint(serverID:serverID,label:label,epoch:c.epoch,active:c.active,foilOperationID:c.packagingFoil?.operationID)
+        }
+        guard label.kind=="RP",row.carrierID==nil,state.packs.filter({$0.fillID==spoolID && $0.state=="ready"}).count==1,
+              RollInfoPolicy.resolve(label.url.absoluteString,endpoint:endpoint,stock:stock,carriers:state) == .pack(label.id,spoolID,false) else{return nil}
+        return ExactExistingLabelReprint(serverID:serverID,label:label,epoch:nil,active:nil,foilOperationID:nil)
+    }
+}
 /// One replacement request per physically issued carrier, fill, epoch and exact foil mark.
 /// Printed receipts are device-local; the central PACKAGING_FOIL state is the durable queue.
 public struct FoilReplacement:Identifiable,Equatable {

@@ -8,6 +8,8 @@ struct PoolClaimInput:Identifiable {
     let hc:String
     let scannedURL:URL
     let preferredSpoolID:Int?
+    var manualEntry:Bool=false
+    var manualBinding:ManualPoolClaimBinding?=nil
 }
 struct NativePoolClaim:View {
     @ObservedObject var model:Lager
@@ -15,9 +17,13 @@ struct NativePoolClaim:View {
     let input:PoolClaimInput
     var onContinueCarrier:((CarrierSetupInput)->Void)?=nil
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @State private var chosenID:Int?
     @State private var chooseExisting=false
     @State private var confirming=false
+    @State private var autoPoolAttempted:String?
+    @State private var autoPoolChecking=false
+    @State private var autoResumePool:PendingPool?
     @State private var busy=false
     @State private var setup:CarrierSetupInput?
     @State private var locationEditor:MobileEditorInput?
@@ -30,6 +36,24 @@ struct NativePoolClaim:View {
     @State private var enrollment:IntakeWizardInput?
     @State private var linkedDraftID:UUID?
     @State private var wizardVerifiedID:Int?
+    private var manualScopeMatches:Bool {
+        guard input.manualEntry else{return true}
+        guard let pin=input.manualBinding else{return false}
+        return pin.serverID==model.verifiedServerID && pin.spoolID==input.preferredSpoolID && pin.carrierID==input.hc && pin.canonicalURL==input.scannedURL
+    }
+    private var manualBindingMatches:Bool {
+        guard input.manualEntry else{return true}
+        guard manualScopeMatches,let pin=input.manualBinding,let ep=model.endpoint,let state=model.carriers else{return false}
+        return pin.matches(serverID:model.verifiedServerID,spoolID:pin.spoolID,rowIdentity:model.mobileRow(pin.spoolID)?.rowIdentity,endpoint:ep,state:state)
+    }
+    private var automaticPoolJob:PendingPool?{
+        guard let id=input.preferredSpoolID ?? chosenID else{return nil}
+        let jobs=model.onlinePoolEdits.filter{$0.origin==input.origin && $0.operation.action == .claimCarrier &&
+            $0.operation.carrierRef==input.hc && $0.operation.fillID==id && $0.status == .uncertain && $0.matchedReceipt != nil &&
+            (input.manualBinding==nil || input.manualBinding?.serverID==$0.serverID)}
+        return jobs.count==1 ? jobs.first:nil
+    }
+    private var autoPoolRecoveryKey:String?{scenePhase == .active && !busy ? automaticPoolJob?.id:nil}
     private var bound:Carrier? {model.carriers?.carriers.first(where:{$0.id==input.hc})}
     private var boundConflict:Bool {
         guard let carrier=bound else{return false}
@@ -45,21 +69,31 @@ struct NativePoolClaim:View {
     var body:some View {
         NavigationStack {
             Form {
-                Section("Gelesener vorgedruckter HC-QR") {Text(input.hc).font(.headline);Text("Noch keine Zuordnung durch den Scan allein.").font(.caption)}
-                if input.origin != model.origin{Text("Server gewechselt. Vorgang neu starten.")}
+                Section(input.manualEntry ? "Eingegebener vorgedruckter HC-Code":"Gelesener vorgedruckter HC-QR") {Text(input.hc).font(.headline);Text(input.manualEntry ? "Noch keine Zuordnung. Gedruckten Aufkleber und Rolle physisch prüfen.":"Noch keine Zuordnung durch den Scan allein.").font(.caption)}
+                if input.origin != model.origin || !manualScopeMatches{Text("Server oder eingegebener Code nicht mehr eindeutig. Denselben Code erneut prüfen.")}
                 else if boundConflict{conflictSection}
                 else if let job=pendingClaim{pendingSection(job)}
                 else if !model.onlinePoolEdits.isEmpty{Text("Anderer Etikettvorgang offen. Kein neuer QR und keine zweite Zuordnung.")}
+                else if input.manualEntry,!manualBindingMatches{Text("Eingegebener QR oder Rolle nicht mehr exakt frei. Falls der Code bereits an der Rolle ist, mit Kamera scannen. Nichts geändert.").foregroundStyle(.orange)}
                 else if let carrier=bound{boundSection(carrier)}
                 else if selected != nil {stockSection}
                 else if let id=input.preferredSpoolID{waitingSection(id)}
                 else if chooseExisting{stockSection;Section{Button("Neue Rolle aufnehmen"){chooseExisting=false}.buttonStyle(.borderless)}}
                 else{newRollSection;Section{Button("Rolle bereits im Bestand – auswählen"){chooseExisting=true}.buttonStyle(.borderedProminent)}}
+                if autoPoolChecking{ProgressView("QR-Zuordnung wird automatisch gelesen")}
                 if !model.mutationStatus.isEmpty{Text(model.mutationStatus).font(.caption)}
             }.navigationTitle("Rolle zuordnen")
                 .toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){dismiss()}.disabled(busy)}}
         }
         .onAppear{if let id=input.preferredSpoolID{chosenID=id}}
+        .task(id:autoPoolRecoveryKey){await autoRecoverPool()}
+        .onChange(of:scenePhase){phase in if phase != .active{autoPoolAttempted=nil}else{resumePoolIfReady()}}
+        .onChange(of:automaticPoolJob?.id){id in
+            if id != nil{autoResumePool=automaticPoolJob}
+            else{resumePoolIfReady()}
+        }
+        .onChange(of:model.dataMutationBusy){_ in resumePoolIfReady()}
+        .onChange(of:model.busy){_ in resumePoolIfReady()}
         .sheet(item:$setup){value in NativeAssignmentWizard(model:model,nfc:nfc,input:AssignmentInput(origin:value.origin,intent:.placement,carrierSetup:value))}
         .sheet(item:$locationEditor){value in NativeMobileEditor(model:model,nfc:nfc,input:value)}
         .sheet(isPresented:$camera,onDismiss:{if let bytes=photoBytes{photoBytes=nil;processPhoto(bytes)}}){ManufacturerPhotoCamera{data in photoBytes=data;camera=false}}
@@ -67,15 +101,20 @@ struct NativePoolClaim:View {
         .onChange(of:photo){item in if let item=item{Task{if let data=try? await item.loadTransferable(type:Data.self){processPhoto(data)}}}}
         .confirmationDialog("Genau diese Rolle mit diesem QR verbinden?",isPresented:$confirming,titleVisibility:.visible){
             Button("Physische Zuordnung bestätigen"){
-                guard let id=selected?.id,input.origin==model.origin,let sid=model.verifiedServerID,!boundConflict,
+                guard manualBindingMatches,let id=selected?.id,input.origin==model.origin,let sid=model.verifiedServerID,!boundConflict,
                       PlacementPolicy.boundMatchesSelection(boundFillID:id,preferredSpoolID:input.preferredSpoolID,selectedSpoolID:chosenID) else{return}
                 busy=true
                 Task{
                     await model.refresh(allowReplay:false)
-                    guard input.origin==model.origin,model.verifiedServerID==sid,model.freshPhysical,!boundConflict,model.onlinePoolEdits.isEmpty else{
+                    guard manualBindingMatches,input.origin==model.origin,model.verifiedServerID==sid,model.freshPhysical,!boundConflict,model.onlinePoolEdits.isEmpty else{
                         busy=false;photoStatus="Serverstand oder Rolle geändert. Derselbe QR bleibt erhalten.";return
                     }
-                    if bound==nil{await model.claimPool(hc:input.hc,spoolID:id,scan:input.scannedURL,confirmed:true)}
+                    if input.manualEntry,bound==nil {
+                        guard let ep=model.endpoint,let state=model.carriers,PlacementPolicy.manualReservedLabel(input.hc,endpoint:ep,state:state)==input.scannedURL else{
+                            busy=false;photoStatus="Eingegebener HC-Code nicht mehr frei. Nichts geändert.";return
+                        }
+                    }
+                    if bound==nil{await model.claimPool(hc:input.hc,spoolID:id,scan:input.scannedURL,confirmed:true,manualBinding:input.manualBinding)}
                     busy=false;continueExactClaim(id,serverID:sid)
                 }
             }
@@ -83,10 +122,34 @@ struct NativePoolClaim:View {
         }message:{Text("Ich habe genau diese eigene physische Rolle und diesen HC-Aufkleber vor mir. Keine geschützte Originalrolle oder Refill-Packung. Die Zuordnung bleibt bis zur Aktivierung inaktiv.")}
         .interactiveDismissDisabled(busy)
     }
+    private func autoRecoverPool() async{
+        guard let key=autoPoolRecoveryKey,autoPoolAttempted != key,let job=automaticPoolJob else{return}
+        autoPoolAttempted=key;autoPoolChecking=true;autoResumePool=job
+        defer{autoPoolChecking=false;resumePoolIfReady()}
+        for _ in 0..<8{
+            guard !Task.isCancelled,scenePhase == .active,input.origin==model.origin,automaticPoolJob?.id==job.id else{return}
+            if !model.busy,!model.dataMutationBusy,!model.mutationBusy{
+                await model.recheckPoolReadOnly(job);return
+            }
+            try? await Task.sleep(nanoseconds:500_000_000)
+        }
+        photoStatus="Bestandsprüfung wartet auf einen laufenden Vorgang. Keine neue Zuordnung gesendet."
+    }
+    private func resumePoolIfReady(){
+        guard scenePhase == .active,!busy,!model.busy,!model.dataMutationBusy,let job=autoResumePool,
+              !model.onlinePoolEdits.contains(where:{$0.id==job.id}),let id=job.operation.fillID,
+              input.origin==model.origin,model.verifiedServerID==job.serverID else{return}
+        autoResumePool=nil;continueExactClaim(id,serverID:job.serverID)
+    }
     private func continueExactClaim(_ id:Int,serverID:String){
-        guard input.origin==model.origin,model.verifiedServerID==serverID,model.onlinePoolEdits.isEmpty,
+        guard manualScopeMatches,input.origin==model.origin,model.verifiedServerID==serverID,model.onlinePoolEdits.isEmpty,
               !boundConflict,bound?.currentFillID==id else{return}
-        if let onContinueCarrier{onContinueCarrier(CarrierSetupInput(origin:input.origin,spoolID:id))}
+        if let c=bound,let ep=model.endpoint,let state=model.carriers,
+           let exact=PlacementPolicy.exactBoundLabel(raw:input.scannedURL.absoluteString,endpoint:ep,stock:model.stock,state:state),
+           exact.spoolID==id,exact.carrierID==c.id,exact.epoch==c.epoch {
+            let next=CarrierSetupInput(origin:input.origin,spoolID:id,expectedCarrierID:c.id,expectedEpoch:c.epoch,expectedServerID:serverID)
+            if let onContinueCarrier{onContinueCarrier(next)}else{setup=next}
+        }
     }
     private var conflictSection:some View {
         Section("QR-Konflikt"){
@@ -105,7 +168,12 @@ struct NativePoolClaim:View {
         Section("Zuordnung noch nicht abgeschlossen"){
             Text("Derselbe QR und dieselbe Rolle bleiben vorgemerkt. Keine neue Zuordnung starten.")
             if let message=job.message{Text(message).font(.caption)}
-            if job.status == .uncertain {
+            if job.status == .uncertain,job.matchedReceipt != nil{
+                Button("Bestandsprüfung erneut lesen"){
+                    guard !autoPoolChecking else{return};autoResumePool=job;busy=true
+                    Task{await model.recheckPoolReadOnly(job);busy=false;resumePoolIfReady()}
+                }.buttonStyle(.borderedProminent).disabled(busy || autoPoolChecking || model.busy)
+            }else if job.status == .uncertain {
                 Button("Denselben Vorgang online prüfen"){
                     guard input.origin==model.origin,model.verifiedServerID==job.serverID,!boundConflict else{return}
                     busy=true;Task{
@@ -199,15 +267,10 @@ struct NativePoolClaim:View {
         Section("Zugeordnete Rolle"){
             if let spool=model.stock.first(where:{$0.id==carrier.currentFillID}){Text(spool.hl+" · "+spool.title).font(.headline)}
             Text(carrier.attachmentText)
-            Button("Nächster Schritt: aufkleben / NFC / aktivieren"){
-                guard input.origin==model.origin,model.verifiedServerID != nil,!boundConflict,bound?.currentFillID==carrier.currentFillID else{return}
-                let next=CarrierSetupInput(origin:input.origin,spoolID:carrier.currentFillID)
-                if let onContinueCarrier=onContinueCarrier{onContinueCarrier(next)}else{setup=next}
+            Button(carrier.active ? "Weiter zum Lagerort":"Weiter: Verpackungszustand wählen"){
+                guard let sid=model.verifiedServerID else{return};continueExactClaim(carrier.currentFillID,serverID:sid)
             }.buttonStyle(.borderless).disabled(input.origin != model.origin || (!carrier.active && !model.canStartCarrier(spoolID:carrier.currentFillID)))
-            if let spool=model.stock.first(where:{$0.id==carrier.currentFillID}){
-                Button("Regal / Lagerort bearbeiten"){guard input.origin==model.origin,model.verifiedServerID != nil,!boundConflict,bound?.currentFillID==spool.id else{return};locationEditor=model.editInput(spool)}.buttonStyle(.borderless)
-            }
-            Text("Bei Außenfolie später abschließen. Erst auf der physischen Rolle aktivieren.").font(.caption)
+            Text("Noch eingeschweißt: QR auf Folie wählen. Erst nach Auspacken optional NFC und Aktivierung.").font(.caption)
         }
     }
 }

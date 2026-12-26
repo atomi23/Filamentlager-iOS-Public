@@ -71,7 +71,7 @@ public struct PoolOperation:Codable,Equatable {
         var r=URLRequest(url:ep.url("/slots/carriers/api/"+action.rawValue));r.httpMethod = "POST";r.setValue(ep.origin.absoluteString,forHTTPHeaderField:"Origin");r.setValue("1",forHTTPHeaderField:"X-Carrier-Pilot");r.setValue("application/json",forHTTPHeaderField:"Content-Type");r.setValue("application/json",forHTTPHeaderField:"Accept");r.httpBody=try JSONSerialization.data(withJSONObject:body,options:[.sortedKeys]);return r
     }
 }
-public struct PoolReceipt:Decodable {
+public struct PoolReceipt:Codable,Equatable {
     public let status:String
     public let reason:String?
     public let action:PoolAction?
@@ -124,6 +124,7 @@ public struct PendingPool:Codable,Identifiable,Equatable {
     public let operation:PoolOperation
     public var status:MobileQueueStatus
     public var message:String?
+    public var matchedReceipt:PoolReceipt?=nil
 }
 public extension CarrierState {
     var poolAvailable:Bool {

@@ -31,9 +31,19 @@ public struct CarrierKindSnapshot:Decodable,Equatable {
     public let source:String?,revision:String?
     public let editable:Bool,retirementEnabled:Bool,ownershipChanged:Bool
     public let reason:String?
-    enum CodingKeys:String,CodingKey{case schema,editable,reason;case serverID="server_id",spoolID="spool_id",rowIdentity="row_identity",carrierKind="carrier_kind",source="carrier_kind_source",revision="carrier_kind_revision",retirementEnabled="retirement_enabled",ownershipChanged="ownership_changed"}
+    public let originalSnapshotToken:String?
+    public let originalClassification:Bool?,physicalCompleteSpoolRequired:Bool?
+    public let carrierKinds:[CarrierKind]?
+    public var isOriginalScope:Bool{schema=="mobile-carrier-kind-original-v1"}
+    enum CodingKeys:String,CodingKey{case originalSnapshotToken="original_snapshot_token",originalClassification="original_classification",physicalCompleteSpoolRequired="physical_complete_spool_required",carrierKinds="carrier_kinds";case schema,editable,reason;case serverID="server_id",spoolID="spool_id",rowIdentity="row_identity",carrierKind="carrier_kind",source="carrier_kind_source",revision="carrier_kind_revision",retirementEnabled="retirement_enabled",ownershipChanged="ownership_changed"}
     public var valid:Bool {
-        schema=="mobile-carrier-kind-v1" && UUID(uuidString:serverID) != nil && spoolID>0 &&
+        let schemaValid:Bool
+        if isOriginalScope {
+            schemaValid=physicalCompleteSpoolRequired==true && originalClassification==editable &&
+                carrierKinds?.count==3 && Set(carrierKinds ?? [])==Set(CarrierKind.allCases) &&
+                (editable ? (originalSnapshotToken?.range(of:#"^[a-f0-9]{64}$"#,options:.regularExpression) != nil):originalSnapshotToken==nil)
+        }else{schemaValid=schema=="mobile-carrier-kind-v1" && originalSnapshotToken==nil && originalClassification==nil && physicalCompleteSpoolRequired==nil && carrierKinds==nil}
+        return schemaValid && UUID(uuidString:serverID) != nil && spoolID>0 &&
         rowIdentity.range(of:#"^[a-f0-9]{64}$"#,options:.regularExpression) != nil &&
         source==CarrierKind.source(carrierKind) && CarrierKind.validRevision(revision) &&
         (carrierKind == .unknown || revision != nil) && !retirementEnabled && !ownershipChanged
@@ -42,7 +52,7 @@ public struct CarrierKindSnapshot:Decodable,Equatable {
     /// valid distinct current receipt revision cannot be the original precondition.
     /// UUIDs themselves have no chronological ordering. Never infer supersession from nil or identity drift.
     public func supersedes(_ op:CarrierKindOperation,receipt:CarrierKindReceipt)->Bool {
-        guard op.valid,receipt.matches(op),valid,serverID==op.serverID,spoolID==op.spoolID,rowIdentity==op.rowIdentity,
+        guard op.valid,receipt.matches(op),valid,isOriginalScope==op.isOriginalScope,serverID==op.serverID,spoolID==op.spoolID,rowIdentity==op.rowIdentity,
               let revision,revision != op.operationID,revision != op.expectedKindRevision else{return false}
         return true
     }
@@ -58,14 +68,18 @@ public struct CarrierKindOperation:Codable,Equatable {
     public let expectedKindRevision:String?
     public let carrierKind:CarrierKind
     public let confirmedCarrierKind:Bool,confirmedPhysicalRole:Bool
-    enum CodingKeys:String,CodingKey{case operationID="operation_id",serverID="server_id",spoolID="spool_id",rowIdentity="row_identity",expectedCarrierKind="expected_carrier_kind",expectedKindRevision="expected_kind_revision",carrierKind="carrier_kind",confirmedCarrierKind="confirmed_carrier_kind",confirmedPhysicalRole="confirmed_physical_role"}
-    public static func make(state:CarrierKindSnapshot,kind:CarrierKind,confirmed:Bool)->CarrierKindOperation? {
-        guard state.valid,state.editable,confirmed,kind != state.carrierKind else{return nil}
-        let op=CarrierKindOperation(operationID:UUID().uuidString.lowercased(),serverID:state.serverID,rowIdentity:state.rowIdentity,spoolID:state.spoolID,expectedCarrierKind:state.carrierKind,expectedKindRevision:state.revision,carrierKind:kind,confirmedCarrierKind:kind.confirmed,confirmedPhysicalRole:true)
+    public var originalSnapshotToken:String?=nil
+    public var confirmedCompletePhysicalSpool:Bool?=nil
+    public var isOriginalScope:Bool{originalSnapshotToken != nil}
+    enum CodingKeys:String,CodingKey{case originalSnapshotToken="original_snapshot_token",confirmedCompletePhysicalSpool="confirmed_complete_physical_spool";case operationID="operation_id",serverID="server_id",spoolID="spool_id",rowIdentity="row_identity",expectedCarrierKind="expected_carrier_kind",expectedKindRevision="expected_kind_revision",carrierKind="carrier_kind",confirmedCarrierKind="confirmed_carrier_kind",confirmedPhysicalRole="confirmed_physical_role"}
+    public static func make(state:CarrierKindSnapshot,kind:CarrierKind,confirmed:Bool,confirmedCompletePhysicalSpool:Bool=false)->CarrierKindOperation? {
+        guard state.valid,state.editable,confirmed,kind != state.carrierKind,state.isOriginalScope==confirmedCompletePhysicalSpool else{return nil}
+        let op=CarrierKindOperation(operationID:UUID().uuidString.lowercased(),serverID:state.serverID,rowIdentity:state.rowIdentity,spoolID:state.spoolID,expectedCarrierKind:state.carrierKind,expectedKindRevision:state.revision,carrierKind:kind,confirmedCarrierKind:kind.confirmed,confirmedPhysicalRole:true,originalSnapshotToken:state.originalSnapshotToken,confirmedCompletePhysicalSpool:state.isOriginalScope ? true:nil)
         return op.valid ? op:nil
     }
     public var valid:Bool {
-        UUID(uuidString:operationID) != nil && operationID==operationID.lowercased() && UUID(uuidString:serverID) != nil &&
+        let scopeValid=isOriginalScope ? (originalSnapshotToken?.range(of:#"^[a-f0-9]{64}$"#,options:.regularExpression) != nil && confirmedCompletePhysicalSpool==true):confirmedCompletePhysicalSpool==nil
+        return scopeValid && UUID(uuidString:operationID) != nil && operationID==operationID.lowercased() && UUID(uuidString:serverID) != nil &&
         spoolID>0 && rowIdentity.range(of:#"^[a-f0-9]{64}$"#,options:.regularExpression) != nil &&
         CarrierKind.validRevision(expectedKindRevision) && (expectedCarrierKind == .unknown || expectedKindRevision != nil) &&
         expectedCarrierKind != carrierKind && confirmedCarrierKind==carrierKind.confirmed && confirmedPhysicalRole
@@ -75,24 +89,28 @@ public struct CarrierKindOperation:Codable,Equatable {
         try c.encode(operationID,forKey:.operationID);try c.encode(serverID,forKey:.serverID);try c.encode(spoolID,forKey:.spoolID);try c.encode(rowIdentity,forKey:.rowIdentity)
         try c.encode(expectedCarrierKind,forKey:.expectedCarrierKind);try c.encode(expectedKindRevision,forKey:.expectedKindRevision)
         try c.encode(carrierKind,forKey:.carrierKind);try c.encode(confirmedCarrierKind,forKey:.confirmedCarrierKind);try c.encode(confirmedPhysicalRole,forKey:.confirmedPhysicalRole)
+        if isOriginalScope{try c.encode(originalSnapshotToken,forKey:.originalSnapshotToken);try c.encode(confirmedCompletePhysicalSpool,forKey:.confirmedCompletePhysicalSpool)}
     }
     public func request(endpoint ep:ServerEndpoint)throws->URLRequest {
         guard valid else{throw APIError.invalidData}
-        var request=URLRequest(url:ep.url("/mobile/api/v1/spool/carrier-kind"));request.httpMethod="POST"
+        var request=URLRequest(url:ep.url(isOriginalScope ? "/mobile/api/v1/spool/carrier-kind-original":"/mobile/api/v1/spool/carrier-kind"));request.httpMethod="POST"
         request.setValue(ep.origin.absoluteString,forHTTPHeaderField:"Origin");request.setValue("application/json",forHTTPHeaderField:"Content-Type");request.setValue("application/json",forHTTPHeaderField:"Accept")
         let encoder=JSONEncoder();encoder.outputFormatting=[.sortedKeys];request.httpBody=try encoder.encode(self);return request
     }
 }
 public struct CarrierKindReceipt:Decodable {
     public let status:String
+    public let schema:String?
+    public let originalClassification:Bool?
     public let operationID:String?,serverID:String?,rowIdentity:String?
     public let spoolID:Int?
     public let carrierKind:CarrierKind?
     public let source:String?,revision:String?,reason:String?
     public let ownershipChanged:Bool?,stockChanged:Bool?,retirementEnabled:Bool?,replayed:Bool?
-    enum CodingKeys:String,CodingKey{case status,reason,replayed;case operationID="operation_id",serverID="server_id",spoolID="spool_id",rowIdentity="row_identity",carrierKind="carrier_kind",source="carrier_kind_source",revision="carrier_kind_revision",ownershipChanged="ownership_changed",stockChanged="stock_changed",retirementEnabled="retirement_enabled"}
+    enum CodingKeys:String,CodingKey{case schema,originalClassification="original_classification";case status,reason,replayed;case operationID="operation_id",serverID="server_id",spoolID="spool_id",rowIdentity="row_identity",carrierKind="carrier_kind",source="carrier_kind_source",revision="carrier_kind_revision",ownershipChanged="ownership_changed",stockChanged="stock_changed",retirementEnabled="retirement_enabled"}
     public func matches(_ op:CarrierKindOperation)->Bool {
-        status=="APPLIED" && operationID==op.operationID && serverID==op.serverID && spoolID==op.spoolID && rowIdentity==op.rowIdentity &&
+        let scopeMatches=op.isOriginalScope ? (schema=="mobile-carrier-kind-original-v1" && originalClassification==true):(originalClassification==nil && schema != "mobile-carrier-kind-original-v1")
+        return scopeMatches && status=="APPLIED" && operationID==op.operationID && serverID==op.serverID && spoolID==op.spoolID && rowIdentity==op.rowIdentity &&
         carrierKind==op.carrierKind && source==CarrierKind.source(op.carrierKind) && revision==op.operationID &&
         ownershipChanged==false && stockChanged==false && retirementEnabled==false && replayed != nil
     }

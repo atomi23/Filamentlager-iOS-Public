@@ -6,9 +6,9 @@ struct StockDetailInput:Identifiable {
     let spoolID:Int
 }
 private enum StockDetailAction:Identifiable {
-    case edit,placement,carrier,pack,refill(String),qr(URL),nfc(URL),bambu(String),review,spoolDesign
+    case edit,placement,carrier,existingCarrier(CarrierSetupInput),label(AssignmentInput),pack,refill(String),qr(ExactExistingLabelReprint),nfc(URL),bambu(String),review,spoolDesign
     var id:String {
-        switch self{case .edit:return "edit";case .placement:return "placement";case .carrier:return "carrier";case .pack:return "pack";case .refill:return "refill";case .qr:return "qr";case .nfc:return "nfc";case .bambu:return "bambu";case .review:return "review";case .spoolDesign:return "spool-design"}
+        switch self{case .edit:return "edit";case .placement:return "placement";case .carrier:return "carrier";case .existingCarrier:return "existing-carrier";case .label:return "label";case .pack:return "pack";case .refill:return "refill";case .qr:return "qr";case .nfc:return "nfc";case .bambu:return "bambu";case .review:return "review";case .spoolDesign:return "spool-design"}
     }
 }
 /// A stock tap only reads existing information. Changed data is handled by explicit contextual editors.
@@ -56,14 +56,14 @@ private enum StockDetailAction:Identifiable {
                 }.padding(18).frame(maxWidth:.infinity,alignment:.leading)
             }.navigationTitle("Rollendetails").navigationBarTitleDisplayMode(.inline).toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){nfc.cancel();dismiss()}}}
         }.sheet(item:$action,onDismiss:{nfc.cancel();Task{await model.refresh(allowReplay:false)}}){value in actionContent(value)}
-        .confirmationDialog("Spulentyp dieser physischen Rolle bestätigen?",isPresented:$chooseCarrierKind,titleVisibility:.visible){
+        .confirmationDialog(carrierKindState?.isOriginalScope==true ? "Vollständige physische Bambu-Originalspule und Typ bestätigen?":"Spulentyp dieser physischen Rolle bestätigen?",isPresented:$chooseCarrierKind,titleVisibility:.visible){
             if let state=carrierKindState,state.editable,state.serverID==model.verifiedServerID,state.spoolID==input.spoolID{
                 ForEach(CarrierKind.allCases.filter{$0 != state.carrierKind}){kind in
-                    Button(kind.display+" bestätigen"){Task{await model.saveCarrierKind(state,kind:kind,confirmed:true);carrierKindState=await model.readCarrierKind(spoolID:input.spoolID)}}
+                    Button(kind.display+" bestätigen"){Task{await model.saveCarrierKind(state,kind:kind,confirmed:true,confirmedCompletePhysicalSpool:state.isOriginalScope);carrierKindState=await model.readCarrierKind(spoolID:input.spoolID)}}
                 }
             }
             Button("Abbrechen",role:.cancel){}
-        }message:{Text("Nur diese tatsächliche Rolle: "+(spool?.hl ?? "unbekannt")+". Keine Stilllegung, kein neuer QR, keine Bestandsänderung.")}
+        }message:{Text("Nur diese tatsächliche Rolle: "+(spool?.hl ?? "unbekannt")+(carrierKindState?.isOriginalScope==true ? ". Ich bestätige eine vollständige physische Originalspule. Original-RFID, Druckerzuordnung, Gewicht und Bestand bleiben unverändert.":". Keine Stilllegung, kein neuer QR, keine Bestandsänderung."))}
         .task{await model.refresh(allowReplay:false);await refreshLabelEvidence()}.onDisappear{nfc.cancel()}
     }
     private func carrierKindSection(_ s:Spool)->some View {VStack(alignment:.leading,spacing:5){
@@ -77,7 +77,7 @@ private enum StockDetailAction:Identifiable {
             if let message=job.message{Text(message).font(.caption).foregroundStyle(.secondary)}
             if job.status == .uncertain{Button("Denselben Typvorgang prüfen"){Task{await model.refresh(allowReplay:false);await model.retryCarrierKind(job);carrierKindState=await model.readCarrierKind(spoolID:s.id)}}.buttonStyle(.bordered).disabled(model.dataMutationBusy || model.busy)}
             else if job.status == .conflict{Button("Abgelehnten Typvorgang abschließen"){model.discardCarrierKindConflict(job);Task{await model.refresh(allowReplay:false);carrierKindState=await model.readCarrierKind(spoolID:s.id)}}.buttonStyle(.bordered).disabled(model.dataMutationBusy)}
-        }else if let state=carrierKindState,state.spoolID==s.id,state.serverID==model.verifiedServerID,state.editable,model.freshPhysical,!protectedOriginal{
+        }else if let state=carrierKindState,state.spoolID==s.id,state.serverID==model.verifiedServerID,state.editable,model.freshPhysical,(!protectedOriginal && !state.isOriginalScope || state.isOriginalScope && protectedOriginal){
             Button("Spulentyp bestätigen / ändern"){chooseCarrierKind=true}.buttonStyle(.bordered).disabled(model.busy || model.dataMutationBusy || model.mutationBusy)
         }
     }}
@@ -115,17 +115,38 @@ private enum StockDetailAction:Identifiable {
     private func labelStatus(_ s:Spool)->some View {VStack(alignment:.leading,spacing:6){
         Text("QR & NFC").font(.headline)
         let holders=(model.carriers?.carriers ?? []).filter{$0.currentFillID==s.id}
-        if holders.count==1,let c=holders.first,let ep=model.endpoint,let link=ep.carrierURL(c.id),RollInfoPolicy.resolve(link.absoluteString,endpoint:ep,stock:model.stock,carriers:model.carriers) == .carrier(c.id,s.id,c.active){Text(c.id).font(.caption.monospaced());Text(c.attachmentText).font(.caption);Text("QR und NFC zeigen auf denselben HC-Träger; physischer Sticker nicht automatisch geprüft.").font(.caption).foregroundStyle(.secondary)}
+        if holders.count==1,let c=holders.first,let ep=model.endpoint,let link=ep.carrierURL(c.id),RollInfoPolicy.resolve(link.absoluteString,endpoint:ep,stock:model.stock,carriers:model.carriers) == .carrier(c.id,s.id,c.active){Text(c.id).font(.caption.monospaced());Text(c.attachmentText).font(.caption);Text("QR und NFC zeigen auf denselben HC-Träger; physischer Sticker nicht automatisch geprüft.").font(.caption).foregroundStyle(.secondary)
+            if c.isPackagingFoil{Text("Noch eingeschweißt (zentral bestätigt); inaktiv, erst nach Auspacken optional NFC.").font(.caption)}
+            if !c.active{
+                actionButton(c.isPackagingFoil ? "Verpackung / Auspacken":"Verpackungszustand wählen",icon:"shippingbox"){if let setup=model.existingCarrierAttachmentInput(c){action = .existingCarrier(setup)}}.disabled(!model.canOpenExistingCarrierAttachment(c))
+            }else{Text("HC aktiv; kein automatischer Wechsel auf Verpackungsfolie.").font(.caption).foregroundStyle(.secondary)}
+        }
         else if let pack=model.carriers?.packs.first(where:{$0.fillID==s.id && $0.state=="ready"}),let ep=model.endpoint,let link=ep.packURL(pack.id),RollInfoPolicy.resolve(link.absoluteString,endpoint:ep,stock:model.stock,carriers:model.carriers) == .pack(pack.id,s.id,false){Text(pack.id).font(.caption.monospaced());Text("Refill-Packung bereit · nur QR").font(.caption)}
         else if protectedOriginal{Text("Original-RFID bleibt geschützt. Eigener HL-QR/NFC nur als separate lokale Kennzeichnung.").font(.caption)}
-        else{Text("Kein eindeutiger HC-/RP-Träger registriert.").font(.caption)}
+        else{
+            Text("Kein eindeutiger HC-/RP-Träger registriert.").font(.caption)
+            if reviewRow?.reviewStatus=="CONFIRMED",model.reviewFresh,!protectedOriginal,
+               PlacementPolicy.offerExistingLabel(state:model.carriers,spoolID:s.id),let sid=model.verifiedServerID{
+                actionButton("QR-Etikett zuordnen",icon:"qrcode.viewfinder"){
+                    guard input.origin==model.origin,model.verifiedServerID==sid else{return}
+                    action = .label(AssignmentInput(origin:input.origin,intent:.placement,preferredSpoolID:s.id,labelServerID:sid))
+                }
+                Text("Vorhandenen vorgedruckten QR scannen oder HC-Code eingeben. Noch eingeschweißt: QR auf Folie, kein NFC.").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        if let pin=model.existingLabelForReprint(spoolID:s.id){
+            actionButton("QR-Sticker fehlt / beschädigt",icon:"qrcode"){action = .qr(pin)}
+            Text("Gleichen Code anzeigen oder optional nachdrucken; keine neue ID.").font(.caption)
+            actionButton("QR gegen anderen HC tauschen",icon:"arrow.left.arrow.right"){}.disabled(true)
+            Text("Neuen vorgedruckten HC ersetzen ist noch nicht sicher serverseitig freigegeben. Bestehende Rolle und alte ID unverändert.").font(.caption).foregroundStyle(.secondary)
+        }
     }}
     private func actions(_ s:Spool)->some View {VStack(alignment:.leading,spacing:8){
         Text("Aktionen").font(.headline)
         if canEdit {actionButton("Daten bearbeiten",icon:"pencil"){action = .edit}}
         actionButton("Spulendesign auswählen",icon:"paintpalette"){action = .spoolDesign}
         if canPlace {actionButton("Rolle zuweisen / umsetzen",icon:"arrow.left.arrow.right"){action = .placement}}
-        if fresh,!protectedOriginal,model.canStartCarrier(spoolID:s.id){actionButton(model.carriers?.carriers.first(where:{$0.currentFillID==s.id})?.isPackagingFoil==true ? "Folie / dauerhaftes Etikett fortsetzen":"HC / NFC einrichten",icon:"qrcode"){action = .carrier}}
+        if fresh,!protectedOriginal,model.carriers?.carriers.contains(where:{$0.currentFillID==s.id}) != true,reviewRow?.reviewStatus != "CONFIRMED",model.canStartCarrier(spoolID:s.id){actionButton("Etikett einrichten",icon:"qrcode"){action = .carrier}}
         if fresh,model.freshPhysical,!protectedOriginal,s.remainingWeight==0,let carrier=activeCarrier {
             actionButton("Leere Rolle / Träger nachfüllen",icon:"arrow.clockwise"){
                 guard model.freshPhysical,activeCarrier?.id==carrier.id,activeCarrier?.currentFillID==s.id else{return}
@@ -133,7 +154,6 @@ private enum StockDetailAction:Identifiable {
             }
         }
         if let url=ownURL {
-            actionButton("QR-Sticker nachdrucken",icon:"printer"){action = .qr(url)}
             actionButton("Eigenen NFC-Sticker erneuern",icon:"wave.3.right.circle"){action = .nfc(url)}.disabled(!NFCController.available)
         }
         if fresh,!protectedOriginal,model.canIssuePack(s.id) || model.carriers?.packs.contains(where:{$0.fillID==s.id && $0.state=="ready"})==true {actionButton("Refill-QR einrichten / anzeigen",icon:"qrcode"){action = .pack}}
@@ -149,13 +169,17 @@ private enum StockDetailAction:Identifiable {
             switch value {
             case .edit:NativeMobileEditor(model:model,nfc:nfc,input:model.editInput(s))
             case .placement:NativeAssignmentWizard(model:model,nfc:nfc,input:AssignmentInput(origin:input.origin,intent:.placement,preferredSpoolID:s.id))
-            case .carrier:NativeAssignmentWizard(model:model,nfc:nfc,input:AssignmentInput(origin:input.origin,intent:.placement,carrierSetup:CarrierSetupInput(origin:input.origin,spoolID:s.id)))
+            case .carrier:
+                NativeAssignmentWizard(model:model,nfc:nfc,input:AssignmentInput(origin:input.origin,intent:.placement,carrierSetup:CarrierSetupInput(origin:input.origin,spoolID:s.id)))
+            case .label(let assignment):NativeAssignmentWizard(model:model,nfc:nfc,input:assignment)
+            case .existingCarrier(let setup):
+                NativeAssignmentWizard(model:model,nfc:nfc,input:AssignmentInput(origin:input.origin,intent:.placement,carrierSetup:setup))
             case .pack:NativePackSetup(model:model,input:PackSetupInput(origin:input.origin,spoolID:s.id))
             case .refill(let id):
                 if activeCarrier?.id==id,activeCarrier?.currentFillID==s.id{NativeRefillWorkflow(model:model,nfc:nfc,input:RefillSetupInput(origin:input.origin,carrierID:id))}
                 else{Text("Träger nicht mehr eindeutig; nichts geändert.")}
 
-            case .qr(let url):DetailQRReprint(model:model,origin:input.origin,url:url)
+            case .qr(let pin):DetailQRReprint(model:model,origin:input.origin,pin:pin)
             case .nfc(let url):DetailNFCWriter(model:model,nfc:nfc,origin:input.origin,url:url)
             case .bambu(let sid):NavigationStack {ScrollView{BambuAliasWizard(model:model,origin:input.origin,serverID:sid,spoolID:s.id,onDone:{action=nil}).padding(18)}.navigationTitle("Bambu-Rolle kennzeichnen").navigationBarTitleDisplayMode(.inline)}
             case .review:NativeInventoryReview(model:model,origin:input.origin,initialSpoolID:s.id)

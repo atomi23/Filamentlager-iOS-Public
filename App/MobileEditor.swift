@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import Network
 import Combine
 
@@ -23,9 +24,9 @@ final class ConnectivityObserver:ObservableObject {
 }
 
 private enum MobileDetailSheet:Identifiable {
-    case product(Int),carrier,pack,activeTag(URL),activeQR(URL)
+    case product(Int),carrier,pack,activeTag(URL),activeQR(ExactExistingLabelReprint),spoolDesign(String)
     var id:String {
-        switch self {case .product(let id):return "product-\(id)";case .carrier:return "carrier";case .pack:return "pack";case .activeTag(let url):return "tag-"+url.absoluteString;case .activeQR(let url):return "qr-"+url.absoluteString}
+        switch self {case .product(let id):return "product-\(id)";case .carrier:return "carrier";case .pack:return "pack";case .activeTag(let url):return "tag-"+url.absoluteString;case .activeQR(let pin):return "qr-"+pin.label.id;case .spoolDesign:return "spool-design"}
     }
 }
 
@@ -65,6 +66,10 @@ struct NativeMobileEditor:View {
                     Text(input.spool.hl)
                     Text(input.spool.filament?.material ?? "Material unbekannt")
                     MaterialColorSwatches(colors:input.spool.filament?.colors ?? [],vendor:input.spool.filament?.vendor?.name,spoolDesign:model.spoolDesign(for:input.spool))
+                    if input.origin==model.origin,let sid=model.verifiedServerID {
+                        Button("Spulendesign auswählen"){detailSheet = .spoolDesign(sid)}.buttonStyle(.borderless).disabled(saving)
+                        Text("Deine noch nicht gespeicherten Angaben bleiben erhalten.").font(.caption)
+                    }
                     Text(input.spool.remainingWeight.map{String(format:"%.0f g Restbestand",$0)} ?? "Restbestand unbekannt")
                     Text(input.spool.location ?? "Lagerort unbekannt")
                     if let date=input.baselineAt{Text("Bearbeitungsstand: "+date.formatted()).font(.caption)}
@@ -128,7 +133,9 @@ struct NativeMobileEditor:View {
                 }
                 if let url=existingTagURL {
                     Button("NFC-Sticker erneuern"){detailSheet = .activeTag(url)}.buttonStyle(.borderless).disabled(saving || !NFCController.available)
-                    Button("QR-Sticker nachdrucken"){detailSheet = .activeQR(url)}.buttonStyle(.borderless).disabled(saving)
+                }
+                if let pin=model.existingLabelForReprint(spoolID:input.spool.id){
+                    Button("QR-Sticker nachdrucken"){detailSheet = .activeQR(pin)}.buttonStyle(.borderless).disabled(saving)
                 }
                 if canShowPack {
                     Button("Refill-QR einrichten / anzeigen"){detailSheet = .pack}.buttonStyle(.borderless).disabled(saving)
@@ -142,11 +149,14 @@ struct NativeMobileEditor:View {
     }
     @ViewBuilder private func detailContent(_ sheet:MobileDetailSheet)->some View {
         switch sheet {
+        case .spoolDesign(let sid):
+            if input.origin==model.origin,model.verifiedServerID==sid{NativeSpoolDesignChoice(model:model,origin:input.origin,spoolID:input.spool.id,expectedServerID:sid)}
+            else{Text("Server gewechselt. Design nicht geändert.")}
         case .product(let productID):NativeProductEditor(model:model,productID:productID,spoolID:input.spool.id)
         case .carrier:NativeAssignmentWizard(model:model,nfc:nfc,input:AssignmentInput(origin:input.origin,intent:.placement,carrierSetup:CarrierSetupInput(origin:input.origin,spoolID:input.spool.id)))
         case .pack:NativePackSetup(model:model,input:PackSetupInput(origin:input.origin,spoolID:input.spool.id))
         case .activeTag(let url):DetailNFCWriter(model:model,nfc:nfc,origin:input.origin,url:url)
-        case .activeQR(let url):DetailQRReprint(model:model,origin:input.origin,url:url)
+        case .activeQR(let pin):DetailQRReprint(model:model,origin:input.origin,pin:pin)
         }
     }
 
@@ -157,18 +167,53 @@ struct DetailQRReprint:View {
     @ObservedObject var model:Lager
     @Environment(\.dismiss) private var dismiss
     let origin:String
-    let url:URL
+    let pin:ExactExistingLabelReprint
+    @State private var file:URL?
+    @State private var preparedRevision:Int?
+    @State private var printing=false
+    @State private var status=""
+    @State private var now=Date()
+    private let tick=Timer.publish(every:1,on:.main,in:.common).autoconnect()
+    private var current:Bool {
+        origin==model.origin && now.timeIntervalSince(model.lastSync ?? .distantPast)<=45 &&
+        model.existingLabelForReprint(spoolID:pin.label.spoolID)==pin
+    }
+    private var canShare:Bool {current && file != nil && preparedRevision != nil && preparedRevision==model.carriers?.revision}
     var body:some View {
         NavigationStack {
             Form {
-                Section("Gleiche permanente HC-ID"){
-                    if origin==model.origin && model.canWriteNFC(url){NativeQRLabel(url:url)}
-                    else{Text("Serverstand nicht mehr frisch. Bitte synchronisieren.").font(.caption)}
-                    Text("Beschädigten alten QR-Sticker entfernen und den neuen an derselben Rolle anbringen. Es wird keine neue ID reserviert. Für A4-Nachdruck: Scannen → Etikettenbogen → vorhandene Etiketten.").font(.caption)
+                Section("Gleiche permanente "+pin.label.kind+"-ID"){
+                    if current{NativeQRLabel(url:pin.label.url);Text(pin.label.id).font(.caption.monospaced()).textSelection(.enabled)}
+                    else{Text("Server oder Etikett nicht mehr exakt bestätigt. Bitte dieselbe Rolle neu öffnen.").font(.caption)}
+                    Text("Nur denselben Code anzeigen oder optional nachdrucken. Keine Rollen-, NFC-, Aktivierungs- oder ID-Änderung.").font(.caption)
                 }
-            }.navigationTitle("QR-Sticker nachdrucken")
-                .toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){dismiss()}}}
-        }
+                Section("Ersatz auf A4 (40 mm)"){
+                    Button("PDF mit derselben ID vorbereiten"){prepare()}.disabled(!current || printing)
+                    if let file=file,canShare{
+                        ShareLink(item:file){Text("A4-PDF teilen / speichern")}
+                        Button("Mit AirPrint drucken"){printPDF(file)}.disabled(printing)
+                    }
+                    Text("A4, 100 % Originalgröße. Ein Ersatzetikett an erster Bogenposition, vorhandenen beschädigten Sticker entfernen.").font(.caption)
+                    if !status.isEmpty{Text(status).font(.caption)}
+                }
+            }.navigationTitle("QR-Sticker fehlt / beschädigt")
+                .toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){dismiss()}.disabled(printing)}}
+        }.onReceive(tick){now=$0}.interactiveDismissDisabled(printing)
+    }
+    private func prepare(){
+        guard current,let revision=model.carriers?.revision else{return}
+        if let previous=file{try? FileManager.default.removeItem(at:previous)}
+        file=nil;preparedRevision=nil
+        do{file=try BatchPDF.render([pin.label],replacement:true);preparedRevision=revision;status="Ersatz-PDF vorbereitet; noch nicht gedruckt."}
+        catch{status="PDF konnte nicht erstellt werden."}
+    }
+    private func printPDF(_ url:URL){
+        guard canShare,file==url,!printing,UIPrintInteractionController.isPrintingAvailable else{return}
+        let printer=UIPrintInteractionController.shared
+        let info=UIPrintInfo(dictionary:nil);info.outputType = .general;info.jobName="Filamentlager Ersatzetikett"
+        printer.printInfo=info;printer.printingItem=url;printing=true
+        let shown=printer.present(animated:true){_,completed,_ in DispatchQueue.main.async{printing=false;status=completed ? "Druckauftrag abgeschlossen; den echten Ausdruck bitte prüfen.":"Druckdialog beendet."}}
+        if !shown{printing=false;status="Druckdialog konnte nicht geöffnet werden."}
     }
 }
 

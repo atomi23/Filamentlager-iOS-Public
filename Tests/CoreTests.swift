@@ -444,6 +444,20 @@ extension CoreTests {
         let state=try JSONDecoder().decode(CarrierState.self,from:JSONSerialization.data(withJSONObject:base))
         XCTAssertTrue(state.poolAvailable);XCTAssertNil(PoolOperation.makeReserve(state:state))
         XCTAssertEqual(BatchLabelPolicy.reserved(state:state,endpoint:ep).count,24)
+        let manualID=try XCTUnwrap(state.labelPool?.first?.id),manualURL=try XCTUnwrap(ep.carrierURL(manualID))
+        XCTAssertEqual(PlacementPolicy.manualReservedLabel(manualID,endpoint:ep,state:state),manualURL)
+        XCTAssertEqual(PlacementPolicy.manualReservedLabel(manualID.lowercased(),endpoint:ep,state:state),manualURL)
+        XCTAssertEqual(PlacementPolicy.manualReservedLabel(manualURL.absoluteString,endpoint:ep,state:state),manualURL)
+        XCTAssertNil(PlacementPolicy.manualReservedLabel(manualURL.absoluteString+"?x=1",endpoint:ep,state:state))
+        XCTAssertNil(PlacementPolicy.manualReservedLabel("HC-FFFFFFFFFFFFFFFF",endpoint:ep,state:state))
+        XCTAssertNil(PlacementPolicy.manualReservedLabel("RP-ABCDEF0123456789",endpoint:ep,state:state))
+        XCTAssertNil(PlacementPolicy.manualReservedLabel(manualID,endpoint:ep,state:initial))
+        let lookupServer="11111111-2222-4333-8444-555555555555",lookupIdentity=String(repeating:"a",count:64)
+        let binding=try XCTUnwrap(ManualPoolClaimBinding.make(serverID:lookupServer,spoolID:3,rowIdentity:lookupIdentity,raw:manualID,endpoint:ep,state:state))
+        XCTAssertTrue(binding.matches(serverID:lookupServer,spoolID:3,rowIdentity:lookupIdentity,endpoint:ep,state:state))
+        XCTAssertFalse(binding.matches(serverID:"22222222-2222-4222-8222-222222222222",spoolID:3,rowIdentity:lookupIdentity,endpoint:ep,state:state))
+        XCTAssertFalse(binding.matches(serverID:lookupServer,spoolID:3,rowIdentity:String(repeating:"b",count:64),endpoint:ep,state:state))
+        XCTAssertFalse(binding.matches(serverID:lookupServer,spoolID:4,rowIdentity:lookupIdentity,endpoint:ep,state:state))
         let receiptCommon:[String:Any]=["status":"CARRIER_SAVED","fixture":false,"native_sync":"OFF","usage_sync":"OFF","production_native_changed":false,"weight_changed":false,"rfid_changed":false]
         var r=receiptCommon;r["action"]="reserve_batch";r["revision"]=2;r["batch_id"]=batchID;r["labels"]=labels
         let rr=try JSONDecoder().decode(PoolReceipt.self,from:JSONSerialization.data(withJSONObject:r))
@@ -459,11 +473,17 @@ extension CoreTests {
         base["carriers"]=[["carrier_id":hc.id,"current_fill_id":row.id,"epoch":1,"active":false,"label":labels[0]]]
         var stockRows=try XCTUnwrap(base["rows"] as? [[String:Any]]);stockRows[0]["carrier_id"]=hc.id;stockRows[0]["carrier_active"]=false;base["rows"]=stockRows
         let claimed=try JSONDecoder().decode(CarrierState.self,from:JSONSerialization.data(withJSONObject:base))
+        XCTAssertNil(PlacementPolicy.manualReservedLabel(manualID,endpoint:ep,state:claimed))
+        XCTAssertFalse(binding.matches(serverID:lookupServer,spoolID:3,rowIdentity:lookupIdentity,endpoint:ep,state:claimed))
         var cr=receiptCommon;cr["action"]="claim_carrier";cr["revision"]=3;cr["carrier_id"]=hc.id;cr["current_fill_id"]=row.id;cr["epoch"]=1;cr["active"]=false;cr["label"]=labels[0]
         let receipt=try JSONDecoder().decode(PoolReceipt.self,from:JSONSerialization.data(withJSONObject:cr))
         XCTAssertTrue(receipt.readback(claimed,operation:claim,endpoint:ep))
         XCTAssertEqual(claimed.carriers.first?.active,false);XCTAssertEqual(BatchLabelPolicy.reserved(state:claimed,endpoint:ep).count,23)
         let pending=PendingPool(origin:ep.origin.absoluteString,serverID:"11111111-2222-4333-8444-555555555555",operation:claim,status:.uncertain,message:nil)
+        var matched=pending;matched.matchedReceipt=receipt
+        XCTAssertEqual(try JSONDecoder().decode(PendingPool.self,from:JSONEncoder().encode(matched)),matched)
+        XCTAssertTrue(try XCTUnwrap(matched.matchedReceipt).readback(claimed,operation:claim,endpoint:ep))
+        XCTAssertFalse(try XCTUnwrap(matched.matchedReceipt).readback(state,operation:claim,endpoint:ep))
         var disk=OfflineData();disk.poolEdits=[pending];let restored=try JSONDecoder().decode(OfflineData.self,from:JSONEncoder().encode(disk))
         XCTAssertEqual(restored.poolEdits?.first?.operation,claim);XCTAssertTrue(restored.replayable(origin:pending.origin,serverID:pending.serverID).isEmpty)
         XCTAssertEqual(NDEFPolicy.decide(access:.readWrite,evidence:.matchingURI,writeRequested:true,rewriteMatching:true),.rewriteMatching)
@@ -1353,5 +1373,68 @@ extension CoreTests {
         XCTAssertEqual(restored.edits.first?.status,.uncertain)
         var invalid=OfflineData();invalid.baselines[origin]=CachedMobileBaseline(inventory:base,fetchedAt:Date());invalid.snapshots[origin]=try offlineSnapshot(server:base.serverID)
         XCTAssertFalse(invalid.enqueue(origin:origin,row:row,proposed:MobileFields(location:"Regal Z",comment:"Anderer Wert",lotNumber:row.fields.lotNumber),requiresNoCarrier:true))
+    }
+}
+
+extension CoreTests {
+    func testExistingAttachmentChooserRejectsStaleSameURLCallback() throws {
+        let c=try XCTUnwrap(try pilotState(active:false).carriers.first)
+        let server="11111111-1111-4111-8111-111111111111"
+        let otherServer="22222222-2222-4222-8222-222222222222"
+        func match(_ sid:String?,_ current:Carrier?,epoch:Int,fill:Int)->Bool {
+            GuidedFinishPolicy.existingIdentityMatches(expectedServerID:server,expectedCarrierID:c.id,expectedEpoch:epoch,expectedFillID:fill,currentServerID:sid,currentCarrier:current)
+        }
+        XCTAssertTrue(match(server,c,epoch:c.epoch,fill:c.currentFillID))
+        XCTAssertFalse(match(otherServer,c,epoch:c.epoch,fill:c.currentFillID))
+        XCTAssertFalse(match(nil,c,epoch:c.epoch,fill:c.currentFillID))
+        XCTAssertFalse(match(server,c,epoch:c.epoch+1,fill:c.currentFillID))
+        XCTAssertFalse(match(server,c,epoch:c.epoch,fill:c.currentFillID+1))
+        XCTAssertFalse(match(server,nil,epoch:c.epoch,fill:c.currentFillID))
+        XCTAssertTrue(GuidedFinishPolicy.existingIdentityMatches(expectedServerID:nil,expectedCarrierID:nil,expectedEpoch:nil,expectedFillID:3,currentServerID:server,currentCarrier:nil))
+        XCTAssertFalse(GuidedFinishPolicy.existingIdentityMatches(expectedServerID:server,expectedCarrierID:nil,expectedEpoch:nil,expectedFillID:3,currentServerID:server,currentCarrier:nil))
+    }
+}
+
+extension CoreTests {
+    func testReadOnlyExistingLabelReprintDoesNotDependOnNFCWritePermission() throws {
+        let sid="11111111-2222-4333-8444-555555555555"
+        let stock=try JSONDecoder().decode([Spool].self,from:Data(#"[{"id":3,"filament":{"id":9,"name":"Fixture","material":"PLA"},"archived":false}]"#.utf8))
+        let active=try pilotState(active:true),inactive=try pilotState(active:false)
+        let a=try XCTUnwrap(ExactExistingLabelReprint.make(serverID:sid,spoolID:3,endpoint:endpoint,stock:stock,state:active))
+        let b=try XCTUnwrap(ExactExistingLabelReprint.make(serverID:sid,spoolID:3,endpoint:endpoint,stock:stock,state:inactive))
+        XCTAssertEqual(a.label,b.label);XCTAssertEqual(a.active,true);XCTAssertEqual(b.active,false);XCTAssertNotEqual(a,b)
+        XCTAssertNil(ExactExistingLabelReprint.make(serverID:sid,spoolID:3,endpoint:endpoint,stock:[],state:active))
+        XCTAssertNil(ExactExistingLabelReprint.make(serverID:sid,spoolID:3,endpoint:endpoint,stock:stock,state:try pilotState(active:true,protected:true)))
+        XCTAssertNil(ExactExistingLabelReprint.make(serverID:sid,spoolID:3,endpoint:endpoint,stock:stock,state:try pilotState()))
+    }
+}
+
+extension CoreTests {
+    func testOriginalBambuTypeMetadataHasSeparateCapabilityAndPhysicalConfirmation() throws {
+        let sid="11111111-2222-4333-8444-555555555555",identity=String(repeating:"a",count:64),token=String(repeating:"b",count:64)
+        var snapshot:[String:Any]=["schema":"mobile-carrier-kind-original-v1","server_id":sid,"spool_id":3,"row_identity":identity,"carrier_kind":"UNKNOWN","carrier_kind_source":NSNull(),"carrier_kind_revision":NSNull(),"editable":true,"original_classification":true,"original_snapshot_token":token,"physical_complete_spool_required":true,"carrier_kinds":["UNKNOWN","REUSABLE","DISPOSABLE"],"retirement_enabled":false,"ownership_changed":false]
+        func decode(_ value:[String:Any])throws->CarrierKindSnapshot{try JSONDecoder().decode(CarrierKindSnapshot.self,from:JSONSerialization.data(withJSONObject:value))}
+        let verified=try decode(snapshot)
+        XCTAssertTrue(verified.valid);XCTAssertTrue(verified.isOriginalScope)
+        XCTAssertNil(CarrierKindOperation.make(state:verified,kind:.reusable,confirmed:true))
+        XCTAssertNil(CarrierKindOperation.make(state:verified,kind:.reusable,confirmed:false,confirmedCompletePhysicalSpool:true))
+        let op=try XCTUnwrap(CarrierKindOperation.make(state:verified,kind:.reusable,confirmed:true,confirmedCompletePhysicalSpool:true))
+        XCTAssertTrue(op.isOriginalScope);XCTAssertEqual(try JSONDecoder().decode(CarrierKindOperation.self,from:JSONEncoder().encode(op)),op)
+        let request=try op.request(endpoint:endpoint)
+        XCTAssertTrue(try XCTUnwrap(request.url).path.hasSuffix("/carrier-kind-original"))
+        let body=try XCTUnwrap(JSONSerialization.jsonObject(with:XCTUnwrap(request.httpBody)) as? [String:Any])
+        XCTAssertEqual(body["original_snapshot_token"] as? String,token);XCTAssertEqual(body["confirmed_complete_physical_spool"] as? Bool,true)
+        XCTAssertEqual(Set(body.keys),Set(["operation_id","server_id","spool_id","row_identity","expected_carrier_kind","expected_kind_revision","carrier_kind","confirmed_carrier_kind","confirmed_physical_role","original_snapshot_token","confirmed_complete_physical_spool"]))
+        var receipt:[String:Any]=["schema":"mobile-carrier-kind-original-v1","status":"APPLIED","operation_id":op.operationID,"server_id":sid,"spool_id":3,"row_identity":identity,"carrier_kind":"REUSABLE","carrier_kind_source":"USER_CONFIRMED","carrier_kind_revision":op.operationID,"original_classification":true,"stock_changed":false,"ownership_changed":false,"retirement_enabled":false,"replayed":false]
+        func response(_ value:[String:Any])throws->CarrierKindReceipt{try JSONDecoder().decode(CarrierKindReceipt.self,from:JSONSerialization.data(withJSONObject:value))}
+        XCTAssertTrue(try response(receipt).matches(op))
+        receipt["original_classification"]=false;XCTAssertFalse(try response(receipt).matches(op))
+        snapshot["original_snapshot_token"]=NSNull();XCTAssertFalse(try decode(snapshot).valid)
+        snapshot["editable"]=false;snapshot["original_classification"]=false
+        let protected=try decode(snapshot);XCTAssertTrue(protected.valid)
+        XCTAssertNil(CarrierKindOperation.make(state:protected,kind:.reusable,confirmed:true,confirmedCompletePhysicalSpool:true))
+        snapshot["schema"]="mobile-carrier-kind-v1"
+        for key in ["original_classification","original_snapshot_token","physical_complete_spool_required","carrier_kinds"]{snapshot.removeValue(forKey:key)}
+        XCTAssertTrue(try decode(snapshot).valid);XCTAssertNil(CarrierKindOperation.make(state:try decode(snapshot),kind:.reusable,confirmed:true))
     }
 }
