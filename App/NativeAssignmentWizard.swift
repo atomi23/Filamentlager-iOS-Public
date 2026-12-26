@@ -35,6 +35,8 @@ private enum AssignmentStage {
     @State private var savedRole:SavedRoleContinuation?
     @State private var continuationChecking=false
     @State private var continuationNote=""
+    @State private var initialAttachedProof:InitialAttachedQRProof?
+    @Environment(\.scenePhase) private var phase
     var body:some View {
         stageContent.onAppear {
             guard !started else{return};started=true
@@ -44,7 +46,9 @@ private enum AssignmentStage {
             else if let id=input.preferredSpoolID{routeToSpool(id)}
             else if let intake=input.intake{stage = .intake(intake)}
             else if input.intent == .newRoll{stage = .intake(IntakeWizardInput(origin:input.origin))}
-        }
+        }.onChange(of:phase){phase in if phase == .background{initialAttachedProof=nil}}
+        .onChange(of:model.origin){_ in initialAttachedProof=nil}
+        .onChange(of:model.verifiedServerID){sid in if let sid,let capture=initialAttachedProof,capture.serverID != sid{initialAttachedProof=nil}}
     }
     private var labelServerChanged:Bool {
         guard let expected=input.labelServerID ?? savedRole?.serverID ?? guidedServerID,let actual=model.verifiedServerID else{return false}
@@ -85,7 +89,7 @@ private enum AssignmentStage {
                 // Replaces the content of this one sheet rather than presenting another assignment sheet.
                 NativePoolClaim(model:model,nfc:nfc,input:proof,onContinueCarrier:{value in routeCommittedClaim(value)},onExistingBound:{value in stage = .preprintedAlias(value)},onStored:optionalStockCallback(proof))
             case .setup(let carrier):
-                GuidedCarrierFinish(model:model,nfc:nfc,input:carrier,onPlacement:{id in
+                GuidedCarrierFinish(model:model,nfc:nfc,input:carrier,initialAttachedProof:$initialAttachedProof,onPlacement:{id in
                     if let pin=savedRole,pin.spoolID==id{
                         var finished=pin
                         if let setup=pin.claimedSetup,Self.claimMatches(pin,model:model),model.freshPhysical,
@@ -113,7 +117,7 @@ private enum AssignmentStage {
             case .pack(let id):
                 NativePackSetup(model:model,input:PackSetupInput(origin:input.origin,spoolID:id),onComplete:{stage = .location(id)})
             case .label(let id):
-                IntakeLabelPage(model:model,nfc:nfc,origin:input.origin,spoolID:id,onPool:{stage = .claim($0)},onSkip:{skipLabelToLocation(id)},onExisting:{other in if other==id || savedRole==nil{routeToSpool(other)}},onBack:{nfc.cancel();returnToRole(id)},preserveRole:savedRole?.spoolID==id,expectedServer:input.labelServerID ?? savedRole?.serverID ?? guidedServerID,expectedRow:savedRole?.rowIdentity)
+                IntakeLabelPage(model:model,nfc:nfc,origin:input.origin,spoolID:id,onPool:{stage = .claim($0)},onSkip:{skipLabelToLocation(id)},onExisting:{other in if other==id || savedRole==nil{routeToSpool(other)}},onBack:{nfc.cancel();returnToRole(id)},preserveRole:savedRole?.spoolID==id,expectedServer:input.labelServerID ?? savedRole?.serverID ?? guidedServerID,expectedRow:savedRole?.rowIdentity,allowAttachedCapture:savedRole?.verifiedShelf != nil,onAttachedProof:{initialAttachedProof=$0})
             }
         }
     }
@@ -130,6 +134,7 @@ private enum AssignmentStage {
     }
 
     private func returnToRole(_ id:Int){
+        initialAttachedProof=nil
         if let pin=savedRole,pin.spoolID==id{stage = .guidedRole(GuidedRoleInput(origin:pin.origin,serverID:pin.serverID,rowIdentity:pin.rowIdentity,spoolID:id))}
         else{stage = .scan}
     }
@@ -202,7 +207,7 @@ private enum AssignmentStage {
            model.carriers?.carriers.contains(where:{$0.currentFillID==pin.spoolID && !$0.active})==true {
             stage = .setup(value);return
         }
-        stage = .stockShelf(pin)
+        initialAttachedProof=nil;stage = .stockShelf(pin)
     }
     fileprivate static func claimMatches(_ pin:SavedRoleContinuation,model:Lager)->Bool {
         guard let setup=pin.claimedSetup else{return true}
@@ -952,6 +957,10 @@ private struct IntakeLabelPage:View {
     var preserveRole=false
     var expectedServer:String?=nil
     var expectedRow:String?=nil
+    var allowAttachedCapture=false
+    var onAttachedProof:((InitialAttachedQRProof?)->Void)?=nil
+    @State private var attachedSurface:AttachedQRSurface?
+    @State private var attachedCaptureTime:TimeInterval?
     @Environment(\.scenePhase) private var phase
     @State private var request:UUID?
     @State private var retained:DeferredLabelScan?
@@ -978,7 +987,12 @@ private struct IntakeLabelPage:View {
                 if let spool=model.stock.first(where:{$0.id==spoolID}){Text(spool.hl+" · "+spool.title).font(.headline)}
                 Text("Scanne den vorhandenen oder freien QR, um seine ID dieser Rolle zuzuordnen. Ein passender Aufkleber bleibt erhalten. Danach bestätigst du, wo der Sticker klebt, und prüfst den tatsächlich aufgeklebten QR. NFC ist freiwillig.")
                 if hasRolePendingClaim{Text("Zuordnung noch offen. Denselben aufgeklebten QR scannen, um genau den bisherigen Vorgang wieder zu prüfen.").foregroundStyle(.orange)}
-                Button("Vorhandenen QR-Code scannen"){guard !checking else{return};retained=nil;lastScanned=nil;pending=nil;camera=true}.buttonStyle(.borderedProminent).controlSize(.large).disabled(checking || origin != model.origin)
+                if allowAttachedCapture && !hasRolePendingClaim {
+                    Text("Klebe zuerst einen freien QR auf genau diese Rolle und wähle, wo er bereits klebt. Erst dann scannen.").font(.headline)
+                    Button("Auf Folie geklebt – QR scannen"){startCamera(.foil)}.buttonStyle(.borderedProminent).disabled(checking || origin != model.origin)
+                    Button("Direkt auf Rolle geklebt – QR scannen"){startCamera(.direct)}.buttonStyle(.borderedProminent).disabled(checking || origin != model.origin)
+                }
+                Button("Vorhandenen QR-Code scannen"){startCamera(nil)}.buttonStyle(.bordered).controlSize(.large).disabled(checking || origin != model.origin)
                 TextField("HC-Code eingeben",text:$manualHC).textInputAutocapitalization(.characters).autocorrectionDisabled().textFieldStyle(.roundedBorder)
                 Button("Eingegebenen HC-Code prüfen"){resolveManual(manualHC)}.buttonStyle(.bordered).disabled(checking || model.busy || manualHC.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
                 Text("Nur einen bereits vorgedruckten freien HC-Code eingeben. Kein neuer Code; der QR auf der Folie wird danach mit der Kamera geprüft.").font(.caption)
@@ -1010,13 +1024,17 @@ private struct IntakeLabelPage:View {
                 if !note.isEmpty{Text(note).font(.caption)}
                 Spacer()
             }.padding(20)}.formKeyboard().navigationTitle("Rolle erfassen").navigationBarTitleDisplayMode(.inline).toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){activePage=false;nfc.cancel();dismiss()}}}
-        }.sheet(isPresented:$camera,onDismiss:{if let raw=pending{pending=nil;resolve(raw)}}){CodeScanner{raw in pending=raw;camera=false}}
+        }.sheet(isPresented:$camera,onDismiss:{if let raw=pending{pending=nil;resolve(raw)}}){CodeScanner{raw in pending=raw;attachedCaptureTime=ProcessInfo.processInfo.systemUptime;camera=false}}
         .task{if model.verifiedServerID==nil && !model.busy{await model.userRefresh()}}
         .onChange(of:phase){newPhase in
-            if newPhase == .background{request=nil;checking=false;pending=nil;camera=false;retained=nil;lastScanned=nil;nfc.cancel()}
+            if newPhase == .background{request=nil;checking=false;pending=nil;camera=false;retained=nil;lastScanned=nil;attachedSurface=nil;attachedCaptureTime=nil;onAttachedProof?(nil);nfc.cancel()}
         }
         .onDisappear{request=nil;checking=false;nfc.cancel()}
         .interactiveDismissDisabled(checking)
+    }
+    private func startCamera(_ surface:AttachedQRSurface?){
+        guard !checking,phase == .active else{return}
+        onAttachedProof?(nil);attachedSurface=surface;attachedCaptureTime=nil;retained=nil;lastScanned=nil;pending=nil;camera=true
     }
     private func openConflictingRole(_ proof:ExistingBoundLabel){
         guard !preserveRole,activePage,!checking,!model.busy,!hasRolePendingClaim,model.onlinePoolEdits.isEmpty,
@@ -1032,6 +1050,7 @@ private struct IntakeLabelPage:View {
         }
     }
     private func resolveManual(_ typed:String){
+        attachedSurface=nil;attachedCaptureTime=nil;onAttachedProof?(nil)
         guard activePage,!checking,!model.busy,origin==model.origin,let sid=model.verifiedServerID,let ep=model.endpoint,let originalRow=model.mobileRow(spoolID) else{return}
         conflictingLabel=nil;conflictingServerID=nil;lastScanned=nil;checking=true;note=""
         Task{
@@ -1109,6 +1128,10 @@ private struct IntakeLabelPage:View {
             guard state.poolAvailable else{note="Neue Etikettzuordnung nicht freigegeben. Vorhandene Rolle behalten.";return}
             guard model.eligiblePoolSpool(spoolID),let row=state.labelPool?.first(where:{$0.id==ref && $0.state=="reserved"}),row.exactURL(ep)==canonical else{
                 note="Rolle oder QR derzeit nicht freigegeben. Keine Zuordnung gesendet; denselben QR prüfen.";return
+            }
+            if allowAttachedCapture,let surface=attachedSurface,let capturedAt=attachedCaptureTime,scan.epoch==nil,scan.fill==nil,
+               ProcessInfo.processInfo.systemUptime>=capturedAt,ProcessInfo.processInfo.systemUptime-capturedAt<=90 {
+                onAttachedProof?(InitialAttachedQRProof(origin:origin,serverID:sid,rowIdentity:scan.rowIdentity,carrierID:ref,spoolID:spoolID,url:canonical,surface:surface,capturedAt:capturedAt))
             }
             activePage=false;onPool(PoolClaimInput(origin:origin,hc:ref,scannedURL:canonical,preferredSpoolID:spoolID,expectedServerID:model.verifiedServerID))
         }

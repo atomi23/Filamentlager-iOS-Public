@@ -1968,3 +1968,24 @@ extension CoreTests {
         }
     }
 }
+
+
+extension CoreTests {
+    func testB29InitialAttachedQRProofOnlySameFreshClaimedRoleAndSurface() {
+        let origin="https://filament.example.lan",sid="11111111-2222-4333-8444-555555555555",row=String(repeating:"a",count:64),hc="HC-1234567890ABCDEF"
+        let u=URL(string:origin+"/hc/"+hc)!
+        let capture=InitialAttachedQRProof(origin:origin,serverID:sid,rowIdentity:row,carrierID:hc,spoolID:701,url:u,surface:.foil,capturedAt:100)
+        func valid(_ bound:ExistingBoundLabel?,_ surface:AttachedQRSurface = .foil,_ now:TimeInterval=120,_ currentOrigin:String?=nil,_ server:String?=nil,_ currentRow:String?=nil,_ fresh:Bool=true,_ foreground:Bool=true,_ pending:Bool=false)->Bool {
+            capture.matches(origin:currentOrigin ?? origin,serverID:server ?? sid,rowIdentity:currentRow ?? row,bound:bound,surface:surface,now:now,fresh:fresh,foreground:foreground,pending:pending)
+        }
+        func binding(_ fill:Int=701,_ epoch:Int=1,_ active:Bool=false,_ code:String?=nil,_ url:String?=nil)->ExistingBoundLabel{
+            ExistingBoundLabel(carrierID:code ?? hc,spoolID:fill,epoch:epoch,active:active,canonicalURL:url ?? u.absoluteString)
+        }
+        XCTAssertTrue(valid(binding()));XCTAssertTrue(valid(binding(),.foil,190))
+        XCTAssertFalse(valid(nil));XCTAssertFalse(valid(binding(702)));XCTAssertFalse(valid(binding(701,2)));XCTAssertFalse(valid(binding(701,1,true)))
+        XCTAssertFalse(valid(binding(701,1,false,"HC-ABCDEF0123456789")));XCTAssertFalse(valid(binding(701,1,false,nil,origin+"/other")))
+        XCTAssertFalse(valid(binding(),.direct));XCTAssertFalse(valid(binding(),.foil,190.01));XCTAssertFalse(valid(binding(),.foil,99))
+        XCTAssertFalse(valid(binding(),.foil,120,"https://other.example.lan"));XCTAssertFalse(valid(binding(),.foil,120,nil,"another-server"));XCTAssertFalse(valid(binding(),.foil,120,nil,nil,String(repeating:"b",count:64)))
+        XCTAssertFalse(valid(binding(),.foil,120,nil,nil,nil,false));XCTAssertFalse(valid(binding(),.foil,120,nil,nil,nil,true,false));XCTAssertFalse(valid(binding(),.foil,120,nil,nil,nil,true,true,true))
+    }
+}

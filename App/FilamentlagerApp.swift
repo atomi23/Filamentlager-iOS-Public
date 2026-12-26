@@ -872,10 +872,14 @@ enum BambuPlacementSaveResult:Equatable { case confirmed,pending,rejected }
         guard !legacyAliasBlocked(carrier.currentFillID),storageReady,verifiedServerID != nil,!busy,!dataMutationBusy,!mutationBusy,onlineCarrierEdits.isEmpty,onlineProductEdits.isEmpty,onlineRefillEdits.isEmpty,onlinePoolEdits.isEmpty,onlineBambuManualEdits.isEmpty,let state=carriers,let ep=endpoint,pilotURL(carrier) != nil else{return false}
         return CarrierOperation.makeMarkPackaging(state:state,carrier:carrier,endpoint:ep,confirmed:true) != nil
     }
-    func markPackaging(_ carrier:Carrier,confirmed:Bool) async {
-        guard confirmed,canMarkPackaging(carrier),let sid=verifiedServerID,let state=carriers,let ep=endpoint,let op=CarrierOperation.makeMarkPackaging(state:state,carrier:carrier,endpoint:ep,confirmed:true) else{mutationStatus="Verpackungsstatus nicht sicher freigegeben.";return}
+    @discardableResult func markPackaging(_ carrier:Carrier,confirmed:Bool) async -> String? {
+        guard confirmed,canMarkPackaging(carrier),let sid=verifiedServerID,let state=carriers,let ep=endpoint,let op=CarrierOperation.makeMarkPackaging(state:state,carrier:carrier,endpoint:ep,confirmed:true) else{mutationStatus="Verpackungsstatus nicht sicher freigegeben.";return nil}
         let job=PendingCarrierEdit(origin:origin,serverID:sid,operation:op,status:.uncertain,message:"Antwort ausstehend")
-        var data=offline;data.carrierEdits=(data.carrierEdits ?? [])+[job];guard persist(data) else{return};await submitCarrier(job)
+        var data=offline;data.carrierEdits=(data.carrierEdits ?? [])+[job];guard persist(data) else{return nil};await submitCarrier(job)
+        guard verifiedServerID==sid,freshPhysical,onlineCarrierEdits.isEmpty,
+              let current=carriers?.carriers.first(where:{$0.currentFillID==carrier.currentFillID && $0.id==carrier.id && $0.epoch==carrier.epoch}),
+              current.isPackagingFoil,current.packagingFoil?.operationID==job.id else{return nil}
+        return job.id
     }
     func activatePackaged(_ carrier:Carrier,qr:URL?,nfc:URL?,confirmed:Bool) async {
         guard !legacyAliasBlocked(carrier.currentFillID),let sid=verifiedServerID,storageReady,!busy,!dataMutationBusy,!mutationBusy,onlineCarrierEdits.isEmpty,onlineProductEdits.isEmpty,onlineRefillEdits.isEmpty,onlinePoolEdits.isEmpty,onlineBambuManualEdits.isEmpty,pilotURL(carrier) != nil,let state=carriers,let ep=endpoint,let op=CarrierOperation.makeActivatePackaged(state:state,carrier:carrier,endpoint:ep,qr:qr,nfc:nfc,confirmed:confirmed) else{mutationStatus="Dauerhafte Anbringung und QR-/NFC-Readback nicht eindeutig.";return}

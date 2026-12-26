@@ -54,6 +54,21 @@ public enum GuidedRolePolicy {
         return .held
     }
 }
+/// Volatile evidence from a camera scan only after explicit physical placement.
+public enum AttachedQRSurface:Equatable {case foil,direct}
+public struct InitialAttachedQRProof:Equatable {
+    public let origin:String,serverID:String,rowIdentity:String,carrierID:String
+    public let spoolID:Int,url:URL,surface:AttachedQRSurface,capturedAt:TimeInterval
+    public init(origin:String,serverID:String,rowIdentity:String,carrierID:String,spoolID:Int,url:URL,surface:AttachedQRSurface,capturedAt:TimeInterval){
+        self.origin=origin;self.serverID=serverID;self.rowIdentity=rowIdentity;self.carrierID=carrierID;self.spoolID=spoolID;self.url=url;self.surface=surface;self.capturedAt=capturedAt
+    }
+    public func matches(origin:String,serverID:String?,rowIdentity:String?,bound:ExistingBoundLabel?,surface:AttachedQRSurface,now:TimeInterval,fresh:Bool,foreground:Bool,pending:Bool)->Bool {
+        guard fresh,foreground,!pending,now.isFinite,capturedAt.isFinite,now>=capturedAt,now-capturedAt<=90,
+              self.origin==origin,self.serverID==serverID,self.rowIdentity==rowIdentity,self.surface==surface,
+              let bound,bound.carrierID==carrierID,bound.spoolID==spoolID,bound.epoch==1,!bound.active,bound.canonicalURL==url.absoluteString else{return false}
+        return true
+    }
+}
 /// Post-storage presentation only; never authorizes a carrier, tag, or location mutation.
 public enum GuidedShelfLabelDecision:Equatable {
     case qr,attachment,foil,active,refill,finish,hold

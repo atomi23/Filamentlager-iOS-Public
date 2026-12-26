@@ -1,11 +1,14 @@
 import SwiftUI
 import Combine
+import UIKit
 
 @MainActor struct GuidedCarrierFinish:View {
     enum Page:Equatable {case identity, printLabel, attach, write, read, nfcVerify, packagingDone, activate}
     @ObservedObject var model:Lager
     @ObservedObject var nfc:NFCController
     let input:CarrierSetupInput
+    var initialAttachedProof:Binding<InitialAttachedQRProof?>?=nil
+    @State private var reusedProofDeadline:TimeInterval?
     let onPlacement:(Int)->Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
@@ -120,17 +123,18 @@ import Combine
                 if !message.isEmpty{Text(message).font(.caption).foregroundStyle(.orange).fixedSize(horizontal:false,vertical:true)}
             }.padding(20)}.navigationTitle("Rolle etikettieren").navigationBarTitleDisplayMode(.inline)
                 .toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){nfc.cancel();dismiss()}.disabled(working)}}
-        }.onAppear{bindCurrent()}
+        }.onAppear{bindCurrent();consumeInitialAttachedProof(.direct)}
         .onChange(of:model.verifiedServerID){_ in bindCurrent()}
         .onChange(of:carrier?.id){_ in bindCurrent()}
         .task(id:autoRecoveryKey){await autoRecoverReadback()}
         .onChange(of:scenePhase){phase in
-            if phase == .background{autoRecoveryAttempted=nil;nfc.cancel();awaitingWrite=false;pendingVerifiedWrite=nil;awaitingRead=false;pendingReadRaw=nil;readPin=nil;expected=nil;proof=nil;qrProof=nil;nfcProof=nil;attached=false;temporaryMode=false;page = .attach}
-            else if phase == .active{resumePackagingReadback();advanceVerifiedWriteIfReady();advanceAttachmentReadIfReady()}
+            if phase == .background{initialAttachedProof?.wrappedValue=nil;reusedProofDeadline=nil;autoRecoveryAttempted=nil;nfc.cancel();awaitingWrite=false;pendingVerifiedWrite=nil;awaitingRead=false;pendingReadRaw=nil;readPin=nil;expected=nil;proof=nil;qrProof=nil;nfcProof=nil;attached=false;temporaryMode=false;page = .attach}
+            else if phase == .active{resumePackagingReadback();advanceVerifiedWriteIfReady();advanceAttachmentReadIfReady();consumeInitialAttachedProof(.direct)}
         }
         .onChange(of:existingIdentityMatches){matches in if matches{resumePackagingReadback();advanceVerifiedWriteIfReady()}}
         .onChange(of:definiteIdentityMismatch){changed in
             guard changed else{return}
+            initialAttachedProof?.wrappedValue=nil;reusedProofDeadline=nil
             nfc.cancel();awaitingWrite=false;pendingVerifiedWrite=nil;awaitingRead=false;pendingReadRaw=nil;readPin=nil;camera=false;cameraResult=nil;expected=nil
             proof=nil;qrProof=nil;nfcProof=nil;attached=false;temporaryMode=false;autoResumeMark=nil;page = .attach
         }
@@ -141,7 +145,7 @@ import Combine
         .onChange(of:model.dataMutationBusy){_ in resumePackagingReadback()}
         .onChange(of:model.busy){_ in resumePackagingReadback()}
         .onChange(of:working){_ in resumePackagingReadback()}
-        .onChange(of:url){_ in advanceVerifiedWriteIfReady();advanceAttachmentReadIfReady()}
+        .onChange(of:url){_ in advanceVerifiedWriteIfReady();advanceAttachmentReadIfReady();consumeInitialAttachedProof(.direct)}
         .onReceive(nfc.$verifiedWriteURL.compactMap{$0}.receive(on:DispatchQueue.main)){value in
             guard awaitingWrite,allowedTagRead,value==expected else{return}
             pendingVerifiedWrite=value;advanceVerifiedWriteIfReady()
@@ -155,7 +159,7 @@ import Combine
             if let c=carrier,let identity=FoilReplacementPolicy.identity(c){NativeBatchLabels(model:model,replacementMode:true,replacementSeed:identity)}
         }
         .interactiveDismissDisabled(working)
-        .onDisappear{nfc.cancel()}
+        .onDisappear{initialAttachedProof?.wrappedValue=nil;if reusedProofDeadline != nil{proof=nil;qrProof=nil;nfcProof=nil};reusedProofDeadline=nil;nfc.cancel()}
     }
     @ViewBuilder private var question:some View {
         switch page {
@@ -168,6 +172,12 @@ import Combine
             if let u=url{NativeQRLabel(url:u)}
             big("Weiter: Etikett anbringen"){page = .attach}
         case .attach:
+            if validInitialAttachedProof(.foil),!packaged,let c=carrier {
+                Text("QR auf Verpackungsfolie bereits gescannt").font(.title2.bold())
+                Text("Bestätige die Folie für genau diese Rolle. NFC bleibt deaktiviert.")
+                big("Folie bestätigen"){guard validInitialAttachedProof(.foil) else{initialAttachedProof?.wrappedValue=nil;return};mark(c)}.disabled(working || !model.canMarkPackaging(c))
+                Button("Aufkleberposition erneut prüfen"){initialAttachedProof?.wrappedValue=nil}.buttonStyle(.bordered)
+            }else{
             Text("Wo klebt der QR-Sticker?").font(.largeTitle.bold())
             Text("Dauerhaft auf die echte Rolle kleben. Auf Verpackungsfolie bleibt dieselbe HC-ID inaktiv; vorerst nur der QR-Code. Beschädigten alten Sticker entfernen.")
             if packaged{
@@ -177,11 +187,12 @@ import Combine
                 Text("Diese Rolle ist automatisch im separaten Ersatzetiketten-Bogen vorgemerkt. Ein Ausdruck allein aktiviert nichts.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
             }
             if let c=carrier {
-                big(packaged ? "Noch auf Folie – Etikett prüfen":"Auf der Verpackungsfolie (noch eingeschweißt)"){if packaged{startTemporary()}else{mark(c)}}.disabled(url==nil || working || (!packaged && !model.canMarkPackaging(c)))
+                big(packaged ? "Noch auf Folie – Etikett prüfen":"Auf der Verpackungsfolie (noch eingeschweißt)"){initialAttachedProof?.wrappedValue=nil;if packaged{startTemporary()}else{mark(c)}}.disabled(url==nil || working || (!packaged && !model.canMarkPackaging(c)))
                 if !packaged,model.carriers?.carrierAttachmentPolicy?.valid != true{Text("Server unterstützt Verpackungsstatus noch nicht. Träger bleibt inaktiv.").font(.caption)}
             }
-            big(packaged ? "Ausgepackt – dauerhaft angebracht":"Direkt auf der Rolle (dauerhaft)"){attached=true;temporaryMode=false;proof=nil;qrProof=nil;nfcProof=nil;page = .read}.disabled(url==nil || working)
+            big(packaged ? "Ausgepackt – dauerhaft angebracht":"Direkt auf der Rolle (dauerhaft)"){initialAttachedProof?.wrappedValue=nil;reusedProofDeadline=nil;attached=true;temporaryMode=false;proof=nil;qrProof=nil;nfcProof=nil;page = .read}.disabled(url==nil || working)
             Button("QR derselben ID nachdrucken / anzeigen"){page = .printLabel}.buttonStyle(.bordered).disabled(url==nil)
+            }
         case .write:
             if temporaryMode{
                 Text("Verpackungsfolie: nur QR-Code").font(.largeTitle.bold())
@@ -231,6 +242,29 @@ import Combine
         Task{await model.issueCarrier(spoolID:input.spoolID,confirmed:true);working=false
             if carrier != nil,model.onlineCarrierEdits.isEmpty,model.verifiedServerID != nil{bindCurrent();page = .printLabel}else{message=model.mutationStatus}}
     }
+    private func validInitialAttachedProof(_ surface:AttachedQRSurface)->Bool {
+        guard let proof=initialAttachedProof?.wrappedValue,scenePhase == .active,existingIdentityMatches,
+              let c=carrier,c.id==pin.expectedCarrierID,c.epoch==pin.expectedEpoch,!c.active,!model.aliasRequiresV2(input.spoolID),
+              let ep=model.endpoint,let state=model.carriers,let current=url,current==proof.url,
+              let bound=PlacementPolicy.exactBoundLabel(raw:proof.url.absoluteString,endpoint:ep,stock:model.stock,state:state) else{return false}
+        return proof.matches(origin:model.origin,serverID:model.verifiedServerID,rowIdentity:model.mobileRow(input.spoolID)?.rowIdentity,
+                             bound:bound,surface:surface,now:ProcessInfo.processInfo.systemUptime,fresh:model.freshPhysical,foreground:scenePhase == .active,pending:hasOwnPending || model.hasShelfPendingWork(spoolID:input.spoolID))
+    }
+    private func consumeInitialAttachedProof(_ surface:AttachedQRSurface){
+        guard validInitialAttachedProof(surface),let capture=initialAttachedProof?.wrappedValue,let e=url,
+              (surface == .foil ? packaged:(!packaged && (page == .attach || page == .identity))) else{return}
+        // Clear the shared evidence before the single local acceptance; it is never persisted or replayed.
+        initialAttachedProof?.wrappedValue=nil
+        if surface == .direct{attached=true;temporaryMode=false;proof=nil;qrProof=nil;nfcProof=nil}
+        accept(capture.url.absoluteString,e,cameraEvidence:true)
+        if surface == .direct && qrProof==e{reusedProofDeadline=capture.capturedAt+90}
+    }
+    private func expireReusedProof()->Bool {
+        guard let deadline=reusedProofDeadline,ProcessInfo.processInfo.systemUptime>=deadline else{return false}
+        reusedProofDeadline=nil;nfc.cancel();proof=nil;qrProof=nil;nfcProof=nil;page = .read
+        message="Der vorherige QR-Beleg ist abgelaufen. Bitte denselben aufgeklebten QR erneut scannen."
+        return true
+    }
     private func startTemporary(){
         guard existingIdentityMatches,packaged,carrier?.active==false,!hasOwnPending,url != nil else{return}
         nfc.cancel();awaitingWrite=false;pendingVerifiedWrite=nil;awaitingRead=false;pendingReadRaw=nil;readPin=nil;expected=nil;autoResumeMark=nil
@@ -241,6 +275,7 @@ import Combine
         return current.id==c.id && current.epoch==c.epoch && current.currentFillID==c.currentFillID && current.currentFillID==input.spoolID && !current.active
     }
     private func holdStaleAttachment(){
+        initialAttachedProof?.wrappedValue=nil;reusedProofDeadline=nil
         working=false;nfc.cancel();awaitingWrite=false;pendingVerifiedWrite=nil;awaitingRead=false;pendingReadRaw=nil;readPin=nil;camera=false;cameraResult=nil;expected=nil
         proof=nil;qrProof=nil;nfcProof=nil;attached=false;temporaryMode=false;page = .attach
         message="Rolle oder Verpackungszustand hat sich geändert. Bitte erneut prüfen. Nichts gesendet."
@@ -250,10 +285,14 @@ import Combine
         working=true;progressText="Verpackungsfolie wird zentral bestätigt …";message=""
         Task{
             guard scenePhase == .active,sameCurrentCarrier(c,serverID:sid),model.canMarkPackaging(c) else{holdStaleAttachment();return}
-            await model.markPackaging(c,confirmed:true);working=false
+            let exactMarkID=await model.markPackaging(c,confirmed:true);working=false
             if existingIdentityMatches,input.origin==model.origin,model.verifiedServerID==sid,let current=carrier,current.id==c.id,
                current.currentFillID==input.spoolID,current.epoch==c.epoch,current.isPackagingFoil,!current.active,
-               model.onlineCarrierEdits.isEmpty{startTemporary()}else{message=model.mutationStatus}
+               model.onlineCarrierEdits.isEmpty{
+                startTemporary()
+                if let exactMarkID,current.packagingFoil?.operationID==exactMarkID{consumeInitialAttachedProof(.foil)}
+                else{initialAttachedProof?.wrappedValue=nil}
+            }else{initialAttachedProof?.wrappedValue=nil;message=model.mutationStatus}
         }
     }
     private func advanceVerifiedWriteIfReady(){
@@ -263,9 +302,23 @@ import Combine
         pendingVerifiedWrite=nil;awaitingWrite=false;proof=nil;if qrProof==value{page = .nfcVerify}else{page = .read}
         message="NFC mit derselben HC-ID verifiziert. Jetzt auf der Rolle erneut prüfen."
     }
-    private func startWrite(_ rewrite:Bool){guard scenePhase == .active,existingIdentityMatches,allowedTagRead,let e=url,let c=carrier,let sid=model.verifiedServerID else{return};nfc.cancel();pendingVerifiedWrite=nil;writeServerID=sid;writeCarrierID=c.id;writeEpoch=c.epoch;expected=e;proof=nil;if qrProof != e{qrProof=nil};nfcProof=nil;awaitingRead=false;pendingReadRaw=nil;readPin=nil;awaitingWrite=true;nfc.write(e,rewriteOwnMatching:rewrite)}
+    private func startWrite(_ rewrite:Bool){
+        guard !expireReusedProof(),reusedProofDeadline==nil || model.freshPhysical,scenePhase == .active,existingIdentityMatches,allowedTagRead,let e=url,let c=carrier,let sid=model.verifiedServerID else{return}
+        nfc.cancel();pendingVerifiedWrite=nil;writeServerID=sid;writeCarrierID=c.id;writeEpoch=c.epoch;expected=e;proof=nil;if qrProof != e{qrProof=nil};nfcProof=nil;awaitingRead=false;pendingReadRaw=nil;readPin=nil;awaitingWrite=true
+        if let deadline=reusedProofDeadline,let row=pin.expectedRowIdentity {
+            let host=input.origin,fill=input.spoolID,id=c.id,epoch=c.epoch
+            nfc.writeGuarded(e,rewriteOwnMatching:rewrite){[weak model] in
+                guard let model,UIApplication.shared.applicationState != .background,ProcessInfo.processInfo.systemUptime<deadline,
+                      model.origin==host,model.verifiedServerID==sid,model.freshPhysical,model.mobileRow(fill)?.rowIdentity==row,
+                      !model.hasShelfPendingWork(spoolID:fill),let holders=model.carriers?.carriers.filter({$0.currentFillID==fill}),holders.count==1,
+                      let current=holders.first,current.id==id,current.epoch==epoch,!current.active,!current.isPackagingFoil,model.pilotURL(current)==e else{return false}
+                return true
+            }
+        }else{nfc.write(e,rewriteOwnMatching:rewrite)}
+    }
     private func queueAttachmentRead(_ raw:String,_ e:URL,cameraEvidence:Bool){
         guard scenePhase != .background,readPin==pin,pin.expectedCarrierID != nil,raw==e.absoluteString else{pendingReadRaw=nil;proof=nil;message="Nicht die erwartete HC-ID. Bitte denselben Sticker prüfen.";return}
+        if cameraEvidence{reusedProofDeadline=nil}
         pendingReadRaw=raw;pendingReadCamera=cameraEvidence;advanceAttachmentReadIfReady()
     }
     private func advanceAttachmentReadIfReady(){
@@ -288,10 +341,11 @@ import Combine
         }
     }
     private func activate(){
-        guard scenePhase == .active,existingIdentityMatches,!working,attached,!temporaryMode,let sid=model.verifiedServerID,let c=carrier,let scanned=proof,scanned==url,model.carriers?.poolActivationPermitted==true else{return}
+        guard !expireReusedProof(),scenePhase == .active,existingIdentityMatches,!working,attached,!temporaryMode,let sid=model.verifiedServerID,let c=carrier,let scanned=proof,scanned==url,model.carriers?.poolActivationPermitted==true else{return}
         let wasPackaged=packaged,capturedQR=qrProof,capturedNFC=nfcProof
         working=true
         Task{
+            guard !expireReusedProof(),reusedProofDeadline==nil || model.freshPhysical else{working=false;return}
             guard scenePhase == .active,sameCurrentCarrier(c,serverID:sid),attached,!temporaryMode,proof==scanned,url==scanned,packaged==wasPackaged,
                   qrProof==capturedQR,nfcProof==capturedNFC,(!wasPackaged || capturedQR==scanned),model.carriers?.poolActivationPermitted==true else{holdStaleAttachment();return}
             if wasPackaged{await model.activatePackaged(c,qr:capturedQR,nfc:capturedNFC,confirmed:true)}

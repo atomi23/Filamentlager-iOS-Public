@@ -255,3 +255,5 @@ subprocess.run([sys.executable,str(ROOT/"scripts/validate_spool_appearance.py")]
 assert "initialShelf && stockPin==nil" in assignment
 
 subprocess.run([sys.executable,str(ROOT/"scripts/validate_guided_qr_decision.py")],check=True)
+
+subprocess.run([sys.executable,str(ROOT/"scripts/validate_one_attached_qr.py")],check=True)

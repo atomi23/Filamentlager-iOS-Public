@@ -48,7 +48,7 @@ class PhysicalRoleIntent(unittest.TestCase):
   self.assertIn("result.draftID==expected",pool)
   self.assertIn("bound?.currentFillID==id{selectedRowIdentity=persistentPin.rowIdentity;chosenID=id;continueExactClaim",pool)
   finish=read("App/GuidedCarrierFinish.swift")
-  self.assertIn("if phase == .background{autoRecoveryAttempted=nil;nfc.cancel()",finish)
+  self.assertIn("if phase == .background{initialAttachedProof?.wrappedValue=nil;reusedProofDeadline=nil;autoRecoveryAttempted=nil;nfc.cancel()",finish)
   self.assertNotIn("if phase != .active{autoRecoveryAttempted=nil;nfc.cancel()",finish)
   self.assertIn("guard scenePhase == .active,sameCurrentCarrier",finish)
  def test_known_used_is_versioned_and_native_readback_is_exact(self):
