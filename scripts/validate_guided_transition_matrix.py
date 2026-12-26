@@ -14,11 +14,11 @@ class TransitionMatrix(unittest.TestCase):
   self.assertNotIn("Regal / Lagerort bearbeiten",N)
   self.assertIn("onVerified:{id in routeNewRoll(id)}",A)
   self.assertIn("QR-Etikett zuordnen",S)
-  self.assertIn("stage = .setup(value)",A)
+  self.assertIn("onContinueCarrier:{value in routeCommittedClaim(value)}",A)
   self.assertIn("onPlacement:{id in stage = .location(id)}",A)
  def test_foil_active_protected_and_conflict(self):
   self.assertIn("if carrier.active {stage = .location(id)}",A)
-  self.assertIn("Noch eingeschweißt",G)
+  self.assertIn("Auf der Verpackungsfolie",G)
   self.assertIn("case .packagingDone:",G)
   self.assertIn("Weiter zum Lagerort",G)
   self.assertIn("protectedOriginal",S)

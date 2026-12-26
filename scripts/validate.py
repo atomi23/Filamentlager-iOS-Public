@@ -37,7 +37,7 @@ check((width,height,depth,color_type)==(1024,1024,8,2),"app icon RGB opaque 1024
 pbx=(ROOT/"Filamentlager.xcodeproj/project.pbxproj").read_text()
 asset_id=hashlib.sha256(b"App/Assets.xcassetsbuild").hexdigest()[:24].upper()
 check("lastKnownFileType=folder.assetcatalog" in pbx and ("isa=PBXResourcesBuildPhase;buildActionMask=2147483647;files=("+asset_id) in pbx and pbx.count("ASSETCATALOG_COMPILER_APPICON_NAME=AppIcon")==2,"Xcode resource and AppIcon config")
-check(pbx.count("MARKETING_VERSION=0.2.5;CURRENT_PROJECT_VERSION=25")==2,"version 0.2.5 build 25")
+check(pbx.count("MARKETING_VERSION=0.2.6;CURRENT_PROJECT_VERSION=26")==2,"version 0.2.6 build 26")
 print("ICON_AND_COLOR_STATIC_PASS")
 check('endpoint.url("/mobile/api/v1/edit")' in source and 'get("/mobile/api/v1/state"' in source and 'options:.atomic' in source,"atomic mobile edit queue and restricted endpoint")
 check("markAttempt(id:" in ui and "canWriteNFC" in ui and "freshPhysical" in ui,"persisted retry and online physical gates")
@@ -125,7 +125,7 @@ check('.sheet(item:$assignmentInput)' in main and 'assignmentInput==nil' in main
 check('case .claim(let proof)' in assignment and 'onContinueCarrier' in assignment and 'onPlacement' in assignment and 'onVerified' in assignment,"single route transitions without stacking claim/setup/place modals")
 check('onDismiss:{if let raw=cameraCode' in assignment and 'awaitingNFC' in assignment and 'raw==url.absoluteString' in assignment,"scan source provenance and camera dismissal before routing")
 check('PlacementPolicy.eligibleTargets' in assignment and 'SlotOperation.make' in placement and 'slot.spoolID==nil' in placement and 'hasReportedPlacement' in assignment and 'preferredSpoolID:spoolID' in assignment,"exact same-slot guards, no occupied or duplicate role target")
-check('model.saveSlot(input:t,spoolID:spoolID,confirmed:true)' in assignment and 'shelfConfirmed' in assignment and 'model.queueEdit(input,proposed:fields,guidedOnly:true,requiresNoCarrier:initialShelf)' in assignment,"explicit physical assignment/release and shelf CAS")
+check('model.saveSlot(input:t,spoolID:spoolID,confirmed:true)' in assignment and 'shelfConfirmed' in assignment and 'model.queueEdit(input,proposed:fields,guidedOnly:true,requiresNoCarrier:requiresNoCarrier)' in assignment,"explicit physical assignment/release and shelf CAS")
 check('NativeBambuManualPage' in assignment and 'ordinaryShelf' in placement,"Bambu external feed stays separate from shelf data")
 print("HOME_GUIDED_ASSIGNMENT_STATIC_PASS")
 
@@ -203,7 +203,7 @@ check('confirmHistoricalOriginal' in manualUI and 'confirmReplacement' in manual
 print("DYNAMIC_AMS_V2_STATIC_PASS")
 
 check('hc-attachment-foil-v1' in source and 'mark_packaging' in source and 'activate_packaged' in source and 'physical_unpacked' in source and 'qr_readback' in source and 'nfc_readback' in source and 'PACKAGING_FOIL' in source,"server-persisted packaging marker and strict packaged activation contract")
-check('Noch eingeschweißt – QR auf Folie' in finish and 'model.markPackaging(c,confirmed:true)' in finish and 'temporaryMode' in finish and 'case .packagingDone' in finish and 'model.activatePackaged(c,qr:capturedQR,nfc:capturedNFC,confirmed:true)' in finish and 'isPackagingFoil' in main,"temporary inactive foil etching and distinct permanent QR/NFC readback")
+check('Auf der Verpackungsfolie (noch eingeschweißt)' in finish and 'model.markPackaging(c,confirmed:true)' in finish and 'temporaryMode' in finish and 'case .packagingDone' in finish and 'model.activatePackaged(c,qr:capturedQR,nfc:capturedNFC,confirmed:true)' in finish and 'isPackagingFoil' in main,"temporary inactive foil etching and distinct permanent QR/NFC readback")
 check('PlacementPolicy.shelfAllowed' in assignment and 'mobile.allows(.location)' in assignment and 'shelfAllowed' in placement and 'row.assignable' in placement,"ordinary storage independent of printer activation, exact server-granted field and ownership")
 print("PACKAGING_FOIL_SHELF_STATIC_PASS")
 
@@ -251,3 +251,5 @@ subprocess.run([sys.executable,str(ROOT/"scripts/validate_foil_recovery.py")],ch
 subprocess.run([sys.executable,str(ROOT/"scripts/validate_replacement_labels.py")],check=True)
 
 subprocess.run([sys.executable,str(ROOT/"scripts/validate_spool_appearance.py")],check=True)
+
+assert "initialShelf && stockPin==nil" in assignment

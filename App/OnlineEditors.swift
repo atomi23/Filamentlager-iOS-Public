@@ -71,13 +71,14 @@ struct NativeProductEditor:View {
     }
 }
 
-struct CarrierSetupInput:Identifiable {
+struct CarrierSetupInput:Identifiable,Equatable {
     let id=UUID()
     let origin:String
     let spoolID:Int
     var expectedCarrierID:String?=nil
     var expectedEpoch:Int?=nil
     var expectedServerID:String?=nil
+    var expectedRowIdentity:String?=nil
 }
 struct NativeCarrierSetup:View {
     @ObservedObject var model:Lager
