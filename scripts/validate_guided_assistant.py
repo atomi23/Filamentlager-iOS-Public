@@ -14,13 +14,13 @@ class GuidedAssistant(unittest.TestCase):
  def test_fresh_scans_and_single_role(self):
   self.assertIn("resolveGuided",A)
   s=A.split("private func resolveGuided(",1)[1].split("private func resolve(",1)[0]
-  self.assertIn("await model.refresh(allowReplay:false)",s)
+  self.assertIn("await model.userRefresh()",s)
   self.assertIn("model.verifiedServerID==sid",s)
   self.assertIn("RollInfoPolicy.resolve",s)
   self.assertIn("preferredSpoolID:nil",s)
   self.assertIn("GuidedRolePolicy.classify",A)
  def test_guided_routes_existing_safe_implementations(self):
-  for token in ["case .guidedRole","GuidedCarrierFinish","NativePlacementPage","NativeIntakeWizard","NativeRefillWorkflow","NativeStockDetail","onOpenPending","QR-Wechsel noch nicht serverseitig freigegeben"]:
+  for token in ["case .guidedRole","GuidedCarrierFinish","NativePlacementPage","NativeIntakeWizard","NativeRefillWorkflow","NativeStockDetail","onOpenPending","if model.aliasFresh && model.aliasCanBegin(spoolID:role.spoolID)"]:
    self.assertIn(token,A)
   for token in ["pendingLabel","pendingCarrier","pendingOther","protectedOriginal","packagingFoil","activeCarrier","unbound","refillPack","locationOnly","held"]:
    self.assertIn(token,C)

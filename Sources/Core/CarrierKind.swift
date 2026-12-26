@@ -98,7 +98,7 @@ public struct CarrierKindOperation:Codable,Equatable {
         let encoder=JSONEncoder();encoder.outputFormatting=[.sortedKeys];request.httpBody=try encoder.encode(self);return request
     }
 }
-public struct CarrierKindReceipt:Decodable {
+public struct CarrierKindReceipt:Codable,Equatable {
     public let status:String
     public let schema:String?
     public let originalClassification:Bool?
@@ -116,6 +116,7 @@ public struct CarrierKindReceipt:Decodable {
     }
 }
 public struct PendingCarrierKind:Codable,Equatable,Identifiable {
+    public var matchedReceipt:CarrierKindReceipt?=nil
     public var id:String{operation.operationID}
     public let origin:String
     public let operation:CarrierKindOperation

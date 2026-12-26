@@ -16,7 +16,7 @@ public struct ProductLabelEvidence:Codable,Equatable {
     enum CodingKeys:String,CodingKey{case nozzleBands="nozzle_bands",bedRange="bed_range",spoolHeatBelow="spool_heat_below_c"}
     public var valid:Bool {nozzleBands.count<=8 && Set(nozzleBands).count==nozzleBands.count && nozzleBands.allSatisfy{$0.valid} && (bedRange?.valid ?? true) && (spoolHeatBelow.map{(20...250).contains($0)} ?? true) && (!nozzleBands.isEmpty || bedRange != nil || spoolHeatBelow != nil)}
     public static func from(_ draft:EnrollmentDraft)->Self? {
-        guard draft.confirmedLabelEvidence==true,let facts=draft.labelFacts else{return nil}
+        guard draft.labelConflicts.isEmpty,draft.confirmedLabelEvidence==true,let facts=draft.labelFacts else{return nil}
         var bands=facts.nozzleBands.map{LabelEvidenceBand(minC:$0.min,maxC:$0.max,speedMin:$0.speedMin,speedMax:$0.speedMax)}
         if bands.isEmpty,let lo=facts.nozzleMin,let hi=facts.nozzleMax {bands=[LabelEvidenceBand(minC:lo,maxC:hi,speedMin:nil,speedMax:nil)]}
         let bed:LabelEvidenceRange?;if let lo=facts.bedMin,let hi=facts.bedMax{bed=LabelEvidenceRange(minC:lo,maxC:hi)}else{bed=nil}
@@ -40,11 +40,12 @@ public struct LabelEvidenceOperation:Codable,Equatable {
     public func encode(to e:Encoder)throws {var c=e.container(keyedBy:CodingKeys.self);try c.encode(operationID,forKey:.operationID);try c.encode(serverID,forKey:.serverID);try c.encode(productID,forKey:.productID);try c.encode(spoolID,forKey:.spoolID);try c.encode(productIdentity,forKey:.productIdentity);try c.encode(spoolRowIdentity,forKey:.spoolRowIdentity);try c.encode(confirmedLabelEvidence,forKey:.confirmedLabelEvidence);try c.encode(expectedEvidence,forKey:.expectedEvidence);try c.encode(evidence,forKey:.evidence)}
     public func request(endpoint:ServerEndpoint)throws->URLRequest{guard valid else{throw APIError.invalidData};var r=URLRequest(url:endpoint.url("/mobile/api/v1/product/label-evidence"));r.httpMethod="POST";r.setValue(endpoint.origin.absoluteString,forHTTPHeaderField:"Origin");r.setValue("application/json",forHTTPHeaderField:"Content-Type");r.setValue("application/json",forHTTPHeaderField:"Accept");r.httpBody=try JSONEncoder().encode(self);return r}
 }
-public struct LabelEvidenceReceipt:Decodable {public let status:String,operationID:String?,serverID:String?,productID:Int?,spoolID:Int?,productIdentity:String?,spoolRowIdentity:String?,evidence:ProductLabelEvidence?,replayed:Bool?,reason:String?
+public struct LabelEvidenceReceipt:Codable,Equatable {public let status:String,operationID:String?,serverID:String?,productID:Int?,spoolID:Int?,productIdentity:String?,spoolRowIdentity:String?,evidence:ProductLabelEvidence?,replayed:Bool?,reason:String?
     enum CodingKeys:String,CodingKey{case status,evidence,replayed,reason;case operationID="operation_id",serverID="server_id",productID="product_id",spoolID="spool_id",productIdentity="product_identity",spoolRowIdentity="spool_row_identity"}
     public func matches(_ op:LabelEvidenceOperation)->Bool{status=="APPLIED" && operationID==op.operationID && serverID==op.serverID && productID==op.productID && spoolID==op.spoolID && productIdentity==op.productIdentity && spoolRowIdentity==op.spoolRowIdentity && evidence==op.evidence && replayed != nil}
 }
 public struct PendingLabelEvidence:Codable,Identifiable,Equatable {
+    public var matchedReceipt:LabelEvidenceReceipt?=nil
     public let id:UUID,origin:String,serverID:String,productID:Int,spoolID:Int,enrollmentRowIdentity:String,evidence:ProductLabelEvidence
     public var operation:LabelEvidenceOperation?,conflict:Bool=false
     public init(origin:String,serverID:String,productID:Int,spoolID:Int,enrollmentRowIdentity:String,evidence:ProductLabelEvidence){self.id=UUID();self.origin=origin;self.serverID=serverID;self.productID=productID;self.spoolID=spoolID;self.enrollmentRowIdentity=enrollmentRowIdentity;self.evidence=evidence}

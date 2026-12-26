@@ -46,10 +46,17 @@ final class NFCController: NSObject, ObservableObject, NFCNDEFReaderSessionDeleg
         let ns=err as NSError
         if ns.domain==NFCErrorDomain,let nfc=err as? NFCReaderError {
             // A stable system error case/code, not userInfo or raw tag diagnostics/UIDs.
+            switch nfc.code {
+            case .readerSessionInvalidationErrorUserCanceled:return "NFC abgebrochen. Bei Bedarf denselben Tag erneut prüfen."
+            case .readerSessionInvalidationErrorSessionTimeout:return "Zeit abgelaufen. Vorgang erneut starten und denselben Tag an die obere iPhone-Kante halten."
+            case .readerSessionInvalidationErrorSystemIsBusy:return "NFC ist belegt. Andere Lesesitzung beenden und erneut versuchen."
+            case .readerTransceiveErrorTagConnectionLost:return "Kontakt zum Tag verloren. Denselben Tag ruhig halten und erneut lesen."
+            default:break
+            }
             if nfc.code.rawValue==401 {return "NFC unterbrochen. Tag ruhig an die obere iPhone-Kante halten und erneut versuchen (401). Nichts wird ungeprüft überschrieben."}
             return action+". Tag ruhig halten und erneut versuchen (Code \(nfc.code.rawValue))."
         }
-        return action+" – nicht bestätigter NFC-Fehler (Code \(ns.code))"
+        return action+" – Antwort fehlt. Denselben Tag erneut lesen (Code \(ns.code))"
     }
     private func access(_ state:NFCNDEFStatus)->NDEFTagAccess {
         switch state {
@@ -73,7 +80,7 @@ final class NFCController: NSObject, ObservableObject, NFCNDEFReaderSessionDeleg
         if !ending{status=diagnostic("NFC-Sitzung beendet",error)};self.session=nil;writeURL=nil;replacementOldURL=nil
     }
     func readerSession(_ session:NFCNDEFReaderSession,didDetectNDEFs messages:[NFCNDEFMessage]){
-        guard self.session === session,writeURL==nil else{return}
+        guard self.session === session,!ending,writeURL==nil else{return}
         if !messages.isEmpty && messages.allSatisfy({evidence($0,error:nil,url:nil) == .standardEmpty}) {
             finish(session,"NDEF leer; Schreibstatus unbekannt",ok:true);return
         }
@@ -88,17 +95,18 @@ final class NFCController: NSObject, ObservableObject, NFCNDEFReaderSessionDeleg
         result=text;finish(s,"NFC gelesen",ok:true)
     }
     func readerSession(_ s:NFCNDEFReaderSession,didDetect tags:[NFCNDEFTag]){
+        guard !ending else{return}
         guard self.session === s,tags.count==1,let tag=tags.first else {if self.session === s{s.alertMessage="Bitte nur einen Tag anhalten";s.restartPolling()}; return}
         s.connect(to:tag){[weak self] error in
             guard let self=self,self.session === s else{return}
             if let error=error{self.finish(s,self.diagnostic("NFC-Verbindung fehlgeschlagen",error));return}
             tag.queryNDEFStatus{state,capacity,error in
-                guard self.session === s else{return}
+                guard self.session === s,!self.ending else{return}
                 if let error=error{self.finish(s,self.diagnostic("NDEF-Status nicht lesbar",error));return}
                 let access=self.access(state)
                 guard access != .unsupported else{self.finish(s,"Kein unterstützter NDEF-Aufkleber – nichts geschrieben");return}
                 tag.readNDEF{message,error in
-                    guard self.session === s else{return}
+                    guard self.session === s,!self.ending else{return}
                     let url=self.writeURL
                     let observed=self.evidence(message,error:error,url:url)
                     let action=NDEFPolicy.decide(access:access,evidence:observed,writeRequested:url != nil,rewriteMatching:self.rewriteMatching)
@@ -119,10 +127,10 @@ final class NFCController: NSObject, ObservableObject, NFCNDEFReaderSessionDeleg
                         let new=NFCNDEFMessage(records:[payload])
                         guard capacity>0,new.length<=capacity else{self.finish(s,"Aufkleber hat zu wenig Speicher");return}
                         tag.writeNDEF(new){error in
-                            guard self.session === s else{return}
+                            guard self.session === s,!self.ending else{return}
                             if let error=error{self.finish(s,self.diagnostic("NFC-Schreibvorgang fehlgeschlagen",error));return}
                             tag.readNDEF{check,error in
-                                guard self.session === s else{return}
+                                guard self.session === s,!self.ending else{return}
                                 if error==nil,check?.records.count==1,check?.records.first?.wellKnownTypeURIPayload()==url{self.verifiedWriteURL=url;self.finish(s,"Eigener NFC geschrieben und geprüft",ok:true)}
                                 else{self.finish(s,self.diagnostic("Schreibkontrolle fehlgeschlagen; erneut lesen",error))}
                             }

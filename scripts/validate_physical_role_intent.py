@@ -112,7 +112,8 @@ class PhysicalRoleIntent(unittest.TestCase):
   self.assertIn("GuidedIntakeRecoveryPolicy.acceptsPhoto(ticket:ticket,current:poolPhotoTicket",pool)
   self.assertIn("invalidatePoolPhoto();var draft=source",pool)
   self.assertIn("GuidedIntakeRecoveryPolicy.needsLocationRead",assign)
-  self.assertIn("if hasReportedPlacement && model.freshPhysical && model.verifiedServerID != nil{return}",assign)
+  self.assertIn("GuidedIntakeRecoveryPolicy.needsLocationRead(shelfAllowed:shelfAllowed,reportedPlacement:hasReportedPlacement,verifiedFresh:model.freshPhysical && model.verifiedServerID != nil)",assign)
+  self.assertNotIn("for attempt in",assign.split("private func checkLocationReadOnly",1)[1].split("private var identity",1)[0])
  def test_r5_link_clears_only_after_exact_claim(self):
   pool=read("App/NativePoolClaim.swift")
   self.assertEqual(pool.count("removeObject(forKey:key)"),1)

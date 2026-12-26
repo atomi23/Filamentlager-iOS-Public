@@ -1746,3 +1746,45 @@ extension CoreTests {
         XCTAssertFalse(advance(foreign))
     }
 }
+
+
+extension CoreTests {
+    func testRecoveryCarrierRouteSingleMeaningfulState() {
+        XCTAssertEqual(CarrierFinishRoute.resolve(changed:true,busy:true,verified:false,ownPending:true,active:nil,permitted:false),.changed)
+        XCTAssertEqual(CarrierFinishRoute.resolve(changed:false,busy:true,verified:false,ownPending:false,active:nil,permitted:false),.waiting)
+        XCTAssertEqual(CarrierFinishRoute.resolve(changed:false,busy:false,verified:false,ownPending:false,active:false,permitted:false),.refresh)
+        XCTAssertEqual(CarrierFinishRoute.resolve(changed:false,busy:false,verified:true,ownPending:true,active:false,permitted:true),.recovery)
+        XCTAssertEqual(CarrierFinishRoute.resolve(changed:false,busy:false,verified:true,ownPending:false,active:true,permitted:false),.storage)
+    }
+    func testRecoveryDeferredScanCannotRetargetRoleServerOrEpoch() throws {
+        let c=try XCTUnwrap(try pilotState(active:false).carriers.first)
+        let sid="11111111-2222-4333-8444-555555555555", row=String(repeating:"a",count:64)
+        let host=endpoint.origin.absoluteString,raw=try XCTUnwrap(endpoint.carrierURL(c.id)).absoluteString
+        let pin=DeferredLabelScan(raw:raw,origin:host,serverID:sid,spoolID:c.currentFillID,rowIdentity:row,carrierID:c.id,epoch:c.epoch,fill:c.currentFillID)
+        XCTAssertTrue(pin.matches(origin:host,serverID:sid,spoolID:c.currentFillID,rowIdentity:row,carriers:[c]))
+        XCTAssertFalse(pin.matches(origin:host,serverID:sid,spoolID:c.currentFillID,rowIdentity:row,carriers:[]))
+        XCTAssertFalse(pin.matches(origin:host,serverID:sid,spoolID:c.currentFillID+1,rowIdentity:row,carriers:[c]))
+        XCTAssertFalse(pin.matches(origin:host,serverID:"22222222-3333-4444-8555-666666666666",spoolID:c.currentFillID,rowIdentity:row,carriers:[c]))
+        XCTAssertFalse(pin.matches(origin:host,serverID:sid,spoolID:c.currentFillID,rowIdentity:String(repeating:"b",count:64),carriers:[c]))
+    }
+    func testRecoveryPhotographsMergeNotPhysicalFormOrHex() throws {
+        let first=LabelFacts.parse("Bambu Lab\nABS\nOrange Refill\nDiameter 1.75 ± 0.03 mm\n1 kg\nFilament code 50600\nPrinting Temperature 240–270°C\nDrying 80°C 8h")
+        let second=LabelFacts.parse("SKU TEST-A0-1.75-1000-SPLFREE",barcodes:["4000000000006","TEST-A0-1.75-1000-SPLFREE"])
+        XCTAssertEqual(first.vendor,"Bambu Lab");XCTAssertEqual(first.colorName,"Orange");XCTAssertEqual(first.diameter,1.75);XCTAssertEqual(first.toleranceMM,0.03)
+        XCTAssertEqual(first.nozzleMin,240);XCTAssertEqual(first.nozzleMax,270);XCTAssertEqual(first.dryingC,80);XCTAssertEqual(first.dryingHours,8);XCTAssertNil(first.bedMin)
+        var d=EnrollmentDraft(origin:endpoint.origin.absoluteString,serverID:nil);d.absorbLabel(first);d.absorbLabel(second)
+        XCTAssertNil(d.form);XCTAssertNil(d.color);XCTAssertEqual(d.code,"4000000000006");XCTAssertEqual(d.labelFacts?.sku,"TEST-A0-1.75-1000-SPLFREE");XCTAssertEqual(d.labelFacts?.filamentCode,"50600")
+        XCTAssertEqual(d.labelFacts?.nozzleMin,240);XCTAssertFalse(d.labelFacts?.localLabelLines.isEmpty ?? true);XCTAssertTrue(d.labelConflicts.isEmpty)
+        d.confirmedLabelEvidence=true;let evidence=try XCTUnwrap(ProductLabelEvidence.from(d));XCTAssertNil(evidence.bedRange);XCTAssertNil(evidence.spoolHeatBelow)
+        let wire=String(decoding:try JSONEncoder().encode(evidence),as:UTF8.self);XCTAssertFalse(wire.contains("drying"));XCTAssertFalse(wire.contains("50600"))
+    }
+    func testRecoveryPhotoConflictRequiresExplicitChoice() throws {
+        var d=EnrollmentDraft(origin:endpoint.origin.absoluteString,serverID:nil)
+        d.absorbLabel(LabelFacts.parse("ABS\nOrange\nPrinting Temperature 240–270°C"))
+        d.absorbLabel(LabelFacts.parse("ABS\nOrange\nPrinting Temperature 200–220°C"))
+        let conflict=try XCTUnwrap(d.labelConflicts.first(where:{$0.id=="nozzle"}))
+        d.confirmedLabelEvidence=true;XCTAssertNil(ProductLabelEvidence.from(d))
+        XCTAssertTrue(conflict.options.contains("240-270"));d.resolveLabelConflict(conflict.id,choosing:"240-270")
+        XCTAssertTrue(d.labelConflicts.isEmpty);d.confirmedLabelEvidence=true;XCTAssertEqual(ProductLabelEvidence.from(d)?.nozzleBands.first?.minC,240)
+    }
+}

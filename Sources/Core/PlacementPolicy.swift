@@ -143,6 +143,22 @@ public enum PlacementPolicy {
     }
 }
 
+/// One visible primary action. A missing pilot URL is never proof of a different role.
+public enum CarrierFinishRoute: Equatable {
+    case changed, waiting, refresh, recovery, storage, issue, attachment, restricted
+
+    public static func resolve(changed:Bool, busy:Bool, verified:Bool, ownPending:Bool,
+                               active:Bool?, permitted:Bool)->Self {
+        if changed {return .changed}
+        if busy {return .waiting}
+        guard verified else{return .refresh}
+        if ownPending {return .recovery}
+        if active==true {return .storage}
+        guard permitted else{return .restricted}
+        return active==nil ? .issue : .attachment
+    }
+}
+
 /// Completion UI never substitutes an inferred or stale identity for fresh readback.
 public enum GuidedFinishPolicy {
     /// A chooser reopened for an existing carrier must never act on a different server, epoch or fill.
@@ -229,5 +245,21 @@ public enum BambuAliasPolicy {
     }
     public static func exactReadback(_ raw:String,label:BatchLabel,current:BatchLabel?)->Bool {
         label.kind=="HL" && current==label && raw==label.url.absoluteString
+    }
+}
+
+/// Volatile camera context. Never serialized as a claim or activation.
+public struct DeferredLabelScan:Equatable {
+    public let raw:String,origin:String,serverID:String
+    public let spoolID:Int
+    public let rowIdentity:String,carrierID:String
+    public let epoch:Int?,fill:Int?
+    public func matches(origin:String,serverID:String,spoolID:Int,rowIdentity:String?,carriers:[Carrier])->Bool{
+        guard self.origin==origin,self.serverID==serverID,self.spoolID==spoolID,self.rowIdentity==rowIdentity,
+              let ep=ServerEndpoint(origin),ep.carrierURL(carrierID)?.absoluteString==raw else{return false}
+        let found=carriers.filter{$0.id==carrierID}
+        guard found.count<=1 else{return false}
+        if let epoch,let fill{return epoch>0 && found.first?.epoch==epoch && found.first?.currentFillID==fill}
+        return epoch==nil && fill==nil && (found.isEmpty || (found.first?.currentFillID==spoolID && (found.first?.epoch ?? 0)>0))
     }
 }

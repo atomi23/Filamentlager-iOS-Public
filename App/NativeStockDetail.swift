@@ -31,6 +31,8 @@ private enum StockDetailAction:Identifiable {
     @State private var printedLabel:SpoolPrintedLabelSN?
     @State private var carrierKindState:CarrierKindSnapshot?
     @State private var chooseCarrierKind=false
+    @State private var carrierKindSaving=false
+    @State private var evidenceSaving=false
     @State private var labelEvidence:ProductLabelEvidence?
     private func refreshLabelEvidence() async {
         printedLabel=await model.readPrintedLabelSN(spoolID:input.spoolID)
@@ -41,7 +43,11 @@ private enum StockDetailAction:Identifiable {
         Text("Etikettwerte · kein Druckprofil").font(.headline)
         if let evidence=labelEvidence{ForEach(evidence.lines,id:\.self){Text($0).font(.caption)}}
         else{Text("Keine bestätigten Etikettwerte geladen.").font(.caption).foregroundStyle(.secondary)}
-        if let pending=model.onlineLabelEvidence.first(where:{$0.spoolID==input.spoolID}){Text(pending.conflict ? "Abweichende Etikettwerte – lokal aufbewahrt, nichts überschrieben.":"Etikettwerte lokal gesichert, noch nicht serverbestätigt.").font(.caption).foregroundStyle(.orange);if !pending.conflict{Button("Etikettwerte abgleichen"){Task{await model.retryLabelEvidence(pending.id);await refreshLabelEvidence()}}.buttonStyle(.bordered)}}
+        if let pending=model.onlineLabelEvidence.first(where:{$0.spoolID==input.spoolID}){Text(pending.conflict ? "Abweichende Etikettwerte – lokal aufbewahrt, nichts überschrieben.":"Etikettwerte lokal gesichert, noch nicht serverbestätigt.").font(.caption).foregroundStyle(.orange);if !pending.conflict{Button("Etikettwerte abgleichen"){
+                guard !evidenceSaving,!model.busy,!model.dataMutationBusy,!model.mutationBusy else{return}
+                evidenceSaving=true
+                Task{await model.retryLabelEvidence(pending.id);await refreshLabelEvidence();evidenceSaving=false}
+            }.buttonStyle(.bordered).disabled(evidenceSaving || model.busy || model.dataMutationBusy || model.mutationBusy)}}
     }}
     var body:some View {
         NavigationStack {
@@ -50,25 +56,37 @@ private enum StockDetailAction:Identifiable {
                     if let s=spool{identity(s);carrierKindSection(s);location(s);labelStatus(s);evidenceSection;actions(s)}
                     else{Label("Rolle nicht im geladenen Bestand",systemImage:"exclamationmark.triangle").font(.headline)}
                     if !model.freshPhysical{Text(model.cachedAt.map{"Offline / letzter gespeicherter Stand: "+$0.formatted()} ?? "Noch kein bestätigter Serverbestand").font(.caption).foregroundStyle(.orange)}
-                    if model.busy{ProgressView("Bestand wird gelesen …")}
+                    if carrierKindSaving || evidenceSaving{ProgressView("Änderung wird geprüft …")}else if model.busy{ProgressView("Bestand wird gelesen …")}
                     if !model.mobileStatus.isEmpty{Text(model.mobileStatus).font(.caption)}
-                    Button("Serverstand aktualisieren"){Task{await model.refresh(allowReplay:false);await refreshLabelEvidence()}}.buttonStyle(.bordered).disabled(model.busy || input.origin != model.origin)
+                    Button("Serverstand aktualisieren"){Task{await model.userRefresh();await refreshLabelEvidence()}}.buttonStyle(.bordered).disabled(model.busy || input.origin != model.origin)
                 }.padding(18).frame(maxWidth:.infinity,alignment:.leading)
-            }.navigationTitle("Rollendetails").navigationBarTitleDisplayMode(.inline).toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){nfc.cancel();dismiss()}}}
-        }.sheet(item:$action,onDismiss:{nfc.cancel();Task{await model.refresh(allowReplay:false)}}){value in actionContent(value)}
+            }.scrollDismissesKeyboard(.interactively).navigationTitle("Rollendetails").navigationBarTitleDisplayMode(.inline).toolbar{
+                ToolbarItemGroup(placement:.keyboard){Spacer();Button("Fertig"){UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),to:nil,from:nil,for:nil)}}
+                ToolbarItem(placement:.cancellationAction){Button("Schließen"){nfc.cancel();UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),to:nil,from:nil,for:nil);dismiss()}}
+            }
+        }.sheet(item:$action,onDismiss:{nfc.cancel();Task{await model.userRefresh()}}){value in actionContent(value)}
         .confirmationDialog(carrierKindState?.isOriginalScope==true ? "Vollständige physische Bambu-Originalspule und Typ bestätigen?":"Spulentyp dieser physischen Rolle bestätigen?",isPresented:$chooseCarrierKind,titleVisibility:.visible){
             if let state=carrierKindState,state.editable,state.serverID==model.verifiedServerID,state.spoolID==input.spoolID{
                 ForEach(CarrierKind.allCases){kind in
                     if kind==state.carrierKind{
                         Button(kind.display+" (aktuell ✓)"){chooseCarrierKind=false}
                     }else{
-                        Button(kind.display+" bestätigen"){Task{await model.saveCarrierKind(state,kind:kind,confirmed:true,confirmedCompletePhysicalSpool:state.isOriginalScope);carrierKindState=await model.readCarrierKind(spoolID:input.spoolID)}}
+                        Button(kind.display+" bestätigen"){
+                            guard !carrierKindSaving else{return}
+                            carrierKindSaving=true
+                            chooseCarrierKind=false
+                            Task{
+                                await model.saveCarrierKind(state,kind:kind,confirmed:true,confirmedCompletePhysicalSpool:state.isOriginalScope)
+                                carrierKindState=await model.readCarrierKind(spoolID:input.spoolID)
+                                carrierKindSaving=false
+                            }
+                        }.disabled(carrierKindSaving)
                     }
                 }
             }
             Button("Abbrechen",role:.cancel){}
         }message:{Text("Nur diese tatsächliche Rolle: "+(spool?.hl ?? "unbekannt")+(carrierKindState?.isOriginalScope==true ? ". Ich bestätige eine vollständige physische Originalspule. Original-RFID, Druckerzuordnung, Gewicht und Bestand bleiben unverändert.":". Keine Stilllegung, kein neuer QR, keine Bestandsänderung."))}
-        .task{await model.refresh(allowReplay:false);await refreshLabelEvidence()}.onDisappear{nfc.cancel()}
+        .task{await model.userRefresh();await refreshLabelEvidence()}.onDisappear{nfc.cancel()}
     }
     private func carrierKindSection(_ s:Spool)->some View {VStack(alignment:.leading,spacing:5){
         if let state=carrierKindState,state.spoolID==s.id,state.serverID==model.verifiedServerID{
@@ -79,10 +97,10 @@ private enum StockDetailAction:Identifiable {
         if let job=model.onlineCarrierKindEdits.first(where:{$0.operation.spoolID==s.id}){
             Text(job.status == .conflict ? "Typkonflikt; aktueller Serverwert bleibt.":"Typvorgang noch offen.").font(.caption).foregroundStyle(.orange)
             if let message=job.message{Text(message).font(.caption).foregroundStyle(.secondary)}
-            if job.status == .uncertain{Button("Denselben Typvorgang prüfen"){Task{await model.refresh(allowReplay:false);await model.retryCarrierKind(job);carrierKindState=await model.readCarrierKind(spoolID:s.id)}}.buttonStyle(.bordered).disabled(model.dataMutationBusy || model.busy)}
-            else if job.status == .conflict{Button("Abgelehnten Typvorgang abschließen"){model.discardCarrierKindConflict(job);Task{await model.refresh(allowReplay:false);carrierKindState=await model.readCarrierKind(spoolID:s.id)}}.buttonStyle(.bordered).disabled(model.dataMutationBusy)}
+            if job.status == .uncertain{Button("Denselben Typvorgang prüfen"){guard !carrierKindSaving else{return};carrierKindSaving=true;Task{if model.verifiedServerID==nil{await model.userRefresh()};await model.retryCarrierKind(job);carrierKindState=await model.readCarrierKind(spoolID:s.id);carrierKindSaving=false}}.buttonStyle(.bordered).disabled(model.dataMutationBusy || model.busy)}
+            else if job.status == .conflict{Button("Abgelehnten Typvorgang abschließen"){model.discardCarrierKindConflict(job);Task{await model.userRefresh();carrierKindState=await model.readCarrierKind(spoolID:s.id)}}.buttonStyle(.bordered).disabled(model.dataMutationBusy)}
         }else if let state=carrierKindState,state.spoolID==s.id,state.serverID==model.verifiedServerID,state.editable,model.freshPhysical,(!protectedOriginal && !state.isOriginalScope || state.isOriginalScope && protectedOriginal){
-            Button("Spulentyp bestätigen / ändern"){chooseCarrierKind=true}.buttonStyle(.bordered).disabled(model.busy || model.dataMutationBusy || model.mutationBusy)
+            Button("Spulentyp bestätigen / ändern"){chooseCarrierKind=true}.buttonStyle(.bordered).disabled(carrierKindSaving || model.busy || model.dataMutationBusy || model.mutationBusy)
         }
     }}
     private func identity(_ s:Spool)->some View {VStack(alignment:.leading,spacing:9){

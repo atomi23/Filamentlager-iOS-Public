@@ -110,7 +110,7 @@ struct NativeMobileEditor:View {
                 if !model.offlineError.isEmpty{Text(model.offlineError).font(.caption).foregroundStyle(.red)}
             }
             .disabled(saving)
-            .navigationTitle("Spulendetails")
+            .formEditingBoundary().scrollDismissesKeyboard(.interactively).navigationTitle("Spulendetails")
             .toolbar{ToolbarItemGroup(placement:.keyboard){Spacer();Button("Fertig"){UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),to:nil,from:nil,for:nil)}};ToolbarItem(placement:.cancellationAction){Button("Schließen"){dismiss()}.disabled(saving)}}
         }.sheet(item:$detailSheet,onDismiss:{nfc.cancel()}){sheet in detailContent(sheet)}.interactiveDismissDisabled(saving)
     }
@@ -303,7 +303,7 @@ struct LabelInventoryChooser:View {
                     }
                 }
                 Section("Bestand") { ForEach(candidates){spool in chooserRow(spool)} }
-            }.searchable(text:$search).navigationTitle("NFC & Etikett")
+            }.searchable(text:$search).formKeyboard().navigationTitle("NFC & Etikett")
                 .toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){dismiss()}}}
         }
         .sheet(isPresented:$camera,onDismiss:{if let next=pendingPoolScan{pendingPoolScan=nil;poolClaim=next}}){CodeScanner{raw in selectScan(raw);camera=false}}

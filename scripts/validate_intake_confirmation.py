@@ -27,11 +27,11 @@ class GuidedConfirmation(unittest.TestCase):
  def test_evidence_after_durable_commit(self):
   for method,following in [("private func submitV5","private func v5Readback"),("private func submitEnrollment","private func")]:
    code=section(M,method,following)
-   for token in ("captureEvidence(&next","if persist(next)","if !deferEvidence{await submitLabelEvidence","verifiedEnrollmentResult="):
+   for token in ("captureEvidence(&next","if persist(next)","verifiedEnrollmentResult="):
     self.assertIn(token,code)
    self.assertLess(code.index("captureEvidence(&next"),code.index("if persist(next)"))
-   self.assertLess(code.index("if persist(next)"),code.index("if !deferEvidence{await submitLabelEvidence"))
-   self.assertLess(code.index("if !deferEvidence{await submitLabelEvidence"),code.index("verifiedEnrollmentResult="))
+   self.assertNotIn("await submitLabelEvidence",code)
+   self.assertLess(code.index("if persist(next)"),code.index("verifiedEnrollmentResult="))
   self.assertNotIn("onDismiss:{Task{await model.finishGuidedEvidence()}}",M)
   self.assertNotIn("deferredWizardEvidenceIDs",M)
   self.assertIn("finishGuidedEvidenceForCompletedRole",M)

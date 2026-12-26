@@ -35,6 +35,7 @@ struct NativeEnrollmentEditor:View {
     @State private var newPhysicalConfirmed=false
     @State private var createVendor=false
     @State private var preflightChecking=false
+    private func dismissKeyboard(){UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),to:nil,from:nil,for:nil)}
     private let guided:Bool
     private let onVerified:((Int)->Void)?
     init(model:Lager,input:EnrollmentInput,onVerified:((Int)->Void)?=nil){
@@ -68,8 +69,12 @@ struct NativeEnrollmentEditor:View {
                 draftSection
                 }
             }
+            .formEditingBoundary().scrollDismissesKeyboard(.interactively)
             .navigationTitle("Neue physische Rolle")
-            .toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){dismiss()}.disabled(saving)}}
+            .toolbar{
+                ToolbarItemGroup(placement:.keyboard){Spacer();Button("Fertig"){dismissKeyboard()}}
+                ToolbarItem(placement:.cancellationAction){Button("Schließen"){dismissKeyboard();dismiss()}.disabled(saving)}
+            }
         }
         .task {
             if let id=draft.productID{await choose(id)}

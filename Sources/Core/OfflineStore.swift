@@ -115,7 +115,7 @@ public struct MobileEditOperation:Codable,Equatable {
         return request
     }
 }
-public struct MobileReceipt:Decodable {
+public struct MobileReceipt:Codable,Equatable {
     public let status:String
     public let operationID:String?
     public let serverID:String?
@@ -134,6 +134,7 @@ public struct MobileReceipt:Decodable {
 }
 public enum MobileQueueStatus:String,Codable,Equatable {case queued,uncertain,conflict}
 public struct MobileQueuedEdit:Codable,Identifiable,Equatable {
+    public var matchedReceipt:MobileReceipt?=nil
     public var id:String {operation.operationID}
     public let origin:String
     public let operation:MobileEditOperation

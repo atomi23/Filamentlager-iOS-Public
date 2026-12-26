@@ -38,7 +38,7 @@ struct NativePackSetup:View {
                 if pack==nil {
                     Text("Nachfüllpackung kennzeichnen?").font(.largeTitle.bold())
                     Text("Nur die tatsächliche, unverwendete Nachfüllpackung. QR auf die Packung, kein NFC und keine HC-ID.")
-                    big("Ja, genau diese Packung – RP ausgeben"){busy=true;Task{await model.issueRefillPack(input.spoolID,confirmed:true);busy=false}}.disabled(busy || input.origin != model.origin || !model.canIssuePack(input.spoolID))
+                    big("Ja, genau diese Packung – RP ausgeben"){guard !busy else{return};busy=true;Task{await model.issueRefillPack(input.spoolID,confirmed:true);busy=false}}.disabled(busy || input.origin != model.origin || !model.canIssuePack(input.spoolID))
                 }else if verifiedURL != nil && verifiedURL==exactURL {
                     Text("RP-QR exakt gelesen").font(.title2.bold());Text("Die Packung ist zentral registriert. Keine Zuordnung zum Drucker, bis sie in einen freigegebenen HC-Träger übernommen wurde.")
                     big("Weiter zum Lagerort"){finish()}
@@ -52,8 +52,11 @@ struct NativePackSetup:View {
                 if !model.mutationStatus.isEmpty{Text(model.mutationStatus).font(.caption)}
                 if !message.isEmpty{Text(message).font(.caption)}
                 Spacer(minLength:0)
-            }.padding(20).navigationTitle("Refill-QR").navigationBarTitleDisplayMode(.inline)
-                .toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){dismiss()}.disabled(busy)}}
+            }.padding(20).formEditingBoundary().scrollDismissesKeyboard(.interactively).navigationTitle("Refill-QR").navigationBarTitleDisplayMode(.inline)
+                .toolbar{
+                    ToolbarItemGroup(placement:.keyboard){Spacer();Button("Fertig"){UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),to:nil,from:nil,for:nil)}}
+                    ToolbarItem(placement:.cancellationAction){Button("Schließen"){UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),to:nil,from:nil,for:nil);dismiss()}.disabled(busy)}
+                }
         }.sheet(isPresented:$camera,onDismiss:{if let v=raw{raw=nil;if let u=exactURL,v==u.absoluteString{verifiedURL=u;message=""}else{verifiedURL=nil;message="Nicht der erwartete RP-QR."}}}){CodeScanner{value in raw=value;camera=false}}
         .interactiveDismissDisabled(busy)
     }
@@ -131,6 +134,7 @@ struct NativeRefillWorkflow:View {
     var body:some View {
         NavigationStack {
             Form {
+                if busy{ProgressView("Refill wird geprüft …")}
                 if let c=current {
                     if let id=completedFillID,let ref=completedPackID,model.verifiedServerID != nil,model.onlineRefillEdits.isEmpty,c.currentFillID==id,model.carriers?.packs.contains(where:{$0.id==ref && $0.state=="consumed" && $0.consumedCarrier==c.id && $0.consumedEpoch==c.epoch})==true {
                         Section("Refill zentral bestätigt"){Text(c.id).font(.headline);if let s=model.stock.first(where:{$0.id==id}){Text(s.hl+" · "+s.title);Text(RollInfoPolicy.weightDescription(s))};Button("Fertig"){dismiss()}.buttonStyle(.borderedProminent)}
@@ -142,8 +146,11 @@ struct NativeRefillWorkflow:View {
                 if !model.mutationStatus.isEmpty{Text(model.mutationStatus).font(.caption)}
                 if !model.onlineRefillEdits.isEmpty{Text("Offener Vorgang: unter Bestand den Originalvorgang ausdrücklich prüfen.").font(.caption)}
             }
-            .navigationTitle("Träger nachfüllen")
-            .toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){nfc.cancel();dismiss()}.disabled(busy)}}
+            .formEditingBoundary().scrollDismissesKeyboard(.interactively).navigationTitle("Träger nachfüllen")
+            .toolbar{
+                ToolbarItemGroup(placement:.keyboard){Spacer();Button("Fertig"){UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),to:nil,from:nil,for:nil)}}
+                ToolbarItem(placement:.cancellationAction){Button("Schließen"){nfc.cancel();UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),to:nil,from:nil,for:nil);dismiss()}.disabled(busy)}
+            }
         }
         .sheet(isPresented:$camera){CodeScanner{code in accept(code,pack:scanPack);camera=false}}
         .onReceive(nfc.$result.compactMap{$0}){raw in
@@ -168,8 +175,8 @@ struct NativeRefillWorkflow:View {
     }
     private func scanSection(_ c:Carrier)->some View {
         Section("1 · Trägeridentität prüfen"){
-            Button("HC-NFC lesen"){nfc.cancel();clearPhysicalProof();awaitingHCNFC=true;nfc.read(requireURI:true)}.disabled(!NFCController.available || busy || !model.freshPhysical)
             Button("HC-QR scannen"){awaitingHCNFC=false;nfc.cancel();scanPack=false;camera=true}.disabled(busy)
+            Button("HC-NFC lesen"){nfc.cancel();clearPhysicalProof();awaitingHCNFC=true;nfc.read(requireURI:true)}.disabled(!NFCController.available || busy || !model.freshPhysical)
             TextField("Exakte HC-ID / QR-Text",text:$manual).textInputAutocapitalization(.never).autocorrectionDisabled()
             Button("Getippten HC-Code physisch abgleichen"){awaitingHCNFC=false;nfc.cancel();accept(manual,pack:false)}
             if !carrierScan.isEmpty{Text("Exakt bestätigter HC: "+c.id).font(.caption).foregroundStyle(.green)}
@@ -182,7 +189,7 @@ struct NativeRefillWorkflow:View {
             Toggle("Altes Filament ist leer; genau dieser HC-Träger ist aus dem Drucker entnommen.",isOn:$emptyReleased)
             Button("Entnahme des leeren Trägers bestätigen"){
                 guard proofCurrent,emptyReleased,let proof=carrierProof else{return}
-                busy=true;Task{
+                guard !busy else{return};busy=true;Task{
                     guard proof==currentProofIdentity,emptyReleased else{busy=false;clearPhysicalProof();return}
                     await model.confirmRefillRelease(c,scan:carrierScan,confirmed:true);busy=false;emptyReleased=false
                 }
@@ -206,7 +213,7 @@ struct NativeRefillWorkflow:View {
                 Toggle("Ich habe genau diese Nachfüllpackung auf genau diesen leeren HC-Träger montiert.",isOn:$physicallySwapped)
                 Button("Refill zentral übernehmen"){
                     guard proofCurrent,physicallySwapped,let proof=carrierProof,selectedPackFillID==pack.fillID else{return}
-                    busy=true;Task{
+                    guard !busy else{return};busy=true;Task{
                         guard proof==currentProofIdentity,physicallySwapped,selectedPackFillID==pack.fillID else{busy=false;clearPhysicalProof();return}
                         await model.completeRefill(c,pack:pack,carrierScan:carrierScan,packScan:packScan,confirmed:true)
                         busy=false;physicallySwapped=false

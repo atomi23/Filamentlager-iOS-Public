@@ -14,6 +14,10 @@ import Combine
     @State private var raw:String?
     @State private var aliasResult:AliasReplacementLabel?
     @State private var aliasChecking=false
+    @State private var readID:UUID?
+    @State private var lookupFailed=false
+    @State private var readServer:String?
+    @State private var assignment:AssignmentInput?
     @State private var aliasWizard=false
     @State private var aliasSpoolID:Int?
     @State private var printedLabel:SpoolPrintedLabelSN?
@@ -25,6 +29,7 @@ import Combine
     private var result:RollInfoIdentity? {
         guard origin==model.origin,let ep=model.endpoint,let value=raw else{return nil}
         if aliasChecking{return nil}
+        if lookupFailed || (readServer != nil && readServer != model.verifiedServerID){return .unknown}
         if let a=aliasResult,case .carrier(let ref)=ep.classify(value),ref==a.labelID{
             if a.status=="RETIRED" || a.status=="UNKNOWN"{return .unknown}
             if ["CURRENT","REPLACEMENT_PENDING"].contains(a.status),let id=a.fillID,(a.generation ?? 0)>1 || a.status=="REPLACEMENT_PENDING"{
@@ -50,34 +55,40 @@ import Combine
             }.padding(20).navigationTitle("Rollen-Info").navigationBarTitleDisplayMode(.inline)
                 .toolbar{ToolbarItem(placement:.cancellationAction){Button("Schließen"){nfc.cancel();dismiss()}}}
         }.sheet(isPresented:$camera,onDismiss:{if let v=cameraValue{cameraValue=nil;read(v)}}){CodeScanner{value in cameraValue=value;camera=false}}
+        .sheet(item:$assignment){input in NativeAssignmentWizard(model:model,nfc:nfc,input:input)}
         .sheet(item:$carrierSetup){input in NativeAssignmentWizard(model:model,nfc:nfc,input:AssignmentInput(origin:input.origin,intent:.placement,carrierSetup:input))}
         .sheet(isPresented:$aliasWizard){if let id=aliasSpoolID{AliasReplacementAvailabilityPage(model:model,nfc:nfc,origin:origin,spoolID:id)}}
 
         .onReceive(nfc.$result.compactMap{$0}){value in guard waitingNFC else{return};waitingNFC=false;read(value)}
-        .onChange(of:scenePhase){phase in if phase == .background{waitingNFC=false;nfc.cancel()}}
+        .onChange(of:scenePhase){phase in if phase == .background{readID=nil;aliasChecking=false;lookupFailed=true;waitingNFC=false;nfc.cancel()}}
         .task{await model.refresh(allowReplay:false)}
-        .onDisappear{nfc.cancel()}
+        .onDisappear{readID=nil;aliasChecking=false;nfc.cancel()}
     }
     private var startPage:some View {VStack(alignment:.leading,spacing:14){
         Text("Welche Rolle?").font(.largeTitle.bold())
         Text("NFC-Tag oder QR-Code lesen. Es wird nichts beschrieben, zugeordnet oder verändert.")
-        big("NFC lesen",icon:"wave.3.right.circle"){nfc.cancel();waitingNFC=true;nfc.read()}.disabled(!NFCController.available)
         big("QR mit Kamera lesen",icon:"qrcode.viewfinder"){waitingNFC=false;nfc.cancel();cameraValue=nil;camera=true}
+        big("NFC lesen",icon:"wave.3.right.circle"){nfc.cancel();waitingNFC=true;nfc.read()}.disabled(!NFCController.available)
         Text(nfc.status).font(.caption)
         Button("Bambu-Rolle kennzeichnen"){choosingOriginal=true;Task{await model.refresh(allowReplay:false)}}.buttonStyle(.bordered)
     }}
     private func big(_ title:String,icon:String,action:@escaping()->Void)->some View {Button(action:action){Label(title,systemImage:icon).frame(maxWidth:.infinity,minHeight:44)}.buttonStyle(.borderedProminent).controlSize(.large)}
     private func read(_ value:String){
-        guard origin==model.origin else{return};raw=value;aliasResult=nil;printedLabel=nil;carrierKindState=nil;aliasChecking=true
+        guard origin==model.origin,!aliasChecking,scenePhase == .active else{return}
+        let ticket=UUID(),initialServer=model.verifiedServerID
+        readID=ticket;raw=value;aliasResult=nil;printedLabel=nil;carrierKindState=nil;aliasChecking=true;lookupFailed=true
         Task{
-            await model.refresh(allowReplay:false)
-            guard raw==value,origin==model.origin else{return}
-            if model.aliasFresh,let ep=model.endpoint,let sid=model.verifiedServerID,case .carrier(let id)=ep.classify(value){
-                let a=await model.aliasLookup(id,host:origin,serverID:sid)
-                guard raw==value,origin==model.origin,model.verifiedServerID==sid else{return}
+            defer{if readID==ticket{readID=nil;aliasChecking=false}}
+            if !model.busy{await model.userRefresh()}
+            guard readID==ticket,scenePhase == .active,raw==value,origin==model.origin,
+                  let ep=model.endpoint,let sid=model.verifiedServerID,initialServer==nil || initialServer==sid else{return}
+            if model.aliasFresh,case .carrier(let id)=ep.classify(value){
+                guard let a=await model.aliasLookup(id,host:origin,serverID:sid),readID==ticket,
+                      scenePhase == .active,raw==value,origin==model.origin,model.verifiedServerID==sid,
+                      a.labelID==id else{return}
                 aliasResult=a
             }
-            aliasChecking=false
+            readServer=sid;lookupFailed=false
         }
     }
     @ViewBuilder private func details(_ value:RollInfoIdentity)->some View {
@@ -86,10 +97,10 @@ import Combine
         case .carrier(let ref,let id,let active):roll(id,label:ref+" · "+(model.carriers?.carriers.first(where:{$0.id==ref})?.attachmentText ?? (active ? "Aktiv":"Noch nicht aktiviert")))
         case .freeCarrier(let ref):Text("Freier HC-Aufkleber").font(.largeTitle.bold());Text(ref).font(.headline.monospaced());Text("Noch keiner Rolle zugeordnet.")
         case .pack(let ref,let id,let consumed):roll(id,label:ref+" · "+(consumed ? "Refill bereits übernommen":"Refill-Packung bereit"))
-        case .unknown:Text(aliasResult?.status=="RETIRED" ? "Alter QR stillgelegt":"Nicht eindeutig erkannt").font(.title2.bold());Text("Keine eindeutige physische Rolle oder kein bekanntes Etikett auf diesem Server. Ein Artikelbarcode allein bezeichnet keine einzelne Rolle.")
+        case .unknown:if lookupFailed || readServer != model.verifiedServerID{Text("Etikett nicht bestätigt. Serverstand aktualisieren und denselben Aufkleber prüfen.").foregroundStyle(.orange)}else{Text(aliasResult?.status=="RETIRED" ? "Alter QR stillgelegt":"Nicht eindeutig erkannt").font(.title2.bold());Text("Keine eindeutige physische Rolle oder kein bekanntes Etikett auf diesem Server. Ein Artikelbarcode allein bezeichnet keine einzelne Rolle.")}
         }
         big("Weitere Rolle lesen",icon:"qrcode.viewfinder"){raw=nil;aliasResult=nil;aliasChecking=false;printedLabel=nil;carrierKindState=nil;waitingNFC=false;nfc.cancel()}
-        Button("Serverstand aktualisieren"){Task{await model.refresh(allowReplay:false)}}.buttonStyle(.bordered).disabled(model.busy)
+        Button("Serverstand aktualisieren"){if let raw{read(raw)}}.buttonStyle(.bordered).disabled(model.busy)
     }
     @ViewBuilder private func roll(_ id:Int,label:String?)->some View {
         if let s=model.stock.first(where:{$0.id==id}) {
@@ -110,6 +121,11 @@ import Combine
             else{Text("Kein bekannter HC-Träger").font(.caption)}
             if model.aliasRequiresV2(id){
                 Button("Etikett / Standort im Assistenten"){aliasSpoolID=id;aliasWizard=true}.buttonStyle(.borderedProminent)
+            }else if let c=model.carriers?.carriers.first(where:{$0.currentFillID==id}),c.active {
+                Button("Regal oder Druckerplatz wählen"){
+                    guard model.verifiedServerID==readServer else{return}
+                    assignment=AssignmentInput(origin:origin,intent:.placement,preferredSpoolID:id)
+                }.buttonStyle(.borderedProminent).disabled(model.busy || model.verifiedServerID==nil)
             }else if let c=model.carriers?.carriers.first(where:{$0.currentFillID==id}),!c.active,c.aliasUpgradeRequired != true {
                 Button("Etikett einrichten / Verpackungszustand wählen"){
                     guard origin==model.origin,let setup=model.existingCarrierAttachmentInput(c) else{return}

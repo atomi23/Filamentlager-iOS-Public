@@ -16,6 +16,7 @@ struct EnrollmentDraftWizard:View {
     @State private var started=false
     @State private var colorOnly=false
     @State private var originalColor:EnrollmentDraftColor?
+    private func dismissKeyboard(){UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),to:nil,from:nil,for:nil)}
     init(draft:Binding<EnrollmentDraft>,knownVendors:[String],initialStep:DraftFactStep?=nil){
         _draft=draft;self.knownVendors=knownVendors;self.initialStep=initialStep
     }
@@ -30,8 +31,12 @@ struct EnrollmentDraftWizard:View {
                     }
                 }else{reviewSection}
                 if !note.isEmpty{Text(note).font(.caption).foregroundStyle(.orange)}
-            }.navigationTitle(colorOnly ? "Farbe auswählen":"Fehlende Produktdaten")
-                .toolbar{ToolbarItem(placement:.cancellationAction){Button("Zum Entwurf zurück"){dismiss()}}}
+            }.formEditingBoundary().scrollDismissesKeyboard(.interactively)
+                .navigationTitle(colorOnly ? "Farbe auswählen":"Fehlende Produktdaten")
+                .toolbar{
+                    ToolbarItemGroup(placement:.keyboard){Spacer();Button("Fertig"){dismissKeyboard()}}
+                    ToolbarItem(placement:.cancellationAction){Button("Zum Entwurf zurück"){dismissKeyboard();dismiss()}}
+                }
         }.onAppear {
             guard !started else{return};started=true;originalColor=draft.color;colorOnly=initialStep == .color;step=initialStep ?? draft.missingFacts.first
             if let color=draft.color{customName=color.name;customHex=color.hex;exactManufacturerHex=color.exactHex;pickerValue=swatch(color.hex)}

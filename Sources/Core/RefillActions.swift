@@ -117,7 +117,7 @@ public struct RefillOperation:Codable,Equatable {
         return request
     }
 }
-public struct RefillReceipt:Decodable {
+public struct RefillReceipt:Codable,Equatable {
     public let status:String
     public let reason:String?
     public let action:RefillAction?
@@ -177,6 +177,7 @@ public struct RefillReceipt:Decodable {
     }
 }
 public struct PendingRefill:Codable,Identifiable,Equatable {
+    public var matchedReceipt:RefillReceipt?=nil
     public var id:String{operation.operationID}
     public let origin:String
     public let serverID:String

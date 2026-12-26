@@ -248,6 +248,99 @@ public enum DraftFactStep:String,CaseIterable,Identifiable,Hashable {
         switch self{case .vendor:return "Hersteller";case .material:return "Material";case .name:return "Produktname";case .color:return "Farbe";case .weight:return "Nettogewicht";case .diameter:return "Durchmesser";case .density:return "Dichte"}
     }
 }
+/// Only per-field observations are persisted. Raw OCR text, images and camera frames stay out.
+public struct LabelConflict:Codable,Equatable,Identifiable,Sendable {
+    public let id:String
+    public let title:String
+    public let options:[String]
+}
+
+private extension LabelFacts {
+    static func title(_ field:String)->String {
+        switch field {
+        case "vendor":return "Hersteller"
+        case "material":return "Material"
+        case "name":return "Produktname"
+        case "weight":return "Netto (g)"
+        case "diameter":return "Durchmesser (mm)"
+        case "density":return "Dichte (g/cm³)"
+        case "colorName":return "Farbname"
+        case "code":return "Artikelcode"
+        case "printedSN":return "Gedrucktes S/N"
+        case "sku":return "SKU"
+        case "ean":return "EAN"
+        case "filamentCode":return "Filament-Code"
+        case "form":return "Packungsart"
+        case "tolerance":return "Toleranz (mm)"
+        case "spoolHeat":return "Spulenhitze unter (°C)"
+        case "bed":return "Druckbett (°C)"
+        case "drying":return "Trocknung"
+        default:return "Düse (°C)"+(field=="nozzle" ? "":" · "+String(field.dropFirst(7))+" mm/s")
+        }
+    }
+    static func nozzleKey(_ band:LabelTemperatureBand)->String {
+        guard let a=band.speedMin,let b=band.speedMax else{return "nozzle"}
+        return "nozzle \(a)–\(b)"
+    }
+    var readings:[String:[String]] {
+        var result=alternatives ?? [:]
+        func add(_ field:String,_ value:String?){
+            guard let v=value?.trimmingCharacters(in:.whitespacesAndNewlines),!v.isEmpty,
+                  result[field]?.contains(where:{$0.caseInsensitiveCompare(v) == .orderedSame}) != true else{return}
+            result[field,default:[]].append(v)
+        }
+        add("vendor",vendor);add("material",material);add("name",name);add("colorName",colorName)
+        add("weight",netGrams.map{String($0)});add("diameter",diameter.map{String($0)})
+        add("tolerance",toleranceMM.map{String($0)});add("density",density.map{String($0)})
+        add("code",articleCode);add("printedSN",printedLabelSN)
+        for v in articleCandidates{add("code",v)}
+        for v in printedLabelSNCandidates ?? []{add("printedSN",v)}
+        add("sku",sku);add("ean",ean);add("filamentCode",filamentCode)
+        if let isRefill{add("form",isRefill ? "Refill":"Komplettrolle")}
+        if let a=bedMin,let b=bedMax{add("bed","\(a)–\(b)")}
+        if let a=dryingC,let b=dryingHours{add("drying","\(a) °C / \(b) h")}
+        if let a=spoolHeatBelow{add("spoolHeat",String(a))}
+        for band in nozzleBands{add(Self.nozzleKey(band),"\(band.min)–\(band.max)")}
+        if nozzleBands.isEmpty,let a=nozzleMin,let b=nozzleMax{add("nozzle","\(a)–\(b)")}
+        return result
+    }
+    mutating func setReading(_ field:String,_ value:String) {
+        func range(_ v:String)->(Int,Int)? {
+            let pair=v.split(separator:"–")
+            guard pair.count==2,let a=Int(pair[0]),let b=Int(pair[1]) else{return nil}
+            return (a,b)
+        }
+        switch field {
+        case "name":name=value
+        case "material":material=value
+        case "vendor":vendor=value
+        case "colorName":colorName=value
+        case "weight":netGrams=Double(value)
+        case "diameter":diameter=Double(value)
+        case "density":density=Double(value)
+        case "tolerance":toleranceMM=Double(value)
+        case "code":articleCode=value;articleCandidates=[value]
+        case "printedSN":printedLabelSN=value;printedLabelSNCandidates=[value]
+        case "form":isRefill=(value=="Refill")
+        case "sku":sku=value
+        case "ean":ean=value
+        case "filamentCode":filamentCode=value
+        case "spoolHeat":spoolHeatBelow=Int(value)
+        case "bed":if let (a,b)=range(value){bedMin=a;bedMax=b}
+        case "drying":
+            let parts=value.split(separator:" ")
+            if parts.count==5,let c=Int(parts[0]),let h=Double(parts[3]){dryingC=c;dryingHours=h}
+        default:
+            guard field.hasPrefix("nozzle"),let (a,b)=range(value) else{return}
+            let speed=range(String(field.dropFirst(7)))
+            let band=LabelTemperatureBand(min:a,max:b,speedMin:speed?.0,speedMax:speed?.1)
+            if let i=nozzleBands.firstIndex(where:{Self.nozzleKey($0)==field}){nozzleBands[i]=band}
+            else{nozzleBands.append(band)}
+            nozzleMin=nozzleBands.first?.min;nozzleMax=nozzleBands.first?.max
+        }
+    }
+}
+
 public struct EnrollmentDraft:Codable,Equatable {
     public let draftID:UUID
     public let origin:String
@@ -285,26 +378,91 @@ public extension EnrollmentDraft {
     private func positive(_ value:String?)->Bool {
         guard let value=value,let number=Double(value.replacingOccurrences(of:",",with:".")) else{return false};return number.isFinite && number>0
     }
+    var labelConflicts:[LabelConflict]{labelFacts?.unresolved ?? []}
+    var labelSourceLines:[String] {
+        guard let facts=labelFacts else{return []}
+        let sources=facts.fieldSources ?? [:]
+        return sources.keys.sorted().map{LabelFacts.title($0)+" · "+(sources[$0] ?? []).joined(separator:", ")}
+    }
+    private func enteredLabelValues()->[String:String] {
+        var result=["name":name,"material":material,"vendor":vendor ?? "","code":code,
+                    "printedSN":printedLabelSN ?? "","colorName":color?.name ?? ""]
+        if let form{result["form"]=form == .refillPack ? "Refill":"Komplettrolle"}
+        for (field,input) in [("diameter",diameterText),("weight",Optional(labelNet)),("density",densityText)] {
+            if let input {result[field]=IntakeDraftPolicy.number(input).map{String($0)} ?? input}
+        }
+        return result.filter{!$0.value.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty}
+    }
+    private mutating func applyLabelValue(_ field:String,_ value:String){
+        switch field {
+        case "name":name=value
+        case "material":material=value
+        case "vendor":vendor=value
+        case "code":code=value
+        case "printedSN":printedLabelSN=value
+        case "diameter":diameterText=value
+        case "density":densityText=value;densityProvenance=nil;confirmedDensityEstimate=false
+        case "weight":labelNet=value;confirmedRemaining=false
+        case "form":
+            form=value=="Refill" ? .refillPack:.spool
+            if form == .refillPack{carrierKind=nil}
+        case "colorName":
+            // Text never establishes an RGB value. A different explicit choice needs a fresh swatch.
+            if let selected=color,selected.name.caseInsensitiveCompare(value) != .orderedSame{color=nil}
+        default:break
+        }
+    }
     mutating func absorbLabel(_ facts:LabelFacts) {
-        var incoming=facts
         confirmedLabelEvidence=false
-        if (incoming.printedLabelSNCandidates ?? []).contains(where:{$0.caseInsensitiveCompare(code) == .orderedSame}) {code=""}
-        if !code.isEmpty,!incoming.articleCandidates.isEmpty,!incoming.articleCandidates.contains(where:{$0.caseInsensitiveCompare(code) == .orderedSame}){
-            incoming.articleCandidates.append(code);incoming.articleCode=nil;code=""
+        var merged=labelFacts ?? LabelFacts()
+        let current=enteredLabelValues()
+        let prior=merged.readings
+        let photo=(merged.photoCount ?? (labelFacts==nil ? 0:1))+1
+        let source="Foto \(photo)"
+        var sources=merged.fieldSources ?? [:]
+        var conflicts=merged.unresolved ?? []
+        let incoming=facts.readings
+        for key in incoming.keys.sorted() {
+            var options:[String]=[]
+            func add(_ value:String){
+                if !options.contains(where:{$0.caseInsensitiveCompare(value) == .orderedSame}){options.append(value)}
+            }
+            if let value=current[key]{
+                add(value)
+                if prior[key]?.contains(value) != true{sources[key]=["Eingabe"]}
+            }
+            if let pending=conflicts.first(where:{$0.id==key}){
+                pending.options.forEach(add)
+            }else if current[key]==nil{
+                (prior[key] ?? []).forEach(add)
+            }
+            (incoming[key] ?? []).forEach(add)
+            guard let chosen=options.first else{continue}
+            if sources[key]==nil,prior[key] != nil{sources[key]=["Entwurf"]}
+            sources[key,default:[]].append(source)
+            if options.count>1 {
+                conflicts.removeAll{$0.id==key}
+                let title=LabelFacts.title(key)+" · "+(sources[key] ?? []).joined(separator:", ")
+                conflicts.append(LabelConflict(id:key,title:title,options:options))
+                continue
+            }
+            merged.setReading(key,chosen)
+            if current[key]==nil,key != "form"{applyLabelValue(key,chosen)}
         }
-        if let current=printedLabelSN,let recognized=facts.printedLabelSN,current != recognized {
-            var choices=incoming.printedLabelSNCandidates ?? [];if !choices.contains(current){choices.append(current)}
-            incoming.printedLabelSNCandidates=choices;incoming.printedLabelSN=nil;printedLabelSN=nil
-        }
-        labelFacts=incoming
-        if printedLabelSN==nil{printedLabelSN=incoming.printedLabelSN}
-        if name.isEmpty{name=facts.name ?? ""}
-        if material.isEmpty{material=facts.material ?? ""}
-        if code.isEmpty{code=incoming.articleCode ?? ""}
-        if labelNet.isEmpty,let n=facts.netGrams{labelNet=String(n)}
-        if diameterText==nil,let d=facts.diameter{diameterText=String(d)}
-        if vendor==nil{vendor=facts.vendor}
-        if densityText==nil,let d=facts.density{densityText=String(d)}
+        merged.fieldSources=sources;merged.photoCount=photo
+        merged.unresolved=conflicts.isEmpty ? nil:conflicts
+        merged.alternatives=nil
+        labelFacts=merged
+    }
+    mutating func resolveLabelConflict(_ id:String,choosing value:String){
+        guard var facts=labelFacts,let conflict=facts.unresolved?.first(where:{$0.id==id}),conflict.options.contains(value) else{return}
+        facts.setReading(id,value)
+        if enteredLabelValues()[id] != value{applyLabelValue(id,value)}
+        facts.unresolved?.removeAll{$0.id==id}
+        if facts.unresolved?.isEmpty==true{facts.unresolved=nil}
+        facts.fieldSources?[id,default:[]].append("Auswahl bestätigt")
+        labelFacts=facts
+        confirmedLabelEvidence=false
     }
     var catalogFacts:LabelFacts {
         var facts=LabelFacts()

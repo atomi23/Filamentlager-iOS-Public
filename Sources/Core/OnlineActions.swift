@@ -93,7 +93,7 @@ public struct ProductEditOperation:Codable,Equatable {
         return request
     }
 }
-public struct ProductReceipt:Decodable {
+public struct ProductReceipt:Codable,Equatable {
     public let status:String
     public let operationID:String?
     public let serverID:String?
@@ -111,6 +111,7 @@ public struct ProductReceipt:Decodable {
     }
 }
 public struct PendingProductEdit:Codable,Identifiable,Equatable {
+    public var matchedReceipt:ProductReceipt?=nil
     public var id:String{operation.operationID}
     public let origin:String
     public let operation:ProductEditOperation

@@ -174,7 +174,8 @@ struct AliasReplacementInput:Identifiable {
             }
             }
         }else{
-            Text("QR-Wechsel ist für diesen aktuellen Serverstand nicht freigegeben. Keine neue ID, keine NFC-Änderung.")
+            Text("QR-Wechsel ist für diesen aktuellen Serverstand nicht freigegeben. Keine neue ID, keine NFC-Änderung. Offline bleibt der Bestand erhalten.")
+            big("Serverbeleg erneut lesen"){Task{await reload()}}.disabled(working || refreshing || model.aliasBusy || model.busy)
         }
         Button("Zurück"){dismiss()}.buttonStyle(.bordered)
     }
@@ -189,7 +190,8 @@ struct AliasReplacementInput:Identifiable {
     }
     @ViewBuilder private var activationPage:some View {
         Text("Auspacken und dauerhaft befestigen").font(.title2.bold())
-        Text("Die alte Folie entfernen, den aktuellen QR auf der Rolle anbringen und den eigenen NFC exakt auf diese aktuelle ID prüfen.")
+        Text("Die alte Folie entfernen, den aktuellen QR auf der Rolle anbringen und den eigenen NFC exakt auf diese aktuelle ID prüfen. Der derzeitige Server verlangt bei einem gewechselten QR zusätzlich einen eigenen NFC. Ohne NFC kann die Rolle inaktiv im Bestand bleiben.")
+        Button("Nur Bestand – später fertigstellen"){clearPhysicalProof();dismiss()}.buttonStyle(.bordered).disabled(working || model.aliasBusy)
         Toggle("Rolle ausgepackt, QR dauerhaft auf derselben Rolle",isOn:$physicalSame)
         Toggle("Alter QR und Verpackungsfolie entfernt",isOn:$removedOld)
         proofControls
@@ -266,7 +268,9 @@ struct AliasReplacementInput:Identifiable {
         await handle(progress,op:op)
     }
     private func beginActivation() async {
-        guard scope,!working,let sid=serverID,let c=carrier,let label=c.aliasLabelID,(c.aliasGeneration ?? 0)>1,c.active==false else{return}
+        guard scope,!working,let sid=serverID,let c=carrier,let label=c.aliasLabelID,(c.aliasGeneration ?? 0)>1,c.active==false else{
+            clearPhysicalProof();page = .hold;message="Auspacken noch nicht serverbestätigt (offline oder aktueller QR nicht eindeutig). Bestand bleibt erhalten. Serverbeleg lesen und dieselbe Rolle erneut prüfen.";return
+        }
         working=true;defer{working=false}
         clearPhysicalProof()
         guard let l=await model.aliasLookup(label,host:origin,serverID:sid),let p=await model.aliasActivationPlan(label,host:origin,serverID:sid),

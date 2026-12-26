@@ -17,7 +17,7 @@ checks={
 "refresh ticket":"let readID=UUID()" in refresh and "finishRead(g:g,id:readID)" in refresh,
 "read context after awaits":refresh.count("readCurrent(g:g,host:host,epoch:epoch,id:readID)") >= 6,
 "quiet cancellation":"InventoryReadLifecycle.isCancellation(error)" in refresh and "markStale()" in refresh,
-"actual outage retained":"Server nicht erreichbar" in refresh and "Offline" in refresh,
+"actual outage retained":"WorkflowFailure.classify(error).explanation" in refresh and "Letzter gespeicherter Bestand" in refresh and "restoreVisibleCache()" in refresh,
 "explicit replay guarded":"if allowReplay" not in refresh and "await replayEdits" not in refresh and "onlyID:String" in replay and "lifecycle.accepts(epoch,cancelled:Task.isCancelled)" in refresh,
 "replay before/after request exact epoch":replay.count("lifecycle.accepts(epoch,cancelled:Task.isCancelled)") >= 3 and "markAttempt" in replay and "acceptReceipt" in replay,
 "no optimistic sync inactive":"lastSync=coreStarted" in refresh and "lastSync=(foreground" not in refresh,
