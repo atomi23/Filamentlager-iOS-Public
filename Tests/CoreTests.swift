@@ -2303,7 +2303,11 @@ extension CoreTests {
         var slotState:[String:Any]=["revision":1,"slots":[],"rows":[row]]
         var carrierState:[String:Any]=["fixture":false,"errors":[],"carrier_errors":[],"carriers":[carrier],"packs":[]]
         func check(stock:[Any]=[],manual:Bool=false,alias:Bool=false)throws->Carrier? {
-            VisualColorStructuralScope.carrier(spoolID:732,productID:731,stock:try decodeLocal([Spool].self,stock.isEmpty ? [item]:stock),slots:try decodeLocal(SlotState.self,slotState),carriers:try decodeLocal(CarrierState.self,carrierState),manualBlocked:manual,aliasBlocked:alias)
+            let rawStock: [Any] = stock.isEmpty ? [item as Any] : stock
+            let decodedStock: [Spool] = try decodeLocal([Spool].self,rawStock)
+            let decodedSlots: SlotState = try decodeLocal(SlotState.self,slotState)
+            let decodedCarriers: CarrierState = try decodeLocal(CarrierState.self,carrierState)
+            return VisualColorStructuralScope.carrier(spoolID:732,productID:731,stock:decodedStock,slots:decodedSlots,carriers:decodedCarriers,manualBlocked:manual,aliasBlocked:alias)
         }
         XCTAssertEqual(try check()?.id,"HC-ABCDEF0123456789")
         var moved=item;moved["location"]="A1";XCTAssertNil(try check(stock:[moved]))
