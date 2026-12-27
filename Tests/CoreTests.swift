@@ -1710,6 +1710,44 @@ final class AliasReplacementContractTests:XCTestCase {
         placed=[["printer_id":1,"slot":"T0","spool_id":17]];XCTAssertFalse(try valid());placed=[]
         XCTAssertTrue(try valid())
     }
+    func testAliasDetailDisplaysExactCurrentLabelNotStableIdentity() throws {
+        let token=String(repeating:"a",count:64),carrierToken=String(repeating:"b",count:64)
+        let stock=[try decode(Spool.self,["id":17,"archived":false])]
+        let canonical=endpoint.carrierURL(new)!.absoluteString
+        var carrier:[String:Any]=["carrier_id":old,"current_fill_id":17,"epoch":1,"active":true,"attachment_status":"PERMANENT","history":[["fill_id":17,"epoch":1]],"label":["kind":"carrier","id":new,"url":canonical,"nfc_url":canonical]]
+        var row:[String:Any]=["id":17,"hl_id":"HL-000017","archived":false,"rfid_protected":false,"native_bambu_tagged":false,"possibly_device_location":false,"carrier_id":old,"carrier_active":true,"carrier_current":true,"carrier_assign_blocked":false,"local_manual_slot":"T0"]
+        var revision=7
+        var duplicates:[[String:Any]]=[]
+        func scope(fresh:Bool=true,pending:Bool=false,fixture:Bool=false)throws->AliasDetailLabelScope? {
+            let raw:[String:Any]=["schema":"hc-alias-central-v2","server_id":server,"enabled":true,"fixture_only":fixture,"revision":revision,"snapshot_token":token,"carrier_snapshot_token":carrierToken,"fixture":false,"errors":[] as [String],"carrier_errors":[] as [String],"carriers":[carrier]+duplicates,"packs":[] as [[String:Any]],"slots":[] as [[String:Any]],"rows":[row]]
+            return AliasDetailLabelPolicy.scope(projection:try decode(AliasProjection.self,raw),endpoint:endpoint,serverID:server,rowIdentity:token,spoolID:17,stock:stock,fresh:fresh,pending:pending)
+        }
+        var lookup:[String:Any]=["schema":"hc-label-replacement-core-v1","server_id":server,"enabled":true,"fixture_only":false,"status":"CURRENT","label_id":new,"stable_carrier_id":old,"generation":2,"fill_id":17,"epoch":1,"active":true,"attachment_status":"PERMANENT"]
+        let exact=try XCTUnwrap(try scope()) // Actual-shaped projection has no optional alias fields.
+        XCTAssertEqual(exact.labelID,new);XCTAssertEqual(exact.stableCarrierID,old);XCTAssertNotEqual(exact.labelID,exact.stableCarrierID)
+        let pin=try XCTUnwrap(AliasDetailLabelPolicy.confirms(scope:exact,lookup:try decode(AliasReplacementLabel.self,lookup),current:try scope()))
+        XCTAssertEqual(pin.scope.canonicalURL,canonical);XCTAssertEqual(pin.generation,2)
+        XCTAssertNil(try scope(fresh:false));XCTAssertNil(try scope(pending:true));XCTAssertNil(try scope(fixture:true))
+        revision=8;XCTAssertNil(AliasDetailLabelPolicy.confirms(scope:exact,lookup:try decode(AliasReplacementLabel.self,lookup),current:try scope()));revision=7
+        row["carrier_current"]=false;XCTAssertNil(try scope());row["carrier_current"]=true
+        row["carrier_assign_blocked"]=true;XCTAssertNil(try scope());row["carrier_assign_blocked"]=false
+        duplicates=[carrier];XCTAssertNil(try scope());duplicates=[]
+        carrier["active"]=false;XCTAssertNil(try scope());carrier["active"]=true
+        carrier["attachment_status"]="PACKAGING_FOIL";XCTAssertNil(try scope());carrier["attachment_status"]="PERMANENT"
+        carrier["alias_status"]="REPLACEMENT_PENDING";XCTAssertNil(try scope());carrier.removeValue(forKey:"alias_status")
+        carrier["label"]=["kind":"carrier","id":new,"url":canonical,"nfc_url":endpoint.carrierURL(old)!.absoluteString];XCTAssertNil(try scope());carrier["label"]=["kind":"carrier","id":new,"url":canonical,"nfc_url":canonical]
+        lookup["status"]="RETIRED";XCTAssertNil(AliasDetailLabelPolicy.confirms(scope:exact,lookup:try decode(AliasReplacementLabel.self,lookup),current:try scope()));lookup["status"]="CURRENT"
+        lookup["stable_carrier_id"]=new;XCTAssertNil(AliasDetailLabelPolicy.confirms(scope:exact,lookup:try decode(AliasReplacementLabel.self,lookup),current:try scope()));lookup["stable_carrier_id"]=old
+        lookup["generation"]=1;XCTAssertNil(AliasDetailLabelPolicy.confirms(scope:exact,lookup:try decode(AliasReplacementLabel.self,lookup),current:try scope()));lookup["generation"]=2
+        lookup["active"]=false;XCTAssertNil(AliasDetailLabelPolicy.confirms(scope:exact,lookup:try decode(AliasReplacementLabel.self,lookup),current:try scope()));lookup["active"]=true
+        lookup["fixture_only"]=true;XCTAssertNil(AliasDetailLabelPolicy.confirms(scope:exact,lookup:try decode(AliasReplacementLabel.self,lookup),current:try scope()));lookup["fixture_only"]=false
+        // A genuinely current same-ID generation-one role remains read-only and exact, not a guessed migration.
+        let sameURL=endpoint.carrierURL(old)!.absoluteString
+        carrier["label"]=["kind":"carrier","id":old,"url":sameURL,"nfc_url":sameURL]
+        lookup["label_id"]=old;lookup["generation"]=1
+        let same=try XCTUnwrap(try scope())
+        XCTAssertEqual(AliasDetailLabelPolicy.confirms(scope:same,lookup:try decode(AliasReplacementLabel.self,lookup),current:try scope())?.generation,1)
+    }
     func testPhysicalProofIsModeAndIdentityBound()throws {
         let canonical=endpoint.carrierURL(new)!.absoluteString
         for mode in [AliasReplacementMode.foil,.legacyTestFoil,.permanent] {

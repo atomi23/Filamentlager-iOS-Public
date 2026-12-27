@@ -6,9 +6,9 @@ struct StockDetailInput:Identifiable {
     let spoolID:Int
 }
 private enum StockDetailAction:Identifiable {
-    case edit,placement,carrier,existingCarrier(CarrierSetupInput),label(AssignmentInput),pack,refill(String),qr(ExactExistingLabelReprint),nfc(GuidedActiveNFCIdentity),bambu(String),review,spoolDesign,aliasReplacement,visualColor(VisualColorProof)
+    case edit,placement,carrier,existingCarrier(CarrierSetupInput),label(AssignmentInput),pack,refill(String),qr(ExactExistingLabelReprint),nfc(GuidedActiveNFCIdentity),bambu(String),review,spoolDesign,aliasReplacement,aliasPlacement(AliasDetailLabelPin),visualColor(VisualColorProof)
     var id:String {
-        switch self{case .edit:return "edit";case .placement:return "placement";case .carrier:return "carrier";case .existingCarrier:return "existing-carrier";case .label:return "label";case .pack:return "pack";case .refill:return "refill";case .qr:return "qr";case .nfc:return "nfc";case .bambu:return "bambu";case .review:return "review";case .spoolDesign:return "spool-design";case .aliasReplacement:return "alias-replacement";case .visualColor:return "visual-color"}
+        switch self{case .edit:return "edit";case .placement:return "placement";case .carrier:return "carrier";case .existingCarrier:return "existing-carrier";case .label:return "label";case .pack:return "pack";case .refill:return "refill";case .qr:return "qr";case .nfc:return "nfc";case .bambu:return "bambu";case .review:return "review";case .spoolDesign:return "spool-design";case .aliasReplacement:return "alias-replacement";case .aliasPlacement:return "alias-placement";case .visualColor:return "visual-color"}
     }
 }
 /// A stock tap only reads existing information. Changed data is handled by explicit contextual editors.
@@ -23,9 +23,9 @@ private enum StockDetailAction:Identifiable {
     private var protectedOriginal:Bool{row?.rfidProtected==true || row?.nativeBambuTagged==true}
     private var fresh:Bool{input.origin==model.origin && model.verifiedServerID != nil && !model.busy && !model.dataMutationBusy && !model.mutationBusy}
     private var activeCarrier:Carrier?{let matches=(model.carriers?.carriers ?? []).filter{$0.currentFillID==input.spoolID && $0.active};return matches.count==1 ? matches.first:nil}
-    private var ownURL:URL?{guard fresh,!protectedOriginal,let carrier=activeCarrier else{return nil};return model.ownNFC(carrier)}
+    private var ownURL:URL?{guard fresh,!protectedOriginal,!model.aliasDetailRequired(input.spoolID),let carrier=activeCarrier else{return nil};return model.ownNFC(carrier)}
     private var canEdit:Bool{guard input.origin==model.origin,row != nil,!protectedOriginal,let mobile=model.mobileRow(input.spoolID),mobile.valid,mobile.editable else{return false};return !mobile.allowedFields.isEmpty}
-    private var canPlace:Bool{guard fresh,!protectedOriginal,!model.aliasRequiresV2(input.spoolID),let row=row else{return false};return row.eligible || row.localManualSlot != nil || row.manualBambuSlot != nil}
+    private var canPlace:Bool{guard fresh,!protectedOriginal,!model.aliasDetailRequired(input.spoolID),let row=row else{return false};return row.eligible || row.localManualSlot != nil || row.manualBambuSlot != nil}
     private var originalAlias:BatchLabel?{guard fresh,let ep=model.endpoint else{return nil};return BambuAliasPolicy.label(endpoint:ep,stock:model.stock,state:model.slots,spoolID:input.spoolID,fresh:model.freshPhysical,reviewConfirmed:model.reviewFresh && model.reviewState?.confirmedIDs.contains(input.spoolID)==true)}
     private var reviewRow:InventoryReviewRow?{model.reviewState?.rows.first(where:{$0.id==input.spoolID && !$0.archived})}
     @State private var printedLabel:SpoolPrintedLabelSN?
@@ -41,6 +41,26 @@ private enum StockDetailAction:Identifiable {
     @State private var visualChecking=false
     @State private var visualRetrying=false
     @Environment(\.scenePhase) private var visualScenePhase
+    @State private var aliasDetailPin:AliasDetailLabelPin?
+    @State private var aliasDetailReadRequest:Lager.AliasDetailRequest?
+    @State private var aliasDetailTicket=UUID()
+    @State private var aliasDetailChecking=false
+    private var aliasDetailRequest:Lager.AliasDetailRequest? {
+        guard visualScenePhase == .active,model.aliasDetailRequired(input.spoolID) else{return nil}
+        return model.aliasDetailRequest(origin:input.origin,spoolID:input.spoolID)
+    }
+    private var currentAliasDetailPin:AliasDetailLabelPin? {
+        guard let pin=aliasDetailPin,let request=aliasDetailRequest,request==aliasDetailReadRequest,pin.scope==request.scope else{return nil}
+        return pin
+    }
+    private func refreshAliasDetail(_ request:Lager.AliasDetailRequest?) async {
+        let ticket=UUID();aliasDetailTicket=ticket;aliasDetailPin=nil;aliasDetailReadRequest=nil;aliasDetailChecking=false
+        guard let request=request else{return}
+        aliasDetailChecking=true
+        let pin=await model.readAliasDetail(request)
+        guard aliasDetailTicket==ticket,!Task.isCancelled,aliasDetailRequest==request else{return}
+        aliasDetailChecking=false;aliasDetailPin=pin;aliasDetailReadRequest=request
+    }
     private var currentVisualProof:VisualColorProof? {
         guard let proof=visualProof,visualScenePhase == .active,proof.snapshot.spoolID==input.spoolID,proof.origin==input.origin,model.visualColorProofCurrent(proof) else{return nil};return proof
     }
@@ -127,6 +147,7 @@ private enum StockDetailAction:Identifiable {
             Button("Abbrechen",role:.cancel){}
         }message:{Text("Nur diese tatsächliche Rolle: "+(spool?.hl ?? "unbekannt")+(carrierKindState?.isOriginalScope==true ? ". Ich bestätige eine vollständige physische Originalspule. Original-RFID, Druckerzuordnung, Gewicht und Bestand bleiben unverändert.":". Keine Stilllegung, kein neuer QR, keine Bestandsänderung."))}
          .task{model.claimVisualDetailPriority(spoolID:input.spoolID,owner:visualPriorityOwner,host:input.origin);await model.userRefresh();await refreshVisualColor();await refreshLabelEvidence()}
+        .task(id:aliasDetailRequest){await refreshAliasDetail(aliasDetailRequest)}
         .onChange(of:visualScenePhase){phase in if phase != .active{clearVisualProof()}else{Task{await model.autoRefreshIfNeeded();await refreshVisualColor()}}}
         .onChange(of:model.origin){_ in clearVisualProof()}
         .onDisappear{model.releaseVisualDetailPriority(spoolID:input.spoolID,owner:visualPriorityOwner,host:input.origin);nfc.cancel();clearVisualProof()}
@@ -180,7 +201,22 @@ private enum StockDetailAction:Identifiable {
     private func labelStatus(_ s:Spool)->some View {VStack(alignment:.leading,spacing:6){
         Text("QR & NFC").font(.headline)
         let holders=(model.carriers?.carriers ?? []).filter{$0.currentFillID==s.id}
-        if holders.count==1,let c=holders.first,let ep=model.endpoint,let link=ep.carrierURL(c.id),RollInfoPolicy.resolve(link.absoluteString,endpoint:ep,stock:model.stock,carriers:model.carriers) == .carrier(c.id,s.id,c.active){Text(c.id).font(.caption.monospaced());Text(c.attachmentText).font(.caption);Text("QR und NFC zeigen auf denselben HC-Träger; physischer Sticker nicht automatisch geprüft.").font(.caption).foregroundStyle(.secondary)
+        let aliasNeeded=model.aliasDetailRequired(s.id)
+        if aliasNeeded {
+            if let pin=currentAliasDetailPin {
+                Text(pin.scope.labelID).font(.caption.monospaced())
+                Label("Aktiv - zentral bestätigt",systemImage:"checkmark.circle.fill").font(.caption).foregroundStyle(.green)
+                Text("QR und NFC verweisen zentral auf diese aktuelle HC-ID; physischer Sticker nicht automatisch geprüft.").font(.caption).foregroundStyle(.secondary)
+                Text("Bestehende Rolle und Etikett bleiben unverändert.").font(.caption).foregroundStyle(.secondary)
+            }else if !protectedOriginal,model.aliasDetailHasContinuation(s.id){
+                Text("Etikett- oder Verpackungsvorgang noch offen. Aktuellen Serverbeleg prüfen.").font(.caption).foregroundStyle(.orange)
+                actionButton("Offenen Etikettvorgang prüfen",icon:"arrow.left.arrow.right"){action = .aliasReplacement}
+            }else{
+                Text(aliasDetailChecking ? "Aktueller HC wird serverseitig geprüft." : "Aktuelle HC-Zuordnung noch nicht eindeutig bestätigt. Serverstand erneut lesen; kein neues Etikett zuordnen.").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        else if !fresh{Text("Etikettstatus nicht aktuell bestätigt. Serverstand erneut lesen.").font(.caption).foregroundStyle(.secondary)}
+        else if holders.count==1,let c=holders.first,let ep=model.endpoint,let link=ep.carrierURL(c.id),RollInfoPolicy.resolve(link.absoluteString,endpoint:ep,stock:model.stock,carriers:model.carriers) == .carrier(c.id,s.id,c.active){Text(c.id).font(.caption.monospaced());Text(c.attachmentText).font(.caption);Text("QR und NFC zeigen auf denselben HC-Träger; physischer Sticker nicht automatisch geprüft.").font(.caption).foregroundStyle(.secondary)
             if c.isPackagingFoil{Text("Noch eingeschweißt (zentral bestätigt); inaktiv, erst nach Auspacken optional NFC.").font(.caption)}
             if !c.active,!model.aliasRequiresV2(s.id){
                 actionButton(c.isPackagingFoil ? "Verpackung / Auspacken":"Verpackungszustand wählen",icon:"shippingbox"){if let setup=model.existingCarrierAttachmentInput(c){action = .existingCarrier(setup)}}.disabled(!model.canOpenExistingCarrierAttachment(c))
@@ -199,10 +235,7 @@ private enum StockDetailAction:Identifiable {
                 Text("Vorhandenen vorgedruckten QR scannen oder HC-Code eingeben. Noch eingeschweißt: QR auf Folie, kein NFC.").font(.caption).foregroundStyle(.secondary)
             }
         }
-        if !protectedOriginal,model.aliasRequiresV2(s.id){
-            actionButton("Etikettwechsel / Auspacken fortsetzen",icon:"arrow.left.arrow.right"){action = .aliasReplacement}
-        }
-        if let pin=model.existingLabelForReprint(spoolID:s.id){
+        if !aliasNeeded,fresh,let pin=model.existingLabelForReprint(spoolID:s.id){
             actionButton("QR-Sticker fehlt / beschädigt",icon:"qrcode"){action = .qr(pin)}
             Text("Gleichen Code anzeigen oder optional nachdrucken; keine neue ID.").font(.caption)
             if !protectedOriginal,holders.count==1{actionButton("QR gegen anderen HC tauschen / Folie korrigieren",icon:"arrow.left.arrow.right"){action = .aliasReplacement}}
@@ -214,8 +247,13 @@ private enum StockDetailAction:Identifiable {
         if canEdit {actionButton("Daten bearbeiten",icon:"pencil"){action = .edit}}
         actionButton("Spulendesign auswählen",icon:"paintpalette"){action = .spoolDesign}
         if canPlace {actionButton("Rolle zuweisen / umsetzen",icon:"arrow.left.arrow.right"){action = .placement}}
-        if fresh,!protectedOriginal,model.carriers?.carriers.contains(where:{$0.currentFillID==s.id}) != true,reviewRow?.reviewStatus != "CONFIRMED",model.canStartCarrier(spoolID:s.id){actionButton("Etikett einrichten",icon:"qrcode"){action = .carrier}}
-        if fresh,model.freshPhysical,!protectedOriginal,!model.aliasRequiresV2(s.id),s.remainingWeight==0,let carrier=activeCarrier {
+        if let pin=currentAliasDetailPin,pin.generation>1 {
+            actionButton("Standort / Druckerplatz verwalten",icon:"arrow.left.arrow.right"){
+                guard currentAliasDetailPin==pin else{return};action = .aliasPlacement(pin)
+            }
+        }
+        if fresh,!protectedOriginal,!model.aliasDetailRequired(s.id),model.carriers?.carriers.contains(where:{$0.currentFillID==s.id}) != true,reviewRow?.reviewStatus != "CONFIRMED",model.canStartCarrier(spoolID:s.id){actionButton("Etikett einrichten",icon:"qrcode"){action = .carrier}}
+        if fresh,model.freshPhysical,!protectedOriginal,!model.aliasDetailRequired(s.id),s.remainingWeight==0,let carrier=activeCarrier {
             actionButton("Leere Rolle / Träger nachfüllen",icon:"arrow.clockwise"){
                 guard model.freshPhysical,activeCarrier?.id==carrier.id,activeCarrier?.currentFillID==s.id else{return}
                 action = .refill(carrier.id)
@@ -224,7 +262,7 @@ private enum StockDetailAction:Identifiable {
         if let url=ownURL {
             actionButton("Eigenen NFC beschreiben / erneuern",icon:"wave.3.right.circle"){if let identity=model.guidedActiveNFCIdentity(url),identity.spoolID==s.id{action = .nfc(identity)}}.disabled(!NFCController.available || model.guidedActiveNFCIdentity(url)==nil)
         }
-        if fresh,!protectedOriginal,model.canIssuePack(s.id) || model.carriers?.packs.contains(where:{$0.fillID==s.id && $0.state=="ready"})==true {actionButton("Refill-QR einrichten / anzeigen",icon:"qrcode"){action = .pack}}
+        if fresh,!protectedOriginal,!model.aliasDetailRequired(s.id),model.canIssuePack(s.id) || model.carriers?.packs.contains(where:{$0.fillID==s.id && $0.state=="ready"})==true {actionButton("Refill-QR einrichten / anzeigen",icon:"qrcode"){action = .pack}}
         if originalAlias != nil,let sid=model.verifiedServerID {actionButton("Bambu-Rolle kennzeichnen",icon:"tag"){action = .bambu(sid)}}
         if model.reviewFresh,reviewRow?.reviewStatus=="NEEDS_REVIEW"{actionButton("Vorhandene Rolle bestätigen",icon:"checklist"){action = .review}}
         if !canEdit{Text("Keine freigegebenen Spulendaten zum Ändern.").font(.caption).foregroundStyle(.secondary)}
@@ -254,6 +292,8 @@ private enum StockDetailAction:Identifiable {
                 if let sid=model.verifiedServerID,let row=model.reviewState?.rows.first(where:{$0.id==s.id && !$0.archived}){NativeInventoryReview(model:model,origin:input.origin,initialSpoolID:s.id,expectedServerID:sid,expectedRowIdentity:row.rowIdentity)}else{Text("Rollenidentität noch nicht eindeutig. Serverstand prüfen.")}
             case .spoolDesign:NativeSpoolDesignChoice(model:model,origin:input.origin,spoolID:s.id)
             case .aliasReplacement:AliasReplacementAvailabilityPage(model:model,nfc:nfc,origin:input.origin,spoolID:s.id)
+            case .aliasPlacement(let pin):
+                NavigationStack{ScrollView{AliasPlacementPage(model:model,nfc:nfc,origin:pin.scope.origin,spoolID:pin.scope.spoolID,expectedServerID:pin.scope.serverID,expectedDetail:pin,onBack:{action=nil}).padding(18)}.navigationTitle("Standort / Druckerplatz").navigationBarTitleDisplayMode(.inline)}
             case .visualColor(let proof):VisualColorOverlayEditor(model:model,proof:proof)
             }
         }else{Text("Server oder Rolle nicht mehr eindeutig.")}

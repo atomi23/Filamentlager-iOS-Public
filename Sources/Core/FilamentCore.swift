@@ -772,6 +772,7 @@ public struct SlotRow: Codable,Identifiable {
     public let packageForm:String?
     public let carrierID:String?
     public let carrierActive:Bool?
+    public let carrierCurrent:Bool?
     public let carrierAssignBlocked:Bool?
     public let nativeFilamentID:Int?
     public let remainingWeight:Double?
@@ -779,7 +780,7 @@ public struct SlotRow: Codable,Identifiable {
     public let nativeDBConfirmedGate:Int?
     enum CodingKeys:String,CodingKey {
         case id,archived
-        case hlID="hl_id",rfidProtected="rfid_protected",nativeBambuTagged="native_bambu_tagged",possiblyDeviceLocation="possibly_device_location",nativePrinterID="native_printer_id",localManualSlot="local_manual_slot",manualBambuSlot="manual_bambu_slot",packageForm="package_form",carrierID="carrier_id",carrierActive="carrier_active",carrierAssignBlocked="carrier_assign_blocked",nativeFilamentID="native_filament_id",remainingWeight="remaining_weight",nativeDBProjectionStatus="native_db_projection_status",nativeDBConfirmedGate="native_db_confirmed_gate"
+        case hlID="hl_id",rfidProtected="rfid_protected",nativeBambuTagged="native_bambu_tagged",possiblyDeviceLocation="possibly_device_location",nativePrinterID="native_printer_id",localManualSlot="local_manual_slot",manualBambuSlot="manual_bambu_slot",packageForm="package_form",carrierID="carrier_id",carrierActive="carrier_active",carrierCurrent="carrier_current",carrierAssignBlocked="carrier_assign_blocked",nativeFilamentID="native_filament_id",remainingWeight="remaining_weight",nativeDBProjectionStatus="native_db_projection_status",nativeDBConfirmedGate="native_db_confirmed_gate"
     }
     public var eligible:Bool { !archived && !rfidProtected && !possiblyDeviceLocation && nativePrinterID == nil }
     public var reference:String { if let c=carrierID,carrierActive==true {return c};return hlID }

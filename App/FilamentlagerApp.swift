@@ -383,6 +383,40 @@ enum BambuPlacementSaveResult:Equatable { case confirmed,pending,rejected }
               let slot=slots?.rows?.first(where:{$0.id==spoolID}),!slot.rfidProtected,slot.nativeBambuTagged != true else{return false}
         return aliasFresh
     }
+    struct AliasDetailRequest:Equatable {
+        let scope:AliasDetailLabelScope
+        let fetchedAt:Date
+    }
+    func aliasDetailRequired(_ spoolID:Int)->Bool {
+        if aliasRequiresV2(spoolID){return true}
+        return [carriers,aliasProjection?.state].compactMap{$0}.contains{state in
+            state.carriers.contains{c in
+                guard c.currentFillID==spoolID else{return false}
+                if c.aliasStatus != nil || c.aliasUpgradeRequired==true{return true}
+                if let labelID=c.label?.labelID{return labelID != c.id}
+                return false
+            }
+        }
+    }
+    func aliasDetailHasContinuation(_ spoolID:Int)->Bool {
+        guard aliasFresh,let sid=verifiedServerID else{return false}
+        if aliasJobs.contains(where:{$0.fillID==spoolID && $0.serverID==sid}){return true}
+        guard let c=aliasCarrier(spoolID:spoolID) else{return false}
+        return AliasUnpackCompletionPolicy.isPending(c) || (!c.active && c.attachmentStatus=="PACKAGING_FOIL" && (c.isPackagingFoil || c.aliasStatus=="CURRENT"))
+    }
+    func aliasDetailRequest(origin host:String,spoolID:Int)->AliasDetailRequest? {
+        guard host==origin,foreground,aliasFresh,!busy,!aliasBusy,!mutationBusy,!dataMutationBusy,let sid=verifiedServerID,let row=mobileRow(spoolID),row.valid,
+              let ep=endpoint,let p=aliasProjection,let at=aliasFetched,
+              let scope=AliasDetailLabelPolicy.scope(projection:p,endpoint:ep,serverID:sid,rowIdentity:row.rowIdentity,spoolID:spoolID,stock:stock,fresh:aliasFresh,pending:aliasPendingForRole(spoolID)) else{return nil}
+        return AliasDetailRequest(scope:scope,fetchedAt:at)
+    }
+    func readAliasDetail(_ request:AliasDetailRequest) async->AliasDetailLabelPin? {
+        let s=request.scope
+        guard aliasDetailRequest(origin:s.origin,spoolID:s.spoolID)==request,
+              let lookup=await aliasLookup(s.labelID,host:s.origin,serverID:s.serverID),!Task.isCancelled,
+              let current=aliasDetailRequest(origin:s.origin,spoolID:s.spoolID),current==request else{return nil}
+        return AliasDetailLabelPolicy.confirms(scope:s,lookup:lookup,current:current.scope)
+    }
     func aliasCanBegin(spoolID:Int)->Bool {
         guard foreground,storageReady,aliasFresh,!aliasBusy,!busy,!mutationBusy,!dataMutationBusy,aliasJobs.isEmpty,aliasPlacements.isEmpty,
               !hasShelfPendingWork(spoolID:spoolID),onlineCarrierEdits.isEmpty,onlinePoolEdits.isEmpty,onlineRefillEdits.isEmpty,

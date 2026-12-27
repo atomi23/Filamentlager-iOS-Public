@@ -239,6 +239,42 @@ public struct AliasProjection:Decodable {
         return matches.count==1 ? matches.first:nil
     }
 }
+/// Read-only detail identity. Never convertible to a stage, write, or placement pin.
+public struct AliasDetailLabelScope:Equatable {
+    public let origin:String,serverID:String,rowIdentity:String,stableCarrierID:String,labelID:String,canonicalURL:String
+    public let spoolID:Int,epoch:Int,revision:Int
+    public let carrierSnapshotToken:String,slotSnapshotToken:String
+    public let projectedGeneration:Int?
+}
+public struct AliasDetailLabelPin:Equatable {
+    public let scope:AliasDetailLabelScope
+    public let generation:Int
+}
+public enum AliasDetailLabelPolicy {
+    public static func scope(projection p:AliasProjection,endpoint ep:ServerEndpoint,serverID:String,rowIdentity:String,spoolID:Int,stock:[Spool],fresh:Bool,pending:Bool)->AliasDetailLabelScope? {
+        guard fresh,!pending,ep.origin.scheme=="https",UUID(uuidString:serverID) != nil,AliasWire.hash(rowIdentity),p.permits(serverID),
+              stock.filter({$0.id==spoolID && $0.archived != true}).count==1,let physicalSpool=stock.first(where:{$0.id==spoolID && $0.archived != true}),
+              let revision=p.state.revision,revision>=0,p.placement.slots.revision==revision,
+              let carrierToken=p.state.carrierSnapshotToken,AliasWire.hash(carrierToken),let slotToken=p.placement.slots.snapshotToken,AliasWire.hash(slotToken),
+              let c=p.carrier(fill:spoolID),c.active,c.attachmentStatus=="PERMANENT",c.release==nil,c.epoch>0,
+              c.aliasStageOp==nil,c.aliasStatus==nil || c.aliasStatus=="CURRENT",c.stableCarrierID==nil || c.stableCarrierID==c.id,
+              ServerEndpoint.validCarrier(c.id),let label=c.label,label.kind=="carrier",let id=label.labelID,
+              let url=ep.carrierURL(id),label.url==url.absoluteString,label.nfcURL==url.absoluteString,
+              c.aliasLabelID==nil || c.aliasLabelID==id,c.aliasGeneration.map({id==c.id ? $0==1:$0>1}) ?? true,
+              c.history?.filter({$0.fillID==spoolID && $0.epoch==c.epoch}).count==1,
+              p.state.carriers.filter({$0.id==c.id || $0.id==id || $0.label?.labelID==id || $0.aliasLabelID==id || $0.currentFillID==spoolID}).count==1,
+              let rows=p.placement.slots.rows?.filter({$0.id==spoolID}),rows.count==1,let row=rows.first,
+              row.hlID==physicalSpool.hl,row.carrierID==c.id,row.carrierActive==true,row.carrierCurrent==true,row.carrierAssignBlocked==false,!row.archived,!row.rfidProtected,row.nativeBambuTagged==false else{return nil}
+        return AliasDetailLabelScope(origin:ep.origin.absoluteString,serverID:serverID,rowIdentity:rowIdentity,stableCarrierID:c.id,labelID:id,canonicalURL:url.absoluteString,spoolID:spoolID,epoch:c.epoch,revision:revision,carrierSnapshotToken:carrierToken,slotSnapshotToken:slotToken,projectedGeneration:c.aliasGeneration)
+    }
+    public static func confirms(scope:AliasDetailLabelScope,lookup:AliasReplacementLabel,current:AliasDetailLabelScope?)->AliasDetailLabelPin? {
+        guard current==scope,lookup.schema=="hc-label-replacement-core-v1",lookup.enabled==true,lookup.fixtureOnly==false,lookup.serverID==scope.serverID,
+              lookup.status=="CURRENT",lookup.labelID==scope.labelID,lookup.stableCarrierID==scope.stableCarrierID,
+              lookup.fillID==scope.spoolID,lookup.epoch==scope.epoch,lookup.active==true,lookup.attachmentStatus=="PERMANENT",lookup.stageOp==nil,
+              let generation=lookup.generation,(scope.labelID==scope.stableCarrierID ? generation==1:generation>1),scope.projectedGeneration==nil || scope.projectedGeneration==generation else{return nil}
+        return AliasDetailLabelPin(scope:scope,generation:generation)
+    }
+}
 public struct AliasPlan:Decodable {
     public let serverID:String
     public let snapshotToken:String

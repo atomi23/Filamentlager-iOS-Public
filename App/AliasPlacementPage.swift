@@ -10,6 +10,7 @@ import Combine
     let spoolID:Int
     let expectedServerID:String?
     var expectedUnpack:AliasReplacementIdentity?=nil
+    var expectedDetail:AliasDetailLabelPin?=nil
     let onBack:()->Void
     @State private var pin:AliasV2PlacementPin?
     @State private var readingNFC=false
@@ -25,7 +26,9 @@ import Combine
     private var localReadContext:Bool{origin==model.origin && expectedServerID != nil && (model.verifiedServerID==nil || sameServer) && scenePhase != .background}
     private var knownPlacement:AliasKnownPlacement?{
         guard sameServer else{return nil}
-        return model.aliasCurrentManualPlacement(spoolID:spoolID,expected:expectedUnpack)
+        guard let known=model.aliasCurrentManualPlacement(spoolID:spoolID,expected:expectedUnpack) else{return nil}
+        if let detail=expectedDetail, (known.origin != detail.scope.origin || known.serverID != detail.scope.serverID || known.fillID != detail.scope.spoolID || known.stableCarrierID != detail.scope.stableCarrierID || known.labelID != detail.scope.labelID || known.epoch != detail.scope.epoch || known.generation != detail.generation){return nil}
+        return known
     }
     @State private var proofRequest=UUID()
     @State private var selected:Choice?
@@ -220,6 +223,7 @@ import Combine
             let result=await model.aliasPlacementScanResult(spoolID:spoolID,raw:value)
             guard request==proofRequest,scenePhase == .active,sameServer else{working=false;return}
             pin=result.pin
+            if let detail=expectedDetail,let p=pin,(p.origin != detail.scope.origin || p.serverID != detail.scope.serverID || p.fillID != detail.scope.spoolID || p.stableCarrierID != detail.scope.stableCarrierID || p.labelID != detail.scope.labelID || p.epoch != detail.scope.epoch || p.generation != detail.generation){pin=nil;message="Rollenidentitaet hat sich geaendert. Nichts gesendet.";working=false;return}
             if let expected=expectedUnpack,let p=pin,(p.serverID != expected.serverID || p.labelID != expected.newLabelID || p.stableCarrierID != expected.stableCarrierID || p.fillID != expected.fillID || p.epoch != expected.epoch || p.generation != expected.generation+1){pin=nil;message="Rollenidentitaet hat sich geaendert. Nichts gesendet.";working=false;return}
             if let p=pin{
                 let k=await model.readCarrierKind(spoolID:p.fillID)
