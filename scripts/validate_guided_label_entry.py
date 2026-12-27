@@ -29,5 +29,5 @@ class GuidedLabelEntry(unittest.TestCase):
  def test_visible_version(self):
   v=F.split("private var appVersionDescription",1)[1].split("private var appVersionSection",1)[0]
   self.assertNotIn("(Build",v)
-  self.assertIn("MARKETING_VERSION=0.2.10;CURRENT_PROJECT_VERSION=30",(P/"scripts/generate_project.py").read_text())
+  self.assertIn("MARKETING_VERSION=0.2.11;CURRENT_PROJECT_VERSION=31",(P/"scripts/generate_project.py").read_text())
 if __name__=="__main__":unittest.main()
