@@ -365,8 +365,13 @@ enum BambuPlacementSaveResult:Equatable { case confirmed,pending,rejected }
               onlineBambuManualEdits.isEmpty,pending==nil,
               let row=slots?.rows?.first(where:{$0.id==spoolID}),row.eligible,row.localManualSlot==nil,row.manualBambuSlot==nil,
               !row.rfidProtected,row.nativeBambuTagged != true,
-              let c=aliasCarrier(spoolID:spoolID),c.aliasStatus != "REPLACEMENT_PENDING" else{return false}
+              let c=aliasCarrier(spoolID:spoolID),!AliasUnpackCompletionPolicy.isPending(c) else{return false}
         return c.currentFillID==spoolID
+    }
+    func aliasUnpackCompletionReady(_ i:AliasReplacementIdentity,host:String,rowIdentity:String)->Bool {
+        guard aliasRoleMatches(origin:host,serverID:i.serverID,spoolID:i.fillID,rowIdentity:rowIdentity),
+              aliasCanBegin(spoolID:i.fillID),let c=aliasCarrier(spoolID:i.fillID) else{return false}
+        return AliasUnpackCompletionPolicy.canContinue(completed:i,serverID:verifiedServerID,carrier:c,slots:aliasProjection?.placement.slots,fresh:aliasFresh,pending:aliasPendingForRole(i.fillID))
     }
     func aliasUnpackInput(spoolID:Int)->AliasUnpackInput? {
         guard aliasCanBegin(spoolID:spoolID),let sid=verifiedServerID,let row=mobileRow(spoolID),row.valid,

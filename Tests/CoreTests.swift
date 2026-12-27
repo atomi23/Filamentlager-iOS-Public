@@ -1682,6 +1682,34 @@ final class AliasReplacementContractTests:XCTestCase {
         current["active"]=false;readback["new"]=current
         XCTAssertEqual(AliasReplacementProgress.evaluate(try decode(AliasReplacementReadback.self,readback),for:i,stage:op,proof:job.id,commit:commit),.hold)
     }
+    func testVerifiedUnpackCompletionResumesOnlyExactUnownedCurrentRole() throws {
+        let token=String(repeating:"a",count:64)
+        let marker=try decode(AliasReplacementIdentity.self,["serverID":server,"stableCarrierID":old,"oldLabelID":old,"newLabelID":new,"fillID":17,"epoch":1,"generation":1,"mode":"UNPACK_REPLACE"])
+        var c:[String:Any]=["carrier_id":old,"stable_carrier_id":old,"current_fill_id":17,"epoch":1,"active":true,"attachment_status":"PERMANENT","alias_status":"CURRENT","label_id":new,"label_generation":2]
+        var row:[String:Any]=["id":17,"hl_id":"HL-000017","archived":false,"rfid_protected":false,"native_bambu_tagged":false,"possibly_device_location":false,"carrier_id":old,"carrier_active":true]
+        var placed:[[String:Any]]=[]
+        func valid(_ fresh:Bool=true,_ pending:Bool=false,_ completed:AliasReplacementIdentity?=nil,_ sid:String?=nil,includeMarker:Bool=true)throws->Bool {
+            let state=try decode(SlotState.self,["revision":1,"snapshot_token":token,"rows":[row],"slots":placed])
+            return AliasUnpackCompletionPolicy.canContinue(completed:includeMarker ? (completed ?? marker):nil,serverID:sid ?? server,carrier:try decode(Carrier.self,c),slots:state,fresh:fresh,pending:pending)
+        }
+        XCTAssertFalse(try valid(includeMarker:false)) // no commit evidence, no automatic continuation
+        XCTAssertFalse(try valid(false)) // initial refresh failed; marker remains in the view
+        XCTAssertTrue(try valid()) // successful fresh retry with unchanged marker after foreground reload
+        XCTAssertFalse(try valid(true,true))
+        XCTAssertFalse(try valid(true,false,nil,stage))
+        c["label_id"]=old;XCTAssertFalse(try valid());c["label_id"]=new
+        c["epoch"]=2;XCTAssertFalse(try valid());c["epoch"]=1
+        c["label_generation"]=3;XCTAssertFalse(try valid());c["label_generation"]=2
+        c["active"]=false;XCTAssertFalse(try valid());c["active"]=true
+        c["attachment_status"]="UNPACK_REPLACEMENT_PENDING";XCTAssertFalse(try valid());XCTAssertTrue(AliasUnpackCompletionPolicy.isPending(try decode(Carrier.self,c)));c["attachment_status"]="PERMANENT"
+        c["alias_status"]="UNPACK_REPLACEMENT_PENDING";XCTAssertFalse(try valid());c["alias_status"]="CURRENT"
+        c["current_fill_id"]=18;XCTAssertFalse(try valid());c["current_fill_id"]=17
+        row["native_printer_id"]=1;XCTAssertFalse(try valid());row.removeValue(forKey:"native_printer_id")
+        row["manual_bambu_slot"]="AMS-1";XCTAssertFalse(try valid());row.removeValue(forKey:"manual_bambu_slot")
+        row["local_manual_slot"]="T0";XCTAssertFalse(try valid());row.removeValue(forKey:"local_manual_slot")
+        placed=[["printer_id":1,"slot":"T0","spool_id":17]];XCTAssertFalse(try valid());placed=[]
+        XCTAssertTrue(try valid())
+    }
     func testPhysicalProofIsModeAndIdentityBound()throws {
         let canonical=endpoint.carrierURL(new)!.absoluteString
         for mode in [AliasReplacementMode.foil,.legacyTestFoil,.permanent] {

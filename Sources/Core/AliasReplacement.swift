@@ -95,6 +95,24 @@ public struct AliasReplacementIdentity:Codable,Equatable {
         return mode.onFoil ? customNFC==nil:customNFC==canonical
     }
 }
+/// Only a verified session completion can resume the guided placement screen. This
+/// is navigation authority, not physical QR or printer mutation authority.
+public enum AliasUnpackCompletionPolicy {
+    public static func isPending(_ carrier:Carrier)->Bool {
+        carrier.aliasStatus=="REPLACEMENT_PENDING" || carrier.aliasStatus=="UNPACK_REPLACEMENT_PENDING" || carrier.attachmentStatus=="UNPACK_REPLACEMENT_PENDING"
+    }
+    public static func canContinue(completed:AliasReplacementIdentity?,serverID:String?,carrier:Carrier?,slots:SlotState?,fresh:Bool,pending:Bool)->Bool {
+        guard fresh,!pending,let i=completed,i.valid,i.mode == .unpackReplace,serverID==i.serverID,
+              let c=carrier,!isPending(c),c.aliasStatus=="CURRENT",c.aliasStageOp==nil,
+              c.active,c.attachmentStatus=="PERMANENT",c.id==i.stableCarrierID,c.stableCarrierID==i.stableCarrierID,
+              c.aliasLabelID==i.newLabelID,c.aliasGeneration==i.generation+1,c.epoch==i.epoch,c.currentFillID==i.fillID,
+              let slots=slots,let rows=slots.rows?.filter({$0.id==i.fillID}),rows.count==1,let row=rows.first,
+              row.eligible,row.nativeBambuTagged==false,row.localManualSlot==nil,row.manualBambuSlot==nil,
+              row.carrierID==i.stableCarrierID,row.carrierActive==true,
+              !slots.slots.contains(where:{$0.spoolID==i.fillID}) else{return false}
+        return true
+    }
+}
 public struct AliasReplacementReceipt:Decodable {
     public let schema:String
     public let status:String

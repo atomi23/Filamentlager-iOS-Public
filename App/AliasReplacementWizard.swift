@@ -38,6 +38,7 @@ struct AliasUnpackInput:Equatable {
     @State private var rowIdentity:String?
     @State private var mode:AliasReplacementMode?
     @State private var unpackChoice:AliasUnpackInput?
+    @State private var completedUnpack:AliasReplacementIdentity?
     @State private var identity:AliasReplacementIdentity?
     @State private var lookup:AliasReplacementLabel?
     @State private var plan:AliasPlan?
@@ -356,13 +357,20 @@ struct AliasUnpackInput:Equatable {
         }
         working=false
         if model.aliasPlacementJob(spoolID) != nil{page = .placement;return}
-        if carrier?.aliasStatus=="REPLACEMENT_PENDING"{page = .hold;message="Ein anderer Originalvorgang ist offen. Bitte am ursprünglichen Gerät fortsetzen.";return}
+        if let current=carrier,AliasUnpackCompletionPolicy.isPending(current){page = .hold;message="Ein anderer Originalvorgang ist offen. Bitte am ursprünglichen Gerät fortsetzen.";return}
+        if let completed=completedUnpack{resumeCompletedUnpack(completed);return}
         if page == .done{return}
         if let pin=initialUnpack{
             guard model.aliasUnpackInput(spoolID:spoolID)==pin else{page = .hold;message="Auspackwechsel nicht freigegeben. Keine neue ID zuordnen.";return}
             choose(.unpackReplace);return
         }
         page = .entry;message=""
+    }
+    private func resumeCompletedUnpack(_ i:AliasReplacementIdentity){
+        guard completedUnpack==i,scope,let row=rowIdentity,model.aliasUnpackCompletionReady(i,host:origin,rowIdentity:row) else {
+            page = .hold;message="Etikettwechsel bestaetigt. Aktuellen Stand derselben Rolle fuer den Druckerplatz erneut pruefen.";return
+        }
+        page = .placement;message="Neuer QR und eigener NFC zentral bestaetigt. Druckerplatz waehlen."
     }
     private func handle(_ result:AliasReplacementProgress,op:AliasDurableOperation) async {
         clearPhysicalProof();identity=op.replacement
@@ -371,12 +379,13 @@ struct AliasUnpackInput:Equatable {
         case .needsPhysicalProof:page = .attach;message="Neuen QR mit derselben Rolle physisch verbinden."
         case .needsCommit:page = .commit;message="Physische Prüfung zentral belegt."
         case .finished:
+            if let i=op.replacement,op.action == .commit,i.mode == .unpackReplace {
+                completedUnpack=i;page = .hold;message="Exakter Serverbeleg verifiziert. Aktuellen Rollenstand pruefen."
+                await model.refresh(allowReplay:false)
+                resumeCompletedUnpack(i);return
+            }
             doneFoil=op.action != .activate && op.replacement?.mode.onFoil==true;page = .done;message="Exakter Serverbeleg verifiziert."
             await model.refresh(allowReplay:false)
-            if let i=op.replacement,i.mode == .unpackReplace,scope,let c=carrier,c.active,c.attachmentStatus=="PERMANENT",
-               c.id==i.stableCarrierID,c.aliasLabelID==i.newLabelID,c.aliasGeneration==i.generation+1,c.epoch==i.epoch,c.currentFillID==i.fillID {
-                page = .placement
-            }
         }
     }
 }
