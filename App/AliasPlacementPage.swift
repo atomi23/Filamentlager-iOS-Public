@@ -8,16 +8,25 @@ import Combine
     @ObservedObject var nfc:NFCController
     let origin:String
     let spoolID:Int
+    let expectedServerID:String?
     var expectedUnpack:AliasReplacementIdentity?=nil
     let onBack:()->Void
     @State private var pin:AliasV2PlacementPin?
     @State private var readingNFC=false
     @State private var nfcRequest=UUID()
+    @State private var nfcSessionID:UUID?
     @State private var pendingNFCURI:String?
     @State private var changeExisting=false
-    @State private var exactCompletedReceipt=false
+    @State private var exactCompletedPlacement:AliasKnownPlacement?
     @State private var checkingExisting=false
-    private var knownPlacement:AliasKnownPlacement?{model.aliasCurrentManualPlacement(spoolID:spoolID,expected:expectedUnpack)}
+    private var sameServer:Bool{origin==model.origin && expectedServerID != nil && expectedServerID==model.verifiedServerID}
+    // CoreNFC transient inactivity clears server freshness. Retain only the session-bound
+    // raw URI; actual admission still requires a newly verified exact server after refresh.
+    private var localReadContext:Bool{origin==model.origin && expectedServerID != nil && (model.verifiedServerID==nil || sameServer) && scenePhase != .background}
+    private var knownPlacement:AliasKnownPlacement?{
+        guard sameServer else{return nil}
+        return model.aliasCurrentManualPlacement(spoolID:spoolID,expected:expectedUnpack)
+    }
     @State private var proofRequest=UUID()
     @State private var selected:Choice?
     @State private var camera=false
@@ -37,8 +46,8 @@ import Combine
         case wm(String,SlotAction),bambu(BambuManualSlot,BambuManualAction),releaseEmpty,refill
     }
     private var projection:AliasV2PlacementProjection?{model.aliasProjection?.placement}
-    private var ready:Bool{guard let p=pin else{return false};return model.aliasPlacementReady(p) && !working}
-    private var pending:AliasV2PlacementPending?{model.aliasPlacementJob(spoolID)}
+    private var ready:Bool{guard sameServer,let p=pin else{return false};return model.aliasPlacementReady(p) && !working}
+    private var pending:AliasV2PlacementPending?{sameServer ? model.aliasPlacementJob(spoolID):nil}
     private var currentCarrier:Carrier?{model.aliasCarrier(spoolID:spoolID)}
     private var current:Slot?{projection.flatMap{PlacementPolicy.currentLocalSlot(state:$0.slots,spoolID:spoolID)}}
     private var wmTargets:[Slot]{projection.map{PlacementPolicy.eligibleTargets(state:$0.slots,spoolID:spoolID)} ?? []}
@@ -61,7 +70,9 @@ import Combine
     }
     var body:some View {
         VStack(alignment:.leading,spacing:14){
-            if let job=pending{recovery(job)}
+            if !localReadContext{Text("Server oder Rollenidentitaet nicht mehr bestaetigt. Bitte Ansicht neu oeffnen.")}
+            else if !sameServer{Text("Serverstand wird geprueft.");Button("Serverstand erneut lesen"){Task{await refreshExisting()}}.buttonStyle(.bordered).disabled(checkingExisting || working || readingNFC)}
+            else if let job=pending{recovery(job)}
             else if done{Label("Serverbestätigung verifiziert",systemImage:"checkmark.circle.fill").font(.title2.bold());big("Fertig"){onBack()}}
             else if !changeExisting,let known=knownPlacement{alreadyAssigned(known)}
             else if checkingExisting{Text("Aktuellen Rollenplatz pruefen").font(.title2.bold())}
@@ -81,17 +92,23 @@ import Combine
         }.sheet(isPresented:$camera,onDismiss:{if let v=raw{raw=nil;accept(v)}}){CodeScanner{v in raw=v;camera=false}}
         .sheet(isPresented:$shelf){if let s=model.stock.first(where:{$0.id==spoolID}){NativeMobileEditor(model:model,nfc:nfc,input:model.editInput(s))}}
         .task{if let job=pending{await recover(job,retry:false)}else{await refreshExisting()}}
-        .onReceive(nfc.$result.compactMap{$0}){value in
-            guard readingNFC,scenePhase != .background,origin==model.origin else{return}
-            readingNFC=false;pendingNFCURI=value
+        .onReceive(nfc.$placementReadResult.compactMap{$0}){value in
+            guard AliasPlacementNFCPolicy.accepts(expected:nfcSessionID,observed:value.sessionID,reading:readingNFC,background:scenePhase == .background,sameServer:localReadContext) else{return}
+            readingNFC=false;nfcSessionID=nil;pendingNFCURI=value.uri
             if scenePhase == .active{consumeNFC()}
         }
         .onChange(of:scenePhase){phase in
-            if phase == .background{resetPhysicalProof();exactCompletedReceipt=false;done=false}
+            if phase == .background{resetPhysicalProof();exactCompletedPlacement=nil;done=false}
             else if phase == .inactive && !readingNFC && pendingNFCURI==nil{resetPhysicalProof()}
             else if phase == .active{if pendingNFCURI != nil{consumeNFC()}else if !readingNFC{Task{await refreshExisting()}}}
         }
-        .onChange(of:model.origin){_ in resetPhysicalProof();exactCompletedReceipt=false}
+        .onChange(of:model.origin){_ in resetPhysicalProof();exactCompletedPlacement=nil}
+        .onChange(of:model.verifiedServerID){sid in
+            exactCompletedPlacement=nil
+            if sid==nil && localReadContext && (readingNFC || pendingNFCURI != nil || working){return}
+            if sid != expectedServerID{resetPhysicalProof()}
+        }
+        .onChange(of:knownPlacement){known in if exactCompletedPlacement != known{exactCompletedPlacement=nil}}
         .onDisappear{resetPhysicalProof()}
     }
     private func big(_ title:String,_ action:@escaping()->Void)->some View {
@@ -100,22 +117,24 @@ import Combine
     @ViewBuilder private func alreadyAssigned(_ known:AliasKnownPlacement)->some View {
         Label("Bereits zentral zugeordnet",systemImage:"checkmark.circle.fill").font(.title2.bold()).foregroundStyle(.green)
         Text(known.slot=="EXT" ? "Bambu - externe Zufuhr":"Bambu AMS "+known.slot).font(.headline)
-        Text(exactCompletedReceipt ? "Originalvorgang und aktueller Serverstand bestaetigt.":"Aktueller Serverstand und derselbe Rollenplatz bestaetigt.").font(.caption)
+        Text(exactCompletedPlacement==known ? "Originalvorgang und aktueller Serverstand bestaetigt.":"Aktueller Serverstand und derselbe Rollenplatz bestaetigt.").font(.caption)
         big("Fertig"){onBack()}
         Button("Rolle entnommen / Zuordnung aendern"){changeExisting=true;resetPhysicalProof()}.buttonStyle(.bordered)
     }
     private func refreshExisting() async {
-        guard origin==model.origin,scenePhase == .active,!working,!checkingExisting,!readingNFC,pendingNFCURI==nil,pending==nil else{return}
+        guard localReadContext,scenePhase == .active,!working,!checkingExisting,!readingNFC,pendingNFCURI==nil,pending==nil else{return}
         checkingExisting=true;defer{checkingExisting=false}
         await model.refresh(allowReplay:false)
-        guard origin==model.origin,scenePhase == .active,!working,let known=knownPlacement else{exactCompletedReceipt=false;return}
+        guard sameServer,scenePhase == .active,!working,let known=knownPlacement else{exactCompletedPlacement=nil;return}
         let verified=await model.aliasVerifiedCompletedPlacement(spoolID:spoolID,known:known)
-        guard origin==model.origin,scenePhase == .active,knownPlacement==known else{exactCompletedReceipt=false;return}
-        exactCompletedReceipt=verified
+        guard sameServer,scenePhase == .active,knownPlacement==known else{exactCompletedPlacement=nil;return}
+        exactCompletedPlacement=verified ? known:nil
     }
     private func startNFCRead(){
-        guard origin==model.origin,scenePhase == .active,!working,!checkingExisting,NFCController.available else{return}
-        resetPhysicalProof();scanPack=false;readingNFC=true;nfc.read(requireURI:true)
+        guard sameServer,scenePhase == .active,!working,!checkingExisting,NFCController.available else{return}
+        resetPhysicalProof();scanPack=false
+        guard let session=nfc.readPlacementURI() else{message="NFC-Sitzung bereits aktiv oder nicht verfuegbar. Erneut versuchen.";return}
+        nfcSessionID=session;readingNFC=true
         let token=nfcRequest
         Task{
             try? await Task.sleep(nanoseconds:45_000_000_000)
@@ -124,7 +143,7 @@ import Combine
         }
     }
     private func consumeNFC(){
-        guard scenePhase == .active,let value=pendingNFCURI else{return}
+        guard localReadContext,scenePhase == .active,let value=pendingNFCURI else{return}
         pendingNFCURI=nil;scanPack=false;accept(value)
     }
     private func select(_ c:Choice){
@@ -178,10 +197,10 @@ import Combine
         }
     }
     private func resetPhysicalProof(){
-        proofRequest=UUID();nfcRequest=UUID();if readingNFC || pendingNFCURI != nil{nfc.cancel()};readingNFC=false;pendingNFCURI=nil;pin=nil;selected=nil;confirmed=false;slotClear=false;historical=false;packID=nil;packQR=nil;kind=nil;raw=nil;camera=false
+        proofRequest=UUID();nfcRequest=UUID();if let id=nfcSessionID{nfc.cancelPlacementRead(id)};nfcSessionID=nil;readingNFC=false;pendingNFCURI=nil;pin=nil;selected=nil;confirmed=false;slotClear=false;historical=false;packID=nil;packQR=nil;kind=nil;raw=nil;camera=false
     }
     private func accept(_ value:String){
-        guard origin==model.origin,let ep=model.endpoint else{return}
+        guard localReadContext,let ep=model.endpoint else{return}
         if scanPack{
             guard ready,case .pack(let id)=ep.classify(value),ep.packURL(id)?.absoluteString==value else{message="Exakter RP-QR erforderlich.";return}
             packID=id;packQR=value;return
@@ -189,14 +208,22 @@ import Combine
         let request=UUID();proofRequest=request
         Task{
             working=true;await model.refresh(allowReplay:false)
+            // Auto foreground refresh may already be in progress. Do not lose a real
+            // hardware read solely because the parallel read has not completed yet.
+            for _ in 0..<20 {
+                if sameServer || !model.busy{break}
+                try? await Task.sleep(nanoseconds:250_000_000)
+                guard request==proofRequest,scenePhase == .active,localReadContext else{working=false;return}
+            }
+            guard request==proofRequest,scenePhase == .active,sameServer else{message="Serverstand konnte nicht frisch bestaetigt werden. Bitte erneut pruefen.";working=false;return}
             // Same aliasPlacementPin admission, with explicit failure classification.
             let result=await model.aliasPlacementScanResult(spoolID:spoolID,raw:value)
-            guard request==proofRequest,scenePhase == .active,origin==model.origin else{working=false;return}
+            guard request==proofRequest,scenePhase == .active,sameServer else{working=false;return}
             pin=result.pin
             if let expected=expectedUnpack,let p=pin,(p.serverID != expected.serverID || p.labelID != expected.newLabelID || p.stableCarrierID != expected.stableCarrierID || p.fillID != expected.fillID || p.epoch != expected.epoch || p.generation != expected.generation+1){pin=nil;message="Rollenidentitaet hat sich geaendert. Nichts gesendet.";working=false;return}
             if let p=pin{
                 let k=await model.readCarrierKind(spoolID:p.fillID)
-                guard request==proofRequest,scenePhase == .active,origin==model.origin else{working=false;return}
+                guard request==proofRequest,scenePhase == .active,sameServer else{working=false;return}
                 kind=k
             }
             switch result {
@@ -236,7 +263,7 @@ import Combine
         }
     }
     private func recover(_ job:AliasV2PlacementPending,retry:Bool) async {
-        guard !working else{return}
+        guard sameServer,!working else{return}
         working=true;await model.refresh(allowReplay:false)
         done=await model.retryAliasPlacement(job,allowPost:retry);working=false
         if !done{message=model.aliasStatus}

@@ -52,6 +52,19 @@ final class AliasV2PlacementAdapterTests:XCTestCase {
         wrong=heads;wrong[0]["status"]="CONFLICT_HOLD";XCTAssertNil(existing(p,try state(7,wrong)))
         wrong=heads;wrong[0]["status"]="MANUAL_CONFIRM_REQUIRED";wrong[0].removeValue(forKey:"spool_id");XCTAssertNil(existing(p,try state(7,wrong)))
     }
+    func testReceiptMarkerAndHardwareSessionFences()throws {
+        let marker=AliasKnownPlacement(origin:ep.origin.absoluteString,serverID:sid,stableCarrierID:stable,revision:7,slot:"A1",fillID:42,labelID:external,generation:2,epoch:1)
+        XCTAssertNotEqual(marker,AliasKnownPlacement(origin:ep.origin.absoluteString,serverID:sid,stableCarrierID:stable,revision:8,slot:"A1",fillID:42,labelID:external,generation:2,epoch:1))
+        XCTAssertNotEqual(marker,AliasKnownPlacement(origin:ep.origin.absoluteString,serverID:sid,stableCarrierID:stable,revision:7,slot:"EXT",fillID:42,labelID:external,generation:2,epoch:1))
+        XCTAssertNotEqual(marker,AliasKnownPlacement(origin:ep.origin.absoluteString,serverID:UUID().uuidString,stableCarrierID:stable,revision:7,slot:"A1",fillID:42,labelID:external,generation:2,epoch:1))
+        let id=UUID(),prior=UUID()
+        XCTAssertTrue(AliasPlacementNFCPolicy.accepts(expected:id,observed:id,reading:true,background:false,sameServer:true))
+        XCTAssertFalse(AliasPlacementNFCPolicy.accepts(expected:id,observed:prior,reading:true,background:false,sameServer:true))
+        XCTAssertFalse(AliasPlacementNFCPolicy.accepts(expected:nil,observed:id,reading:true,background:false,sameServer:true))
+        XCTAssertFalse(AliasPlacementNFCPolicy.accepts(expected:id,observed:id,reading:false,background:false,sameServer:true))
+        XCTAssertFalse(AliasPlacementNFCPolicy.accepts(expected:id,observed:id,reading:true,background:true,sameServer:true))
+        XCTAssertFalse(AliasPlacementNFCPolicy.accepts(expected:id,observed:id,reading:true,background:false,sameServer:false))
+    }
     func testScanAdmissionSharesExactCanonicalURIAndSeparateHoldReasons()throws {
         let p=try projection(),capability=try cap(),label=try lookup()
         func scan(_ value:String,_ info:AliasReplacementLabel?=nil,_ projectionValue:AliasV2PlacementProjection?=nil,fresh:Bool=true,fill:Int=42)->AliasPlacementScanResult {

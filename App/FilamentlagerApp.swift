@@ -290,9 +290,9 @@ enum BambuPlacementSaveResult:Equatable { case confirmed,pending,rejected }
         return AliasKnownPlacementPolicy.current(projection:p,capability:cap,bambu:b,endpoint:ep,serverID:sid,fillID:spoolID,expected:expected,fresh:aliasFresh && bambuManualFresh,pending:aliasPendingForRole(spoolID))
     }
     func aliasVerifiedCompletedPlacement(spoolID:Int,known:AliasKnownPlacement) async->Bool {
-        guard aliasCurrentManualPlacement(spoolID:spoolID)==known,let ep=endpoint,let sid=verifiedServerID,let cap=aliasCapability,
+        guard known.origin==origin,known.serverID==verifiedServerID,aliasCurrentManualPlacement(spoolID:spoolID)==known,let ep=endpoint,let sid=verifiedServerID,let cap=aliasCapability,
               let p=aliasProjection?.placement,let b=bambuManual else{return false}
-        let matches=(offline.aliasPlacementCompleted ?? []).filter{$0.matchedReceipt && $0.operation.pin.origin==origin && $0.operation.pin.serverID==sid && $0.operation.pin.fillID==spoolID && $0.operation.pin.labelID==known.labelID && $0.operation.pin.generation==known.generation && $0.operation.pin.epoch==known.epoch && $0.operation.bambu?.action == .assign && $0.operation.bambu?.slot==known.slot}
+        let matches=(offline.aliasPlacementCompleted ?? []).filter{$0.matchedReceipt && $0.operation.pin.origin==origin && $0.operation.pin.serverID==sid && $0.operation.pin.fillID==spoolID && $0.operation.pin.stableCarrierID==known.stableCarrierID && $0.operation.pin.labelID==known.labelID && $0.operation.pin.generation==known.generation && $0.operation.pin.epoch==known.epoch && $0.operation.bambu?.action == .assign && $0.operation.bambu?.slot==known.slot}
         guard matches.count==1,let job=matches.first else{return false}
         let g=generation,e=lifecycle.epoch
         guard let receipt=try? await LANClient(ep).aliasPlacementReceipt(job.operation),auxReadCurrent(g:g,epoch:e),aliasCurrentManualPlacement(spoolID:spoolID)==known,

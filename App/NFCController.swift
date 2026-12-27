@@ -2,11 +2,18 @@ import Foundation
 import CoreNFC
 import Combine
 
+struct PlacementNFCReadResult:Equatable {
+    let sessionID:UUID
+    let uri:String
+}
+
 final class NFCController: NSObject, ObservableObject, NFCNDEFReaderSessionDelegate {
     static var available: Bool { NFCNDEFReaderSession.readingAvailable }
     @Published private(set) var status = "Bereit"
     @Published private(set) var result: String?
     @Published private(set) var verifiedWriteURL:URL?
+    @Published private(set) var placementReadResult:PlacementNFCReadResult?
+    private var placementReadID:UUID?
     private var session:NFCNDEFReaderSession?
     private var writeURL:URL?
     private var replacementOldURL:URL?
@@ -18,6 +25,17 @@ final class NFCController: NSObject, ObservableObject, NFCNDEFReaderSessionDeleg
     private var guardedAuthorization:(@MainActor ()->Bool)?
     var hasGuardedWriteSession:Bool{guardedGate != nil && session != nil && !ending}
     func read(requireURI:Bool=false){start(nil,requireURI:requireURI)}
+    /// Never adopt or cancel an unrelated shared session. A token exists only if a new URI read really started.
+    func readPlacementURI()->UUID? {
+        guard Self.available,session==nil else{return nil}
+        let id=UUID()
+        start(nil,requireURI:true,placementID:id)
+        return session != nil && placementReadID==id ? id:nil
+    }
+    func cancelPlacementRead(_ id:UUID){
+        guard placementReadID==id else{return}
+        cancel()
+    }
     func write(_ url:URL,rewriteOwnMatching:Bool=false){start(url,rewriteOwnMatching:rewriteOwnMatching)}
     @MainActor func writeGuarded(_ url:URL,rewriteOwnMatching:Bool=false,authorization:@escaping @MainActor ()->Bool){
         guard authorization() else{status="Rollenidentität nicht mehr aktuell. Nichts geschrieben.";return}
@@ -31,10 +49,10 @@ final class NFCController: NSObject, ObservableObject, NFCNDEFReaderSessionDeleg
               base.carrierURL(oldID)==old,base.carrierURL(newID)==new else{return}
         start(new,oldReplacement:old)
     }
-    func cancel(){session?.invalidate();session=nil;writeURL=nil;replacementOldURL=nil;result=nil;verifiedWriteURL=nil;guardedSessionID=nil;guardedGate=nil;guardedAuthorization=nil}
-    private func start(_ url:URL?,rewriteOwnMatching:Bool=false,requireURI:Bool=false,oldReplacement:URL?=nil,authorization:(@MainActor ()->Bool)?=nil){
+    func cancel(){session?.invalidate();session=nil;placementReadID=nil;placementReadResult=nil;writeURL=nil;replacementOldURL=nil;result=nil;verifiedWriteURL=nil;guardedSessionID=nil;guardedGate=nil;guardedAuthorization=nil}
+    private func start(_ url:URL?,rewriteOwnMatching:Bool=false,requireURI:Bool=false,oldReplacement:URL?=nil,authorization:(@MainActor ()->Bool)?=nil,placementID:UUID?=nil){
         guard Self.available, session==nil else {status="NFC nicht verfügbar oder bereits aktiv";return}
-        ending=false;result=nil;verifiedWriteURL=nil;writeURL=url;replacementOldURL=oldReplacement;rewriteMatching=rewriteOwnMatching;requireURIRead=requireURI
+        ending=false;placementReadID=placementID;placementReadResult=nil;result=nil;verifiedWriteURL=nil;writeURL=url;replacementOldURL=oldReplacement;rewriteMatching=rewriteOwnMatching;requireURIRead=requireURI
         let s=NFCNDEFReaderSession(delegate:self, queue:DispatchQueue.main,invalidateAfterFirstRead:false)
         s.alertMessage=url == nil ? "NFC-Aufkleber an das iPhone halten":"Eigenen leeren oder bereits richtig beschrifteten HC-Tag anhalten"
         session=s
@@ -106,7 +124,7 @@ final class NFCController: NSObject, ObservableObject, NFCNDEFReaderSessionDeleg
     }
     func readerSession(_ session:NFCNDEFReaderSession,didInvalidateWithError error:Error){
         guard self.session === session else{return}
-        if !ending{status=diagnostic("NFC-Sitzung beendet",error)};self.session=nil;writeURL=nil;replacementOldURL=nil;guardedSessionID=nil;guardedGate=nil;guardedAuthorization=nil
+        if !ending{status=diagnostic("NFC-Sitzung beendet",error)};self.session=nil;placementReadID=nil;writeURL=nil;replacementOldURL=nil;guardedSessionID=nil;guardedGate=nil;guardedAuthorization=nil
     }
     func readerSession(_ session:NFCNDEFReaderSession,didDetectNDEFs messages:[NFCNDEFMessage]){
         guard self.session === session,!ending,writeURL==nil else{return}
@@ -121,7 +139,7 @@ final class NFCController: NSObject, ObservableObject, NFCNDEFReaderSessionDeleg
         }
         let text=record.wellKnownTypeURIPayload()?.absoluteString ?? (requireURIRead ? nil:record.wellKnownTypeTextPayload().0)
         guard let text else{finish(s,"Kein unterstützter eindeutiger NDEF-Inhalt");return}
-        result=text;finish(s,"NFC gelesen",ok:true)
+        if let id=placementReadID{placementReadResult=PlacementNFCReadResult(sessionID:id,uri:text)}else{result=text};finish(s,"NFC gelesen",ok:true)
     }
     func readerSession(_ s:NFCNDEFReaderSession,didDetect tags:[NFCNDEFTag]){
         guard !ending else{return}

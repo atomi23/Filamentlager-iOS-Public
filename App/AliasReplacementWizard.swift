@@ -134,7 +134,7 @@ struct AliasUnpackInput:Equatable {
     @ViewBuilder private var content:some View {
         switch page {
         case .entry:entryPage
-        case .placement:AliasPlacementPage(model:model,nfc:nfc,origin:origin,spoolID:spoolID,expectedUnpack:completedUnpack,onBack:{dismiss()})
+        case .placement:AliasPlacementPage(model:model,nfc:nfc,origin:origin,spoolID:spoolID,expectedServerID:serverID,expectedUnpack:completedUnpack,onBack:{dismiss()})
         case .reserve:
             Text("Neuen vorgedruckten QR scannen").font(.title2.bold())
             Text("Nur einen noch freien HC-Aufkleber. Noch nicht aufkleben.")

@@ -4,7 +4,7 @@ checks={
 'Sources/Core/AliasV2Placement.swift':['AliasPlacementScanResult','AliasKnownPlacementPolicy','MANUALLY_CONFIRMED','bambu.revision==projection.slots.revision','verifiedPhysicalURI'],
 'Sources/Core/OfflineStore.swift':['aliasPlacementCompleted'],
 'App/FilamentlagerApp.swift':['aliasPlacementCompleted','aliasCurrentManualPlacement','aliasPlacementScanResult','aliasVerifiedCompletedPlacement'],
-'App/AliasPlacementPage.swift':['nfc.read(requireURI:true)','pendingNFCURI','knownPlacement','alreadyAssigned','aliasPlacementScanResult'],
+'App/AliasPlacementPage.swift':['nfc.readPlacementURI()','pendingNFCURI','knownPlacement','alreadyAssigned','aliasPlacementScanResult'],
 'App/AliasReplacementWizard.swift':['aliasCurrentManualPlacement','completedUnpack==i'],
 }
 for f,tokens in checks.items():

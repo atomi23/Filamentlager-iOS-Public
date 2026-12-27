@@ -49,6 +49,10 @@ public struct AliasV2PlacementProjection:Decodable {
 
 /// Read-only status, not a physical identity pin or authorization to mutate a slot.
 public struct AliasKnownPlacement:Equatable {
+    public let origin:String
+    public let serverID:String
+    public let stableCarrierID:String
+    public let revision:Int
     public let slot:String
     public let fillID:Int
     public let labelID:String
@@ -68,7 +72,12 @@ public enum AliasKnownPlacementPolicy {
               physical.localManualSlot==nil,let slot=physical.manualBambuSlot,physical.nativeDBProjectionStatus==nil || physical.nativeDBProjectionStatus=="OFF",
               !projection.slots.slots.contains(where:{$0.spoolID==fillID}),
               bambu.slots.filter({$0.spoolID==fillID}).count==1,bambu.slots.contains(where:{$0.slot==slot && $0.spoolID==fillID && $0.status=="MANUALLY_CONFIRMED" && $0.observedOriginalSpoolID==nil}) else{return nil}
-        return AliasKnownPlacement(slot:slot,fillID:fillID,labelID:label,generation:generation,epoch:row.epoch)
+        return AliasKnownPlacement(origin:ep.origin.absoluteString,serverID:serverID,stableCarrierID:stable,revision:projection.slots.revision,slot:slot,fillID:fillID,labelID:label,generation:generation,epoch:row.epoch)
+    }
+}
+public enum AliasPlacementNFCPolicy {
+    public static func accepts(expected:UUID?,observed:UUID,reading:Bool,background:Bool,sameServer:Bool)->Bool {
+        reading && !background && sameServer && expected==observed
     }
 }
 /// Read-only scan outcome; distinguish a mismatched physical URI from a server or ownership hold.
