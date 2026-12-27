@@ -6,9 +6,9 @@ struct StockDetailInput:Identifiable {
     let spoolID:Int
 }
 private enum StockDetailAction:Identifiable {
-    case edit,placement,carrier,existingCarrier(CarrierSetupInput),label(AssignmentInput),pack,refill(String),qr(ExactExistingLabelReprint),nfc(GuidedActiveNFCIdentity),bambu(String),review,spoolDesign,aliasReplacement,aliasPlacement(AliasDetailLabelPin),visualColor(VisualColorProof)
+    case edit,placement,carrier,existingCarrier(CarrierSetupInput),label(AssignmentInput),pack,refill(String),qr(ExactExistingLabelReprint,AliasDetailLabelPin?),nfc(GuidedActiveNFCIdentity),bambu(String),review,spoolDesign,aliasReplacement,aliasSameIDReplacement(AliasDetailLabelPin),aliasPlacement(AliasDetailLabelPin),visualColor(VisualColorProof)
     var id:String {
-        switch self{case .edit:return "edit";case .placement:return "placement";case .carrier:return "carrier";case .existingCarrier:return "existing-carrier";case .label:return "label";case .pack:return "pack";case .refill:return "refill";case .qr:return "qr";case .nfc:return "nfc";case .bambu:return "bambu";case .review:return "review";case .spoolDesign:return "spool-design";case .aliasReplacement:return "alias-replacement";case .aliasPlacement:return "alias-placement";case .visualColor:return "visual-color"}
+        switch self{case .edit:return "edit";case .placement:return "placement";case .carrier:return "carrier";case .existingCarrier:return "existing-carrier";case .label:return "label";case .pack:return "pack";case .refill:return "refill";case .qr:return "qr";case .nfc:return "nfc";case .bambu:return "bambu";case .review:return "review";case .spoolDesign:return "spool-design";case .aliasReplacement:return "alias-replacement";case .aliasSameIDReplacement:return "alias-same-id-replacement";case .aliasPlacement:return "alias-placement";case .visualColor:return "visual-color"}
     }
 }
 /// A stock tap only reads existing information. Changed data is handled by explicit contextual editors.
@@ -235,10 +235,18 @@ private enum StockDetailAction:Identifiable {
                 Text("Vorhandenen vorgedruckten QR scannen oder HC-Code eingeben. Noch eingeschweißt: QR auf Folie, kein NFC.").font(.caption).foregroundStyle(.secondary)
             }
         }
-        if !aliasNeeded,fresh,let pin=model.existingLabelForReprint(spoolID:s.id){
-            actionButton("QR-Sticker fehlt / beschädigt",icon:"qrcode"){action = .qr(pin)}
+        if fresh,let pin=model.existingLabelForReprint(spoolID:s.id),
+           !aliasNeeded || AliasDetailLabelPolicy.permitsSameIDActions(pin:currentAliasDetailPin,current:aliasDetailRequest?.scope,reprint:pin){
+            let detail=aliasNeeded ? currentAliasDetailPin:nil
+            actionButton("QR-Sticker fehlt / beschädigt",icon:"qrcode"){
+                guard !aliasNeeded || AliasDetailLabelPolicy.permitsSameIDActions(pin:detail,current:aliasDetailRequest?.scope,reprint:pin) else{return}
+                action = .qr(pin,detail)
+            }
             Text("Gleichen Code anzeigen oder optional nachdrucken; keine neue ID.").font(.caption)
-            if !protectedOriginal,holders.count==1{actionButton("QR gegen anderen HC tauschen / Folie korrigieren",icon:"arrow.left.arrow.right"){action = .aliasReplacement}}
+            if !protectedOriginal,holders.count==1{actionButton("QR gegen anderen HC tauschen / Folie korrigieren",icon:"arrow.left.arrow.right"){
+                guard !aliasNeeded || AliasDetailLabelPolicy.permitsSameIDActions(pin:detail,current:aliasDetailRequest?.scope,reprint:pin) else{return}
+                if let detail=detail{action = .aliasSameIDReplacement(detail)}else{action = .aliasReplacement}
+            }}
             Text("Neuen vorgedruckten HC ersetzen ist noch nicht sicher serverseitig freigegeben. Bestehende Rolle und alte ID unverändert.").font(.caption).foregroundStyle(.secondary)
         }
     }}
@@ -285,13 +293,15 @@ private enum StockDetailAction:Identifiable {
                 if activeCarrier?.id==id,activeCarrier?.currentFillID==s.id{NativeRefillWorkflow(model:model,nfc:nfc,input:RefillSetupInput(origin:input.origin,carrierID:id))}
                 else{Text("Träger nicht mehr eindeutig; nichts geändert.")}
 
-            case .qr(let pin):DetailQRReprint(model:model,origin:input.origin,pin:pin)
+            case .qr(let pin,let expectedAliasDetail):DetailQRReprint(model:model,origin:input.origin,pin:pin,expectedAliasDetail:expectedAliasDetail)
             case .nfc(let identity):DetailNFCWriter(model:model,nfc:nfc,origin:input.origin,url:identity.url,expectedIdentity:identity)
             case .bambu(let sid):NavigationStack {ScrollView{BambuAliasWizard(model:model,origin:input.origin,serverID:sid,spoolID:s.id,onDone:{action=nil}).padding(18)}.navigationTitle("Bambu-Rolle kennzeichnen").navigationBarTitleDisplayMode(.inline)}
             case .review:
                 if let sid=model.verifiedServerID,let row=model.reviewState?.rows.first(where:{$0.id==s.id && !$0.archived}){NativeInventoryReview(model:model,origin:input.origin,initialSpoolID:s.id,expectedServerID:sid,expectedRowIdentity:row.rowIdentity)}else{Text("Rollenidentität noch nicht eindeutig. Serverstand prüfen.")}
             case .spoolDesign:NativeSpoolDesignChoice(model:model,origin:input.origin,spoolID:s.id)
             case .aliasReplacement:AliasReplacementAvailabilityPage(model:model,nfc:nfc,origin:input.origin,spoolID:s.id)
+            case .aliasSameIDReplacement(let pin):
+                AliasReplacementAvailabilityPage(model:model,nfc:nfc,origin:pin.scope.origin,spoolID:pin.scope.spoolID,expectedInputServerID:pin.scope.serverID,expectedInputRowIdentity:pin.scope.rowIdentity)
             case .aliasPlacement(let pin):
                 NavigationStack{ScrollView{AliasPlacementPage(model:model,nfc:nfc,origin:pin.scope.origin,spoolID:pin.scope.spoolID,expectedServerID:pin.scope.serverID,expectedDetail:pin,onBack:{action=nil}).padding(18)}.navigationTitle("Standort / Druckerplatz").navigationBarTitleDisplayMode(.inline)}
             case .visualColor(let proof):VisualColorOverlayEditor(model:model,proof:proof)

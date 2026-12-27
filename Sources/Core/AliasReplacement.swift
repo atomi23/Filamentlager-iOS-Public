@@ -251,6 +251,13 @@ public struct AliasDetailLabelPin:Equatable {
     public let generation:Int
 }
 public enum AliasDetailLabelPolicy {
+    /// Existing same-ID reprint and entry to the already guarded replacement wizard only.
+    /// Not a placement pin, NFC authority or permission to change server state.
+    public static func permitsSameIDActions(pin:AliasDetailLabelPin?,current:AliasDetailLabelScope?,reprint:ExactExistingLabelReprint)->Bool {
+        guard let pin=pin,pin.scope==current,pin.generation==1,pin.scope.labelID==pin.scope.stableCarrierID else{return false}
+        let s=pin.scope
+        return reprint.serverID==s.serverID && reprint.label.kind=="HC" && reprint.label.id==s.labelID && reprint.label.spoolID==s.spoolID && reprint.label.url.absoluteString==s.canonicalURL && reprint.epoch==s.epoch && reprint.active==true && reprint.foilOperationID==nil
+    }
     public static func scope(projection p:AliasProjection,endpoint ep:ServerEndpoint,serverID:String,rowIdentity:String,spoolID:Int,stock:[Spool],fresh:Bool,pending:Bool)->AliasDetailLabelScope? {
         guard fresh,!pending,ep.origin.scheme=="https",UUID(uuidString:serverID) != nil,AliasWire.hash(rowIdentity),p.permits(serverID),
               stock.filter({$0.id==spoolID && $0.archived != true}).count==1,let physicalSpool=stock.first(where:{$0.id==spoolID && $0.archived != true}),

@@ -170,6 +170,7 @@ struct DetailQRReprint:View {
     @Environment(\.dismiss) private var dismiss
     let origin:String
     let pin:ExactExistingLabelReprint
+    var expectedAliasDetail:AliasDetailLabelPin?=nil
     @State private var file:URL?
     @State private var preparedRevision:Int?
     @State private var printing=false
@@ -177,8 +178,13 @@ struct DetailQRReprint:View {
     @State private var now=Date()
     private let tick=Timer.publish(every:1,on:.main,in:.common).autoconnect()
     private var current:Bool {
-        origin==model.origin && now.timeIntervalSince(model.lastSync ?? .distantPast)<=45 &&
-        model.existingLabelForReprint(spoolID:pin.label.spoolID)==pin
+        guard origin==model.origin,now.timeIntervalSince(model.lastSync ?? .distantPast)<=45,
+              model.existingLabelForReprint(spoolID:pin.label.spoolID)==pin else{return false}
+        // A detail entry for an explicitly aliased generation-one role is not a legacy fallback.
+        if let expected=expectedAliasDetail {
+            return AliasDetailLabelPolicy.permitsSameIDActions(pin:expected,current:model.aliasDetailRequest(origin:origin,spoolID:pin.label.spoolID)?.scope,reprint:pin)
+        }
+        return true
     }
     private var canShare:Bool {current && file != nil && preparedRevision != nil && preparedRevision==model.carriers?.revision}
     var body:some View {

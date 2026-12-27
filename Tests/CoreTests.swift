@@ -1746,7 +1746,21 @@ final class AliasReplacementContractTests:XCTestCase {
         carrier["label"]=["kind":"carrier","id":old,"url":sameURL,"nfc_url":sameURL]
         lookup["label_id"]=old;lookup["generation"]=1
         let same=try XCTUnwrap(try scope())
-        XCTAssertEqual(AliasDetailLabelPolicy.confirms(scope:same,lookup:try decode(AliasReplacementLabel.self,lookup),current:try scope())?.generation,1)
+        carrier["alias_status"]="CURRENT";carrier["label_generation"]=1
+        let explicit=try XCTUnwrap(try scope())
+        let samePin=try XCTUnwrap(AliasDetailLabelPolicy.confirms(scope:explicit,lookup:try decode(AliasReplacementLabel.self,lookup),current:try scope()))
+        XCTAssertEqual(samePin.generation,1)
+        let reprint=ExactExistingLabelReprint(serverID:server,label:BatchLabel(id:old,url:endpoint.carrierURL(old)!,spoolID:17,kind:"HC"),epoch:1,active:true,foilOperationID:nil)
+        XCTAssertTrue(AliasDetailLabelPolicy.permitsSameIDActions(pin:samePin,current:try scope(),reprint:reprint))
+        XCTAssertFalse(AliasDetailLabelPolicy.permitsSameIDActions(pin:pin,current:exact,reprint:reprint))
+        XCTAssertFalse(AliasDetailLabelPolicy.permitsSameIDActions(pin:nil,current:try scope(),reprint:reprint))
+        XCTAssertFalse(AliasDetailLabelPolicy.permitsSameIDActions(pin:samePin,current:try scope(pending:true),reprint:reprint))
+        duplicates=[carrier];XCTAssertFalse(AliasDetailLabelPolicy.permitsSameIDActions(pin:samePin,current:try scope(),reprint:reprint));duplicates=[]
+        let wrongEpoch=ExactExistingLabelReprint(serverID:server,label:reprint.label,epoch:2,active:true,foilOperationID:nil)
+        XCTAssertFalse(AliasDetailLabelPolicy.permitsSameIDActions(pin:samePin,current:try scope(),reprint:wrongEpoch))
+        carrier["alias_status"]="REPLACEMENT_PENDING";XCTAssertFalse(AliasDetailLabelPolicy.permitsSameIDActions(pin:samePin,current:try scope(),reprint:reprint));carrier["alias_status"]="CURRENT"
+        XCTAssertFalse(samePin.generation>1)
+        XCTAssertNotEqual(same,explicit)
     }
     func testPhysicalProofIsModeAndIdentityBound()throws {
         let canonical=endpoint.carrierURL(new)!.absoluteString
