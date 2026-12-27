@@ -10,6 +10,13 @@ struct AliasReplacementInput:Identifiable {
     let scannedURL:URL
 }
 
+struct AliasUnpackInput:Equatable {
+    let origin:String,serverID:String,rowIdentity:String
+    let spoolID:Int
+    let stableID:String,oldLabelID:String
+    let epoch:Int,generation:Int
+}
+
 /// Guided, exact physical QR exchange and later unpacking. No automatic physical writes.
 @MainActor struct AliasReplacementAvailabilityPage:View {
     @ObservedObject var model:Lager
@@ -18,6 +25,7 @@ struct AliasReplacementInput:Identifiable {
     let spoolID:Int
     var onPlacement:(()->Void)?=nil
     var initialFreeQR:URL?=nil
+    var initialUnpack:AliasUnpackInput?=nil
     var expectedInputServerID:String?=nil
     var expectedInputRowIdentity:String?=nil
     @Environment(\.dismiss) private var dismiss
@@ -29,6 +37,7 @@ struct AliasReplacementInput:Identifiable {
     @State private var serverID:String?
     @State private var rowIdentity:String?
     @State private var mode:AliasReplacementMode?
+    @State private var unpackChoice:AliasUnpackInput?
     @State private var identity:AliasReplacementIdentity?
     @State private var lookup:AliasReplacementLabel?
     @State private var plan:AliasPlan?
@@ -70,7 +79,7 @@ struct AliasReplacementInput:Identifiable {
         return nil
     }
     private var needNFC:Bool {
-        page == .activate || identity?.mode == .permanent
+        page == .activate || identity.map{!$0.mode.onFoil}==true
     }
     private var physicalReady:Bool {
         scope && !working && !refreshing && physicalSame && removedOld && canonical != nil && qr==canonical?.absoluteString && (!needNFC || nfcProof==qr)
@@ -164,7 +173,8 @@ struct AliasReplacementInput:Identifiable {
             if c.active,(c.aliasGeneration ?? 0)>1{big("Standort / Drucker zuweisen"){page = .placement}}
             if model.aliasCanBegin(spoolID:spoolID){
             if c.active==false,c.attachmentStatus=="PACKAGING_FOIL" {
-                if (c.aliasGeneration ?? 0)>1{big("Ausgepackt – dauerhaft anbringen"){Task{await beginActivation()}}}
+                if model.aliasUnpackInput(spoolID:spoolID) != nil{big("Ausgepackt - neuen Sticker"){choose(.unpackReplace)}}
+                if (c.aliasGeneration ?? 0)>1{big("Ausgepackt - gleiche aktuelle HC-ID anbringen"){Task{await beginActivation()}}}
                 big("Noch eingeschweißt – neuen QR auf Folie"){choose(.foil)}
             }else if c.active,c.attachmentStatus=="PERMANENT"{
                 big("QR an dauerhaft beklebter Rolle ersetzen"){choose(.permanent)}
@@ -183,8 +193,8 @@ struct AliasReplacementInput:Identifiable {
         Text(identity?.mode.onFoil==true ? "QR auf Verpackungsfolie anbringen":"Neuen QR dauerhaft anbringen").font(.title2.bold())
         Text("Entferne den alten QR. Bringe den neuen bestätigten Sticker an genau derselben Rolle an.")
         if let i=identity{Text(i.newLabelID).font(.headline.monospaced())}
-        Toggle("Es ist dieselbe physische Rolle",isOn:$physicalSame)
-        Toggle("Alter QR entfernt oder nicht vorhanden",isOn:$removedOld)
+        Toggle(identity?.mode == .unpackReplace ? "Dieselbe ausgepackte Rolle, neuer QR dauerhaft angebracht":"Es ist dieselbe physische Rolle",isOn:$physicalSame)
+        Toggle(identity?.mode == .unpackReplace ? "Alte Folie und alter QR entfernt":"Alter QR entfernt oder nicht vorhanden",isOn:$removedOld)
         proofControls
         big("Physische Prüfung speichern"){Task{await prove()}}.disabled(!physicalReady)
     }
@@ -212,7 +222,7 @@ struct AliasReplacementInput:Identifiable {
         nfc.cancel();waitingRead=false;waitingWrite=false;camera=false;cameraRaw=nil;qr=nil;nfcProof=nil;physicalSame=false;removedOld=false;legacyTest=false;unpacked=false
     }
     private func choose(_ m:AliasReplacementMode){
-        guard scope,model.aliasCanBegin(spoolID:spoolID) else{return};clearPhysicalProof();mode=m;identity=nil;plan=nil;recovery=nil;activationPlan=nil;message="";page = .reserve
+        guard scope,model.aliasCanBegin(spoolID:spoolID),m != .unpackReplace || model.aliasUnpackInput(spoolID:spoolID) != nil else{return};clearPhysicalProof();unpackChoice=m == .unpackReplace ? model.aliasUnpackInput(spoolID:spoolID):nil;mode=m;identity=nil;plan=nil;recovery=nil;activationPlan=nil;message="";page = .reserve
         if initialQRValid,let qr=initialFreeQR,expectedInputServerID==serverID,expectedInputRowIdentity==rowIdentity{
             initialQRValid=false
             Task{await candidate(qr.absoluteString)}
@@ -238,12 +248,14 @@ struct AliasReplacementInput:Identifiable {
     }
     private func candidate(_ raw:String) async {
         guard scope,!working,let ep=model.endpoint,let sid=serverID,let row=rowIdentity,let m=mode,let c=carrier,
+              m != .unpackReplace || (unpackChoice != nil && model.aliasUnpackInput(spoolID:spoolID)==unpackChoice),
               case .carrier(let new)=ep.classify(raw),ep.carrierURL(new)?.absoluteString==raw,new != (c.aliasLabelID ?? c.id) else{return}
         let old=c.aliasLabelID ?? c.id
         working=true;defer{working=false}
         guard let oldLookup=await model.aliasLookup(old,host:origin,serverID:sid),
               let newLookup=await model.aliasLookup(new,host:origin,serverID:sid),scope,
-              let i=AliasReplacementIdentity(serverID:sid,old:oldLookup,new:newLookup,mode:m,expectedFill:spoolID,exactCameraQR:raw,endpoint:ep),
+              let i=AliasReplacementIdentity(serverID:sid,old:oldLookup,new:newLookup,mode:m,expectedFill:spoolID,exactCameraQR:raw,endpoint:ep,capability:model.aliasCapability),
+              model.aliasUnpackMatches(i,host:origin,rowIdentity:row),
               let p=await model.aliasPlan(i,host:origin,rowIdentity:row),scope else{message="Dieser QR ist nicht frei oder der Wechsel ist für diese Rolle nicht freigegeben.";return}
         identity=i;plan=p;physicalSame=false;legacyTest=false;page = .confirmStage;message=""
     }
@@ -256,7 +268,7 @@ struct AliasReplacementInput:Identifiable {
     private func prove() async {
         guard physicalReady,let i=identity,let old=job,let ep=model.endpoint,let row=rowIdentity,
               let rb=await model.aliasReadback(old),physicalReady,
-              let op=try? AliasWire.proof(i,readback:rb,origin:origin,rowIdentity:row,endpoint:ep,cameraQR:qr,nfc:needNFC ? nfcProof:nil,sameRoll:physicalSame,oldRemoved:removedOld,onFoil:i.mode.onFoil) else{return}
+              let op=try? AliasWire.proof(i,readback:rb,origin:origin,rowIdentity:row,endpoint:ep,cameraQR:qr,nfc:needNFC ? nfcProof:nil,sameRoll:physicalSame,oldRemoved:removedOld,onFoil:i.mode.onFoil,confirmedUnpacked:i.mode == .unpackReplace && physicalSame,confirmedPermanent:i.mode == .unpackReplace && physicalSame,confirmedOldFoilRemoved:i.mode == .unpackReplace && removedOld) else{return}
         working=true;let progress=await model.startAliasOperation(op);working=false
         await handle(progress,op:op)
     }
@@ -288,7 +300,7 @@ struct AliasReplacementInput:Identifiable {
         guard needNFC,scope,!working,physicalSame,removedOld,qr==canonical?.absoluteString,let new=canonical,let ep=model.endpoint else{return}
         working=true;defer{working=false}
         var oldURL:URL?
-        if page == .attach,let i=identity,let pending=job,let rb=await model.aliasReadback(pending),
+        if page == .attach,let i=identity,model.aliasCapability?.permits(mode:i.mode,expectedServerID:i.serverID)==true,let pending=job,let rb=await model.aliasReadback(pending),
            model.aliasProgress(pending,rb) == .needsPhysicalProof,scope,physicalSame,removedOld,qr==new.absoluteString{
             oldURL=ep.carrierURL(i.oldLabelID)
         }else if page == .activate,let p=activationPlan,let l=lookup,let sid=serverID,let fresh=await model.aliasActivationPlan(p.labelID,host:origin,serverID:sid),fresh.matches(l,serverID:sid),
@@ -346,6 +358,10 @@ struct AliasReplacementInput:Identifiable {
         if model.aliasPlacementJob(spoolID) != nil{page = .placement;return}
         if carrier?.aliasStatus=="REPLACEMENT_PENDING"{page = .hold;message="Ein anderer Originalvorgang ist offen. Bitte am ursprünglichen Gerät fortsetzen.";return}
         if page == .done{return}
+        if let pin=initialUnpack{
+            guard model.aliasUnpackInput(spoolID:spoolID)==pin else{page = .hold;message="Auspackwechsel nicht freigegeben. Keine neue ID zuordnen.";return}
+            choose(.unpackReplace);return
+        }
         page = .entry;message=""
     }
     private func handle(_ result:AliasReplacementProgress,op:AliasDurableOperation) async {
@@ -357,6 +373,10 @@ struct AliasReplacementInput:Identifiable {
         case .finished:
             doneFoil=op.action != .activate && op.replacement?.mode.onFoil==true;page = .done;message="Exakter Serverbeleg verifiziert."
             await model.refresh(allowReplay:false)
+            if let i=op.replacement,i.mode == .unpackReplace,scope,let c=carrier,c.active,c.attachmentStatus=="PERMANENT",
+               c.id==i.stableCarrierID,c.aliasLabelID==i.newLabelID,c.aliasGeneration==i.generation+1,c.epoch==i.epoch,c.currentFillID==i.fillID {
+                page = .placement
+            }
         }
     }
 }

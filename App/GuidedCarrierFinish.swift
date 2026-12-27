@@ -9,6 +9,7 @@ import UIKit
     let input:CarrierSetupInput
     var initialAttachedProof:Binding<InitialAttachedQRProof?>?=nil
     @State private var reusedProofDeadline:TimeInterval?
+    var onUnpackReplacement:((AliasUnpackInput)->Void)?=nil
     let onPlacement:(Int)->Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
@@ -187,10 +188,13 @@ import UIKit
                 Text("Diese Rolle ist automatisch im separaten Ersatzetiketten-Bogen vorgemerkt. Ein Ausdruck allein aktiviert nichts.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
             }
             if let c=carrier {
+                if packaged,let action=onUnpackReplacement,let unpack=model.aliasUnpackInput(spoolID:input.spoolID),unpack.serverID==pin.expectedServerID,unpack.rowIdentity==pin.expectedRowIdentity,unpack.stableID==pin.expectedCarrierID,unpack.epoch==pin.expectedEpoch {
+                    big("Ausgepackt - neuen Sticker"){nfc.cancel();action(unpack)}.disabled(working)
+                }
                 big(packaged ? "Noch auf Folie – Etikett prüfen":"Auf der Verpackungsfolie (noch eingeschweißt)"){initialAttachedProof?.wrappedValue=nil;if packaged{startTemporary()}else{mark(c)}}.disabled(url==nil || working || (!packaged && !model.canMarkPackaging(c)))
                 if !packaged,model.carriers?.carrierAttachmentPolicy?.valid != true{Text("Server unterstützt Verpackungsstatus noch nicht. Träger bleibt inaktiv.").font(.caption)}
             }
-            big(packaged ? "Ausgepackt – dauerhaft angebracht":"Direkt auf der Rolle (dauerhaft)"){initialAttachedProof?.wrappedValue=nil;reusedProofDeadline=nil;attached=true;temporaryMode=false;proof=nil;qrProof=nil;nfcProof=nil;page = .read}.disabled(url==nil || working)
+            big(packaged ? "Ausgepackt - gleiche HC-ID angebracht":"Direkt auf der Rolle (dauerhaft)"){initialAttachedProof?.wrappedValue=nil;reusedProofDeadline=nil;attached=true;temporaryMode=false;proof=nil;qrProof=nil;nfcProof=nil;page = .read}.disabled(url==nil || working)
             Button("QR derselben ID nachdrucken / anzeigen"){page = .printLabel}.buttonStyle(.bordered).disabled(url==nil)
             }
         case .write:

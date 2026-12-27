@@ -700,6 +700,7 @@ public final class LANClient {
     }
     public func aliasPlan(_ identity:AliasReplacementIdentity) async throws->AliasPlan {
         let cap=try await aliasReplacementCapability()
+        guard cap.permits(mode:identity.mode,expectedServerID:identity.serverID) else{throw APIError.invalidData}
         let data=try await aliasSend("plan",body:AliasWire.makePlan(identity),serverID:identity.serverID,cap:cap)
         return try JSONDecoder().decode(AliasPlan.self,from:data)
     }
@@ -716,6 +717,7 @@ public final class LANClient {
     }
     public func aliasSubmit(_ job:AliasDurableOperation,cap:AliasReplacementCapability) async throws {
         guard job.valid,job.origin==endpoint.origin.absoluteString else{throw APIError.invalidData}
+        if let i=job.replacement{guard cap.permits(mode:i.mode,expectedServerID:job.serverID) else{throw APIError.invalidData}}
         // Durable body is reused byte-for-byte; success alone never closes pending before authoritative GET.
         _ = try await aliasSend(job.action.rawValue,body:job.body,serverID:job.serverID,cap:cap)
     }

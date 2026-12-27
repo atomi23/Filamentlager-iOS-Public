@@ -368,6 +368,18 @@ enum BambuPlacementSaveResult:Equatable { case confirmed,pending,rejected }
               let c=aliasCarrier(spoolID:spoolID),c.aliasStatus != "REPLACEMENT_PENDING" else{return false}
         return c.currentFillID==spoolID
     }
+    func aliasUnpackInput(spoolID:Int)->AliasUnpackInput? {
+        guard aliasCanBegin(spoolID:spoolID),let sid=verifiedServerID,let row=mobileRow(spoolID),row.valid,
+              aliasCapability?.permits(mode:.unpackReplace,expectedServerID:sid)==true,
+              let c=aliasCarrier(spoolID:spoolID),!c.active,c.attachmentStatus=="PACKAGING_FOIL",c.epoch>0,
+              c.aliasStatus==nil || c.aliasStatus=="CURRENT" else{return nil}
+        return AliasUnpackInput(origin:origin,serverID:sid,rowIdentity:row.rowIdentity,spoolID:spoolID,stableID:c.id,oldLabelID:c.aliasLabelID ?? c.id,epoch:c.epoch,generation:c.aliasGeneration ?? 1)
+    }
+    func aliasUnpackMatches(_ i:AliasReplacementIdentity,host:String,rowIdentity:String)->Bool {
+        guard i.mode == .unpackReplace else{return true}
+        guard let pin=aliasUnpackInput(spoolID:i.fillID) else{return false}
+        return pin.origin==host && pin.serverID==i.serverID && pin.rowIdentity==rowIdentity && pin.stableID==i.stableCarrierID && pin.oldLabelID==i.oldLabelID && pin.epoch==i.epoch && pin.generation==i.generation
+    }
     private func persistAlias(_ job:AliasDurableOperation,complete:Bool=false)->Bool{
         guard job.valid,job.origin==origin,job.serverID==verifiedServerID else{return false}
         var next=offline;var jobs=next.aliasOperations ?? []
@@ -394,9 +406,9 @@ enum BambuPlacementSaveResult:Equatable { case confirmed,pending,rejected }
         return l
     }
     func aliasPlan(_ i:AliasReplacementIdentity,host:String,rowIdentity:String) async->AliasPlan? {
-        guard aliasCanBegin(spoolID:i.fillID),aliasRoleMatches(origin:host,serverID:i.serverID,spoolID:i.fillID,rowIdentity:rowIdentity),let ep=endpoint else{return nil}
+        guard aliasCanBegin(spoolID:i.fillID),aliasUnpackMatches(i,host:host,rowIdentity:rowIdentity),aliasRoleMatches(origin:host,serverID:i.serverID,spoolID:i.fillID,rowIdentity:rowIdentity),let ep=endpoint else{return nil}
         let g=generation,e=lifecycle.epoch
-        guard let plan=try? await LANClient(ep).aliasPlan(i),auxReadCurrent(g:g,epoch:e),aliasRoleMatches(origin:host,serverID:i.serverID,spoolID:i.fillID,rowIdentity:rowIdentity),plan.matches(i) else{return nil}
+        guard let plan=try? await LANClient(ep).aliasPlan(i),auxReadCurrent(g:g,epoch:e),aliasRoleMatches(origin:host,serverID:i.serverID,spoolID:i.fillID,rowIdentity:rowIdentity),plan.matches(i),aliasUnpackMatches(i,host:host,rowIdentity:rowIdentity) else{return nil}
         return plan
     }
     func aliasReadback(_ job:AliasDurableOperation) async->AliasReplacementReadback? {
@@ -447,7 +459,9 @@ enum BambuPlacementSaveResult:Equatable { case confirmed,pending,rejected }
     func startAliasOperation(_ job:AliasDurableOperation) async->AliasReplacementProgress {
         guard job.valid,!aliasBusy,!busy,!mutationBusy,!dataMutationBusy,storageReady,
               aliasRoleMatches(origin:job.origin,serverID:job.serverID,spoolID:job.fillID,rowIdentity:job.rowIdentity) else{return .hold}
+        if let i=job.replacement,aliasCapability?.permits(mode:i.mode,expectedServerID:i.serverID) != true{return .hold}
         if job.action == .stage || job.action == .activate {
+            if let i=job.replacement,!aliasUnpackMatches(i,host:job.origin,rowIdentity:job.rowIdentity){return .hold}
             guard aliasCanBegin(spoolID:job.fillID) else{return .hold}
         }else{
             guard let earlier=aliasJob(job.fillID),earlier.stageID==job.stageID,earlier.replacement==job.replacement,

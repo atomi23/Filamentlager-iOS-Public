@@ -1630,6 +1630,58 @@ final class AliasReplacementContractTests:XCTestCase {
         XCTAssertNil(AliasReplacementIdentity(serverID:server,old:oldView,new:newView,mode:mode,expectedFill:17,exactCameraQR:new,endpoint:endpoint))
         return try XCTUnwrap(AliasReplacementIdentity(serverID:server,old:oldView,new:newView,mode:mode,expectedFill:17,exactCameraQR:canonical,endpoint:endpoint))
     }
+    func testUnpackReplacementNeedsAdvertisedModeAndDistinctExactPhysicalProof() throws {
+        let token=String(repeating:"a",count:64),schema="hc-label-replacement-core-v1"
+        var capability:[String:Any]=["schema":"hc-alias-central-v2","protocol_version":2,"server_id":server,"enabled":true,"fixture_only":false,"supported_actions":["plan","stage","proof","commit","activate","slot","bambu","confirm_release","refill"]]
+        let legacy=try decode(AliasReplacementCapability.self,capability)
+        XCTAssertFalse(legacy.permits(mode:.unpackReplace,expectedServerID:server))
+        XCTAssertTrue(legacy.permits(mode:.foil,expectedServerID:server))
+        capability["supported_modes"]=["FOIL_REPLACE","UNPACK_REPLACE"]
+        let live=try decode(AliasReplacementCapability.self,capability)
+        XCTAssertTrue(live.permits(mode:.unpackReplace,expectedServerID:server))
+        XCTAssertFalse(live.permits(mode:.unpackReplace,expectedServerID:stage))
+        var prior:[String:Any]=["schema":schema,"server_id":server,"enabled":true,"fixture_only":false,"status":"CURRENT","label_id":old,"stable_carrier_id":old,"generation":1,"fill_id":17,"epoch":1,"active":false,"attachment_status":"PACKAGING_FOIL"]
+        let reserved=try decode(AliasReplacementLabel.self,["schema":schema,"server_id":server,"enabled":true,"fixture_only":false,"status":"RESERVED","label_id":new])
+        let canonical=endpoint.carrierURL(new)!.absoluteString
+        func make(_ cap:AliasReplacementCapability?)throws->AliasReplacementIdentity? {
+            AliasReplacementIdentity(serverID:server,old:try decode(AliasReplacementLabel.self,prior),new:reserved,mode:.unpackReplace,expectedFill:17,exactCameraQR:canonical,endpoint:endpoint,capability:cap)
+        }
+        XCTAssertNil(try make(legacy));XCTAssertNil(try make(nil))
+        let i=try XCTUnwrap(try make(live))
+        prior["active"]=true;XCTAssertNil(try make(live));prior["active"]=false
+        XCTAssertFalse(i.mode.onFoil)
+        XCTAssertFalse(i.physicalProof(endpoint:endpoint,cameraQR:canonical,customNFC:canonical,sameRoll:true,oldRemoved:true,onFoil:false))
+        XCTAssertFalse(i.physicalProof(endpoint:endpoint,cameraQR:canonical,customNFC:nil,sameRoll:true,oldRemoved:true,onFoil:false,confirmedUnpacked:true,confirmedPermanent:true,confirmedOldFoilRemoved:true))
+        XCTAssertFalse(i.physicalProof(endpoint:endpoint,cameraQR:canonical,customNFC:canonical,sameRoll:true,oldRemoved:true,onFoil:false,confirmedUnpacked:true,confirmedPermanent:true,confirmedOldFoilRemoved:false))
+        XCTAssertTrue(i.physicalProof(endpoint:endpoint,cameraQR:canonical,customNFC:canonical,sameRoll:true,oldRemoved:true,onFoil:false,confirmedUnpacked:true,confirmedPermanent:true,confirmedOldFoilRemoved:true))
+        let plan=try decode(AliasPlan.self,["server_id":server,"snapshot_token":token,"native_digest":token,"active":false,"enabled":true])
+        let stageJob=try AliasWire.stage(i,plan:plan,origin:endpoint.origin.absoluteString,rowIdentity:token,sameRole:true,newFreeConfirmed:true,legacyTestFoilConfirmed:false)
+        XCTAssertTrue(stageJob.valid)
+        let op=stageJob.id
+        let receipt:[String:Any]=["schema":schema,"server_id":server,"stage_op":op,"operation_id":op,"status":"STAGED","old_label_id":old,"new_label_id":new,"epoch":1,"fill_id":17,"generation":2]
+        let oldView:[String:Any]=["status":"REPLACEMENT_PENDING","label_id":old,"stage_op":op,"stable_carrier_id":old,"generation":1,"epoch":1,"fill_id":17,"active":false,"attachment_status":"UNPACK_REPLACEMENT_PENDING"]
+        var newView=oldView;newView["label_id"]=new;newView["generation"]=2
+        var readback:[String:Any]=["schema":schema,"server_id":server,"state":"STAGED","stage_op":op,"stable_carrier_id":old,"old_label":old,"new_label":new,"old_generation":1,"fill_id":17,"epoch":1,"mode":i.mode.rawValue,"old":oldView,"new":newView,"stage_receipt":receipt,"current_match":true,"snapshot_token":token]
+        let rb=try decode(AliasReplacementReadback.self,readback)
+        XCTAssertThrowsError(try AliasWire.proof(i,readback:rb,origin:endpoint.origin.absoluteString,rowIdentity:token,endpoint:endpoint,cameraQR:canonical,nfc:canonical,sameRoll:true,oldRemoved:true,onFoil:false))
+        let job=try AliasWire.proof(i,readback:rb,origin:endpoint.origin.absoluteString,rowIdentity:token,endpoint:endpoint,cameraQR:canonical,nfc:canonical,sameRoll:true,oldRemoved:true,onFoil:false,confirmedUnpacked:true,confirmedPermanent:true,confirmedOldFoilRemoved:true)
+        XCTAssertTrue(job.valid)
+        var body=try XCTUnwrap(try JSONSerialization.jsonObject(with:job.body) as? [String:Any])
+        XCTAssertEqual(body["confirmed_unpacked"] as? Bool,true);XCTAssertEqual(body["confirmed_permanent_qr_attachment"] as? Bool,true);XCTAssertEqual(body["confirmed_old_foil_removed"] as? Bool,true);XCTAssertEqual(body["physical_on_foil"] as? Bool,false)
+        var encoded=try XCTUnwrap(try JSONSerialization.jsonObject(with:JSONEncoder().encode(job)) as? [String:Any])
+        body["confirmed_unpacked"]=false;encoded["body"]=try JSONSerialization.data(withJSONObject:body).base64EncodedString()
+        XCTAssertFalse(try decode(AliasDurableOperation.self,encoded).valid)
+        newView["attachment_status"]="PACKAGING_FOIL";readback["new"]=newView
+        XCTAssertEqual(AliasReplacementProgress.evaluate(try decode(AliasReplacementReadback.self,readback),for:i,stage:op,proof:nil,commit:nil),.hold)
+        var pr=receipt;pr["operation_id"]=job.id;pr["status"]="PROVED";pr["physical_on_foil"]=false
+        var cr=receipt;cr["operation_id"]=commit;cr["status"]="COMMITTED";cr["old_status"]="RETIRED";cr["new_status"]="CURRENT";cr["stable_carrier_id"]=old;cr["attachment_status"]="PERMANENT";cr["active"]=true;cr["stock_changed"]=false;cr["ownership_changed"]=false;cr["native_tag_changed"]=false
+        let retired:[String:Any]=["status":"RETIRED","label_id":old,"generation":1,"retired_epoch":1,"retired_fill_id":17]
+        var current:[String:Any]=["status":"CURRENT","label_id":new,"generation":2,"stable_carrier_id":old,"epoch":1,"fill_id":17,"active":true,"attachment_status":"PERMANENT"]
+        readback["state"]="COMMITTED";readback["proof_op"]=job.id;readback["proof_receipt"]=pr;readback["commit_op"]=commit;readback["commit_receipt"]=cr;readback["old"]=retired;readback["new"]=current;readback["snapshot_token"]=NSNull()
+        XCTAssertEqual(AliasReplacementProgress.evaluate(try decode(AliasReplacementReadback.self,readback),for:i,stage:op,proof:job.id,commit:commit),.finished)
+        current["active"]=false;readback["new"]=current
+        XCTAssertEqual(AliasReplacementProgress.evaluate(try decode(AliasReplacementReadback.self,readback),for:i,stage:op,proof:job.id,commit:commit),.hold)
+    }
     func testPhysicalProofIsModeAndIdentityBound()throws {
         let canonical=endpoint.carrierURL(new)!.absoluteString
         for mode in [AliasReplacementMode.foil,.legacyTestFoil,.permanent] {

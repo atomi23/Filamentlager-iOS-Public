@@ -18,10 +18,10 @@ private struct GuidedRoleInput {
     let origin:String,serverID:String,rowIdentity:String
     let spoolID:Int
 }
-private enum GuidedRoleAction {case label,carrier,placement,stock,pack,detail,refill,originalPending,aliasReplacement}
+private enum GuidedRoleAction {case label,carrier,placement,stock,pack,detail,refill,originalPending,aliasReplacement,unpackReplacement}
 private struct SavedRoleContinuation:Equatable {let origin:String;let serverID:String;let rowIdentity:String;let spoolID:Int;let newRole:Bool;var claimedSetup:CarrierSetupInput?=nil;var verifiedShelf:GuidedShelfReturn?=nil;var qrDeferred=false;var labelWorkflowFinished=false}
 private enum AssignmentStage {
-    case reviewLabelWait(ReviewedLabelPin), savedRoleWait(SavedRoleContinuation), stockShelf(SavedRoleContinuation), scan, claim(PoolClaimInput), setup(CarrierSetupInput), activeNFC(SavedRoleContinuation,GuidedActiveNFCIdentity), location(Int), shelf(Int), intake(IntakeWizardInput), label(Int), pack(Int), guidedRole(GuidedRoleInput), guidedDetail(Int), guidedRefill(RefillSetupInput), guidedAliasReplacement(Int), preprintedAlias(AliasReplacementInput)
+    case reviewLabelWait(ReviewedLabelPin), savedRoleWait(SavedRoleContinuation), stockShelf(SavedRoleContinuation), scan, claim(PoolClaimInput), setup(CarrierSetupInput), activeNFC(SavedRoleContinuation,GuidedActiveNFCIdentity), location(Int), shelf(Int), intake(IntakeWizardInput), label(Int), pack(Int), guidedRole(GuidedRoleInput), guidedDetail(Int), guidedRefill(RefillSetupInput), guidedAliasReplacement(Int), guidedUnpackReplacement(AliasUnpackInput), preprintedAlias(AliasReplacementInput)
 }
 @MainActor struct NativeAssignmentWizard:View {
     @ObservedObject var model:Lager
@@ -101,7 +101,7 @@ private enum AssignmentStage {
                 // Replaces the content of this one sheet rather than presenting another assignment sheet.
                 NativePoolClaim(model:model,nfc:nfc,input:proof,onContinueCarrier:{value in routeCommittedClaim(value)},onExistingBound:{value in stage = .preprintedAlias(value)},onStored:optionalStockCallback(proof))
             case .setup(let carrier):
-                GuidedCarrierFinish(model:model,nfc:nfc,input:carrier,initialAttachedProof:$initialAttachedProof,onPlacement:{id in
+                GuidedCarrierFinish(model:model,nfc:nfc,input:carrier,initialAttachedProof:$initialAttachedProof,onUnpackReplacement:{pin in nfc.cancel();stage = .guidedUnpackReplacement(pin)},onPlacement:{id in
                     if let pin=savedRole,pin.spoolID==id{
                         var finished=pin
                         if let setup=pin.claimedSetup,Self.claimMatches(pin,model:model),model.freshPhysical,
@@ -119,6 +119,7 @@ private enum AssignmentStage {
             case .guidedDetail(let id):NativeStockDetail(model:model,input:StockDetailInput(origin:input.origin,spoolID:id))
             case .guidedRefill(let refill):NativeRefillWorkflow(model:model,nfc:nfc,input:refill)
             case .guidedAliasReplacement(let id):AliasReplacementAvailabilityPage(model:model,nfc:nfc,origin:input.origin,spoolID:id)
+            case .guidedUnpackReplacement(let pin):AliasReplacementAvailabilityPage(model:model,nfc:nfc,origin:pin.origin,spoolID:pin.spoolID,initialUnpack:pin,expectedInputServerID:pin.serverID,expectedInputRowIdentity:pin.rowIdentity)
             case .preprintedAlias(let pin):AliasReplacementAvailabilityPage(model:model,nfc:nfc,origin:pin.origin,spoolID:pin.spoolID,initialFreeQR:pin.scannedURL,expectedInputServerID:pin.serverID,expectedInputRowIdentity:pin.rowIdentity)
             case .location(let id):
                 NativePlacementPage(model:model,origin:input.origin,spoolID:id,onRescan:{nfc.cancel();returnToRole(id)},placementPin:savedRole)
@@ -333,6 +334,9 @@ private enum AssignmentStage {
         case .refill:
             guard plan == .activeCarrier,let c=model.carriers?.carriers.first(where:{$0.currentFillID==id && $0.active}),model.stock.first(where:{$0.id==id})?.remainingWeight==0 else{return}
             stage = .guidedRefill(RefillSetupInput(origin:input.origin,carrierID:c.id))
+        case .unpackReplacement:
+            guard plan == .packagingFoil,let pin=model.aliasUnpackInput(spoolID:id),pin.serverID==role.serverID,pin.rowIdentity==role.rowIdentity else{return}
+            stage = .guidedUnpackReplacement(pin)
         case .aliasReplacement:
             guard [.activeCarrier,.packagingFoil,.inactiveCarrier].contains(plan) else{return};stage = .guidedAliasReplacement(id)
         case .originalPending:
@@ -639,8 +643,9 @@ private enum AssignmentStage {
             Text("Rolle gespeichert").font(.title2.bold());Text("Du kannst den Lagerort direkt bestätigen. Ein QR-Etikett ist freiwillig.")
             Button("Vorhandenen QR zuordnen"){onAction(.label)}.buttonStyle(.bordered).disabled(!ready)
         case .packagingFoil:
-            Text("Noch eingeschweißt").font(.title2.bold());Text("Gleiche HC-ID, QR auf Folie. Erst nach Auspacken optional NFC und Aktivierung.")
-            Button("Auspacken oder Folie prüfen"){onAction(.carrier)}.buttonStyle(.bordered).disabled(!ready)
+            if model.aliasUnpackInput(spoolID:role.spoolID) != nil{primary("Ausgepackt - neuen Sticker",.unpackReplacement)}
+            Text("QR bisher auf Verpackungsfolie").font(.title2.bold());Text("Beim Auspacken entweder dieselbe HC-ID behalten oder einen freien neuen Sticker verwenden, sofern zentral freigegeben.")
+            Button("Ausgepackt - gleiche HC-ID anbringen"){onAction(.carrier)}.buttonStyle(.bordered).disabled(!ready)
             Button("QR auf Folie ersetzen"){onAction(.aliasReplacement)}.buttonStyle(.bordered).disabled(!ready)
         case .inactiveCarrier:
             Text("Etikett bereits zugeordnet").font(.title2.bold());Text("Noch eingeschweißt oder ausgepackt? Den echten Zustand bestätigen; keine neue ID.")

@@ -12,19 +12,24 @@ public struct AliasReplacementCapability: Decodable {
     public let reason:String?
     public let protocolVersion:Int?
     public let supportedActions:[String]?
+    public let supportedModes:[String]?
     enum CodingKeys:String,CodingKey {
         case schema,reason,enabled
-        case serverID="server_id",fixtureOnly="fixture_only",protocolVersion="protocol_version",supportedActions="supported_actions"
+        case serverID="server_id",fixtureOnly="fixture_only",protocolVersion="protocol_version",supportedActions="supported_actions",supportedModes="supported_modes"
     }
     public func permits(expectedServerID:String)->Bool {
         schema=="hc-alias-central-v2" && enabled && !fixtureOnly &&
         UUID(uuidString:expectedServerID) != nil && serverID==expectedServerID && protocolVersion==2 &&
         Set(supportedActions ?? [])==Set(["plan","stage","proof","commit","activate","slot","bambu","confirm_release","refill"]) && supportedActions?.count==9
     }
+    public func permits(mode:AliasReplacementMode,expectedServerID:String)->Bool {
+        permits(expectedServerID:expectedServerID) && (mode != .unpackReplace || supportedModes?.filter{$0==mode.rawValue}.count==1)
+    }
 }
 public enum AliasReplacementMode:String,Codable {
-    case foil="FOIL_REPLACE",legacyTestFoil="GOLD_FOIL_CORRECTION",permanent="PERMANENT_REPLACE"
-    public var onFoil:Bool{self != .permanent}
+    case foil="FOIL_REPLACE",legacyTestFoil="GOLD_FOIL_CORRECTION",permanent="PERMANENT_REPLACE",unpackReplace="UNPACK_REPLACE"
+    public var onFoil:Bool{self == .foil || self == .legacyTestFoil}
+    public var startsActive:Bool{self == .legacyTestFoil || self == .permanent}
 }
 public struct AliasReplacementLabel:Decodable {
     public let status:String
@@ -60,20 +65,21 @@ public struct AliasReplacementIdentity:Codable,Equatable {
     public let epoch:Int
     public let generation:Int
     public let mode:AliasReplacementMode
-    public init?(serverID:String,old:AliasReplacementLabel,new:AliasReplacementLabel,mode:AliasReplacementMode,expectedFill:Int,exactCameraQR:String,endpoint:ServerEndpoint) {
+    public init?(serverID:String,old:AliasReplacementLabel,new:AliasReplacementLabel,mode:AliasReplacementMode,expectedFill:Int,exactCameraQR:String,endpoint:ServerEndpoint,capability:AliasReplacementCapability?=nil) {
         guard UUID(uuidString:serverID) != nil,old.serverID==serverID,new.serverID==serverID,
               old.schema=="hc-label-replacement-core-v1",new.schema==old.schema,
               old.status=="CURRENT",new.status=="RESERVED",old.labelID != new.labelID,
               let stable=old.stableCarrierID,ServerEndpoint.validCarrier(stable),ServerEndpoint.validCarrier(old.labelID),
               let target=endpoint.carrierURL(new.labelID),exactCameraQR==target.absoluteString,
               let f=old.fillID,f==expectedFill,f>0,let e=old.epoch,e>0,let g=old.generation,g>0,g<Int.max,
-              Self.modeMatches(mode,active:old.active,attachment:old.attachmentStatus) else{return nil}
+              Self.modeMatches(mode,active:old.active,attachment:old.attachmentStatus),
+              mode != .unpackReplace || (capability?.permits(mode:mode,expectedServerID:serverID)==true && old.enabled==true && new.enabled==true && old.fixtureOnly==false && new.fixtureOnly==false) else{return nil}
         self.serverID=serverID;stableCarrierID=stable;oldLabelID=old.labelID;newLabelID=new.labelID
         fillID=f;epoch=e;generation=g;self.mode=mode
     }
     private static func modeMatches(_ mode:AliasReplacementMode,active:Bool?,attachment:String?)->Bool {
         switch mode{
-        case .foil:return active==false && attachment=="PACKAGING_FOIL"
+        case .foil,.unpackReplace:return active==false && attachment=="PACKAGING_FOIL"
         case .legacyTestFoil,.permanent:return active==true && attachment=="PERMANENT"
         }
     }
@@ -83,8 +89,9 @@ public struct AliasReplacementIdentity:Codable,Equatable {
         fillID>0 && epoch>0 && generation>0 && generation<Int.max
     }
     /// Fresh second camera scan: against the newly affixed QR, not the preprint selection.
-    public func physicalProof(endpoint:ServerEndpoint,cameraQR:String?,customNFC:String?,sameRoll:Bool,oldRemoved:Bool,onFoil:Bool)->Bool {
+    public func physicalProof(endpoint:ServerEndpoint,cameraQR:String?,customNFC:String?,sameRoll:Bool,oldRemoved:Bool,onFoil:Bool,confirmedUnpacked:Bool=false,confirmedPermanent:Bool=false,confirmedOldFoilRemoved:Bool=false)->Bool {
         guard valid,sameRoll,oldRemoved,onFoil==mode.onFoil,let canonical=endpoint.carrierURL(newLabelID)?.absoluteString,cameraQR==canonical else{return false}
+        if mode == .unpackReplace && !(confirmedUnpacked && confirmedPermanent && confirmedOldFoilRemoved){return false}
         return mode.onFoil ? customNFC==nil:customNFC==canonical
     }
 }
@@ -176,6 +183,7 @@ public enum AliasReplacementProgress:Equatable {
         let pending=[readback.old,readback.new]
         guard pending.allSatisfy({$0.status=="REPLACEMENT_PENDING" && $0.stableCarrierID==identity.stableCarrierID && $0.fillID==identity.fillID && $0.epoch==identity.epoch && $0.stageOp==stage}),
               readback.old.generation==gen,readback.new.generation==gen+1,
+              identity.mode != .unpackReplace || pending.allSatisfy({$0.active==false && $0.attachmentStatus=="UNPACK_REPLACEMENT_PENDING"}),
               let token=readback.snapshotToken,token.range(of:#"^[a-f0-9]{64}$"#,options:.regularExpression) != nil else{return .hold}
         if readback.state=="STAGED",proof==nil,commit==nil,readback.proofOp==nil,readback.proofReceipt==nil,readback.commitOp==nil,readback.commitReceipt==nil{return .needsPhysicalProof}
         if readback.state=="PROVED",let p=proof,let pr=readback.proofReceipt,readback.proofOp==p,
@@ -221,7 +229,7 @@ public struct AliasPlan:Decodable {
     public let enabled:Bool
     enum CodingKeys:String,CodingKey{case active,enabled;case serverID="server_id",snapshotToken="snapshot_token",nativeDigest="native_digest"}
     public func matches(_ i:AliasReplacementIdentity)->Bool {
-        enabled && serverID==i.serverID && AliasWire.hash(snapshotToken) && AliasWire.hash(nativeDigest) && active==(i.mode != .foil)
+        enabled && serverID==i.serverID && AliasWire.hash(snapshotToken) && AliasWire.hash(nativeDigest) && active==i.mode.startsActive
     }
 }
 public struct AliasActivationPlan:Decodable {
@@ -315,7 +323,10 @@ public struct AliasDurableOperation:Codable,Equatable,Identifiable {
                 yes("confirmed_physical_role") && yes("confirmed_new_free_preprint") && (object["confirmed_legacy_test_foil_only"] as? Bool)==(i.mode == .legacyTestFoil)
         case .proof:
             guard let url=ep.carrierURL(i.newLabelID)?.absoluteString else{return false}
-            return id != stage && proofID==id && keys(["stage_op","new_qr_readback","qr_camera_scan_confirmed","old_qr_absent_or_removed_confirmed","confirmed_same_physical_role","physical_on_foil","custom_nfc_confirmed","new_nfc_readback"]) &&
+            let proofKeys:Set<String>=["stage_op","new_qr_readback","qr_camera_scan_confirmed","old_qr_absent_or_removed_confirmed","confirmed_same_physical_role","physical_on_foil","custom_nfc_confirmed","new_nfc_readback"]
+            let unpackKeys:Set<String>=["confirmed_unpacked","confirmed_permanent_qr_attachment","confirmed_old_foil_removed"]
+            return id != stage && proofID==id && keys(i.mode == .unpackReplace ? proofKeys.union(unpackKeys):proofKeys) &&
+                (i.mode != .unpackReplace || unpackKeys.allSatisfy{yes($0)}) &&
                 text("stage_op",stage) && text("new_qr_readback",url) && yes("qr_camera_scan_confirmed") && yes("old_qr_absent_or_removed_confirmed") &&
                 yes("confirmed_same_physical_role") && (object["physical_on_foil"] as? Bool)==i.mode.onFoil &&
                 (object["custom_nfc_confirmed"] as? Bool)==(!i.mode.onFoil) &&
@@ -375,11 +386,12 @@ public enum AliasWire {
         b["confirmed_physical_role"]=true;b["confirmed_new_free_preprint"]=true;b["confirmed_legacy_test_foil_only"]=legacyTestFoilConfirmed
         return try job(b,id:op,action:.stage,origin:origin,serverID:i.serverID,rowIdentity:rowIdentity,fill:i.fillID,replacement:i,activation:nil,stage:op,proof:nil)
     }
-    public static func proof(_ i:AliasReplacementIdentity,readback:AliasReplacementReadback,origin:String,rowIdentity:String,endpoint:ServerEndpoint,cameraQR:String?,nfc:String?,sameRoll:Bool,oldRemoved:Bool,onFoil:Bool)throws->AliasDurableOperation {
+    public static func proof(_ i:AliasReplacementIdentity,readback:AliasReplacementReadback,origin:String,rowIdentity:String,endpoint:ServerEndpoint,cameraQR:String?,nfc:String?,sameRoll:Bool,oldRemoved:Bool,onFoil:Bool,confirmedUnpacked:Bool=false,confirmedPermanent:Bool=false,confirmedOldFoilRemoved:Bool=false)throws->AliasDurableOperation {
         guard AliasReplacementProgress.evaluate(readback,for:i,stage:readback.stageOp,proof:nil,commit:nil) == .needsPhysicalProof,
-              let token=readback.snapshotToken,i.physicalProof(endpoint:endpoint,cameraQR:cameraQR,customNFC:nfc,sameRoll:sameRoll,oldRemoved:oldRemoved,onFoil:onFoil),
+              let token=readback.snapshotToken,i.physicalProof(endpoint:endpoint,cameraQR:cameraQR,customNFC:nfc,sameRoll:sameRoll,oldRemoved:oldRemoved,onFoil:onFoil,confirmedUnpacked:confirmedUnpacked,confirmedPermanent:confirmedPermanent,confirmedOldFoilRemoved:confirmedOldFoilRemoved),
               let qr=cameraQR else{throw APIError.invalidData}
-        let op=UUID().uuidString.lowercased(),b:[String:Any]=["operation_id":op,"server_id":i.serverID,"stage_op":readback.stageOp,"snapshot_token":token,"new_qr_readback":qr,"qr_camera_scan_confirmed":true,"old_qr_absent_or_removed_confirmed":true,"confirmed_same_physical_role":true,"physical_on_foil":onFoil,"custom_nfc_confirmed":!onFoil,"new_nfc_readback":nfc.map{$0 as Any} ?? NSNull()]
+        let op=UUID().uuidString.lowercased();var b:[String:Any]=["operation_id":op,"server_id":i.serverID,"stage_op":readback.stageOp,"snapshot_token":token,"new_qr_readback":qr,"qr_camera_scan_confirmed":true,"old_qr_absent_or_removed_confirmed":true,"confirmed_same_physical_role":true,"physical_on_foil":onFoil,"custom_nfc_confirmed":!onFoil,"new_nfc_readback":nfc.map{$0 as Any} ?? NSNull()]
+        if i.mode == .unpackReplace{b["confirmed_unpacked"]=true;b["confirmed_permanent_qr_attachment"]=true;b["confirmed_old_foil_removed"]=true}
         return try job(b,id:op,action:.proof,origin:origin,serverID:i.serverID,rowIdentity:rowIdentity,fill:i.fillID,replacement:i,activation:nil,stage:readback.stageOp,proof:op)
     }
     public static func commit(_ i:AliasReplacementIdentity,readback:AliasReplacementReadback,origin:String,rowIdentity:String,confirmed:Bool)throws->AliasDurableOperation {
