@@ -8,11 +8,11 @@ final class AliasV2PlacementAdapterTests:XCTestCase {
     private func cap(_ enabled:Bool=true)throws->AliasReplacementCapability {try decode(AliasReplacementCapability.self,["schema":"hc-alias-central-v2","protocol_version":2,"server_id":sid,"enabled":enabled,"fixture_only":false,"supported_actions":["plan","stage","proof","commit","activate","slot","bambu","confirm_release","refill"]])}
     private var qr:String{ep.carrierURL(external)!.absoluteString}
     private func lookup(_ status:String="CURRENT",generation:Int=2)throws->AliasReplacementLabel{try decode(AliasReplacementLabel.self,["schema":"hc-label-replacement-core-v1","server_id":sid,"enabled":true,"fixture_only":false,"status":status,"label_id":external,"stable_carrier_id":stable,"generation":generation,"fill_id":42,"epoch":1,"active":true,"attachment_status":"PERMANENT"])}
-    private func projection(assigned:Bool=false,verified:Bool=true,empty:Bool=false,readyPack:Bool=false,manualSlot:String?=nil,wrongAlias:Bool=false)throws->AliasV2PlacementProjection {
+    private func projection(assigned:Bool=false,verified:Bool=true,empty:Bool=false,readyPack:Bool=false,manualSlot:String?=nil,wrongAlias:Bool=false,gate:Int?=0,slotVerified:Bool=true)throws->AliasV2PlacementProjection {
         let rev=assigned ? 8:7
         var row:[String:Any]=["id":42,"hl_id":"HL-000042","archived":false,"rfid_protected":false,"native_bambu_tagged":false,"possibly_device_location":false,"native_filament_id":8,"remaining_weight":empty ? 0:820,"package_form":"complete","carrier_id":stable,"carrier_active":true,"carrier_assign_blocked":false,"native_db_projection_status":assigned && verified ? "VERIFIED":"OFF"]
         var slot:[String:Any]=["printer_id":1,"slot":"T0","status":"UNKNOWN","protected":false]
-        if assigned{row["local_manual_slot"]="T0";slot["spool_id"]=42;slot["status"]="LOCAL_CONFIRMED"}
+        if assigned{row["local_manual_slot"]="T0";if let gate=gate{row["native_db_confirmed_gate"]=gate};slot["spool_id"]=42;slot["status"]="LOCAL_CONFIRMED";slot["native_db_projection_status"]=slotVerified ? "VERIFIED":"OFF"}
         if let m=manualSlot{row["manual_bambu_slot"]=m}
         var carrier:[String:Any]=["carrier_id":stable,"stable_carrier_id":stable,"label_id":external,"label_generation":2,"alias_status":"CURRENT","epoch":1,"current_fill_id":42,"active":true,"attachment_status":"PERMANENT","history":[["fill_id":42,"epoch":1]],"label":["kind":"carrier","id":external,"url":qr,"nfc_url":qr]]
         if wrongAlias{carrier["label_id"]=stable}
@@ -52,11 +52,49 @@ final class AliasV2PlacementAdapterTests:XCTestCase {
         wrong=heads;wrong[0]["status"]="CONFLICT_HOLD";XCTAssertNil(existing(p,try state(7,wrong)))
         wrong=heads;wrong[0]["status"]="MANUAL_CONFIRM_REQUIRED";wrong[0].removeValue(forKey:"spool_id");XCTAssertNil(existing(p,try state(7,wrong)))
     }
+    func testExistingWonderMakerPlacementRequiresExactVerifiedNativeGateAndNoCompetingOwner() throws {
+        let capability=try cap()
+        let heads:[[String:Any]]=[
+            ["slot":"A1","status":"MANUAL_CONFIRM_REQUIRED","reason":"manual"],
+            ["slot":"A2","status":"PROTECTED_ORIGINAL","reason":"original","spool_id":101,"historical_original_spool_id":101,"observed_original_spool_id":101],
+            ["slot":"A3","status":"PROTECTED_ORIGINAL","reason":"original","spool_id":102,"historical_original_spool_id":102,"observed_original_spool_id":102],
+            ["slot":"A4","status":"PROTECTED_ORIGINAL","reason":"original","spool_id":103,"historical_original_spool_id":103,"observed_original_spool_id":103],
+            ["slot":"EXT","status":"READY_MANUAL","reason":"manual"]]
+        func state(_ revision:Int=8,_ slots:[[String:Any]]?=nil)throws->BambuManualState {
+            try decode(BambuManualState.self,["schema":"manual-bambu-placement-v2","revision":revision,"snapshot_token":token,"fixture":false,"native_sync":"OFF","usage_sync":"OFF","manual_only":true,"writes_enabled":true,"writable_slots":["A1","A2","A3","A4","EXT"],"slots":slots ?? heads])
+        }
+        let marker=try decode(AliasReplacementIdentity.self,["serverID":sid,"stableCarrierID":stable,"oldLabelID":stable,"newLabelID":external,"fillID":42,"epoch":1,"generation":1,"mode":"UNPACK_REPLACE"])
+        func existing(_ p:AliasV2PlacementProjection,_ b:BambuManualState,fresh:Bool=true,pending:Bool=false)->AliasKnownPlacement? {
+            AliasKnownPlacementPolicy.current(projection:p,capability:capability,bambu:b,endpoint:ep,serverID:sid,fillID:42,expected:marker,fresh:fresh,pending:pending)
+        }
+        let b=try state(),p=try projection(assigned:true)
+        let known=try XCTUnwrap(existing(p,b))
+        XCTAssertEqual(known.kind,.wonderMaker);XCTAssertEqual(known.slot,"T0");XCTAssertEqual(known.display,"WonderMaker - Kopf 1")
+        XCTAssertNil(existing(p,b,fresh:false));XCTAssertNil(existing(p,b,pending:true))
+        XCTAssertNil(existing(p,try state(7)))
+        XCTAssertNil(existing(try projection(assigned:true,verified:false),b))
+        XCTAssertNil(existing(try projection(assigned:true,gate:1),b))
+        XCTAssertNil(existing(try projection(assigned:true,gate:nil),b))
+        XCTAssertNil(existing(try projection(assigned:true,slotVerified:false),b))
+        XCTAssertNil(existing(try projection(assigned:true,manualSlot:"A1"),b))
+        XCTAssertNil(existing(try projection(assigned:true,wrongAlias:true),b))
+        var competing=heads;competing[0]["status"]="MANUALLY_CONFIRMED";competing[0]["spool_id"]=42
+        XCTAssertNil(existing(p,try state(8,competing)))
+        // Existing exact operation receipt readback accepts the same verified WonderMaker ownership.
+        let unassigned=try projection(),binding=try pin(unassigned)
+        let op=try XCTUnwrap(AliasV2PlacementOperation.makeSlot(pin:binding,projection:unassigned,capability:capability,endpoint:ep,slot:"T0",action:.assign,fresh:true,confirmed:true))
+        let raw:[String:Any]=["status":"CENTRAL_SAVED","spool_id":42,"slot":"T0","action":"assign","revision":8,"fixture":false,"native_sync":"OFF","usage_sync":"OFF","production_native_changed":false]
+        let current:[String:Any]=["status":"CURRENT","label_id":external,"stable_carrier_id":stable,"fill_id":42,"epoch":1,"generation":2,"active":true,"attachment_status":"PERMANENT"]
+        let envelope:[String:Any]=["schema":"hc-alias-central-v2","operation_id":op.id,"server_id":sid,"enabled":true,"receipt":raw,"current":current,"current_match":true]
+        let receipt=try decode(AliasV2PlacementReceiptEnvelope.self,envelope)
+        XCTAssertTrue(receipt.confirmsCurrent(op,projection:p,endpoint:ep,capability:capability,fresh:true))
+        XCTAssertFalse(receipt.confirmsCurrent(op,projection:try projection(assigned:true,verified:false),endpoint:ep,capability:capability,fresh:true))
+    }
     func testReceiptMarkerAndHardwareSessionFences()throws {
-        let marker=AliasKnownPlacement(origin:ep.origin.absoluteString,serverID:sid,stableCarrierID:stable,revision:7,slot:"A1",fillID:42,labelID:external,generation:2,epoch:1)
-        XCTAssertNotEqual(marker,AliasKnownPlacement(origin:ep.origin.absoluteString,serverID:sid,stableCarrierID:stable,revision:8,slot:"A1",fillID:42,labelID:external,generation:2,epoch:1))
-        XCTAssertNotEqual(marker,AliasKnownPlacement(origin:ep.origin.absoluteString,serverID:sid,stableCarrierID:stable,revision:7,slot:"EXT",fillID:42,labelID:external,generation:2,epoch:1))
-        XCTAssertNotEqual(marker,AliasKnownPlacement(origin:ep.origin.absoluteString,serverID:UUID().uuidString,stableCarrierID:stable,revision:7,slot:"A1",fillID:42,labelID:external,generation:2,epoch:1))
+        let marker=AliasKnownPlacement(kind:.bambu,origin:ep.origin.absoluteString,serverID:sid,stableCarrierID:stable,revision:7,slot:"A1",fillID:42,labelID:external,generation:2,epoch:1)
+        XCTAssertNotEqual(marker,AliasKnownPlacement(kind:.bambu,origin:ep.origin.absoluteString,serverID:sid,stableCarrierID:stable,revision:8,slot:"A1",fillID:42,labelID:external,generation:2,epoch:1))
+        XCTAssertNotEqual(marker,AliasKnownPlacement(kind:.bambu,origin:ep.origin.absoluteString,serverID:sid,stableCarrierID:stable,revision:7,slot:"EXT",fillID:42,labelID:external,generation:2,epoch:1))
+        XCTAssertNotEqual(marker,AliasKnownPlacement(kind:.bambu,origin:ep.origin.absoluteString,serverID:UUID().uuidString,stableCarrierID:stable,revision:7,slot:"A1",fillID:42,labelID:external,generation:2,epoch:1))
         let id=UUID(),prior=UUID()
         XCTAssertTrue(AliasPlacementNFCPolicy.accepts(expected:id,observed:id,reading:true,background:false,sameServer:true))
         XCTAssertFalse(AliasPlacementNFCPolicy.accepts(expected:id,observed:prior,reading:true,background:false,sameServer:true))

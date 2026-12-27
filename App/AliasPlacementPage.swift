@@ -116,7 +116,7 @@ import Combine
     }
     @ViewBuilder private func alreadyAssigned(_ known:AliasKnownPlacement)->some View {
         Label("Bereits zentral zugeordnet",systemImage:"checkmark.circle.fill").font(.title2.bold()).foregroundStyle(.green)
-        Text(known.slot=="EXT" ? "Bambu - externe Zufuhr":"Bambu AMS "+known.slot).font(.headline)
+        Text(known.display).font(.headline)
         Text(exactCompletedPlacement==known ? "Originalvorgang und aktueller Serverstand bestaetigt.":"Aktueller Serverstand und derselbe Rollenplatz bestaetigt.").font(.caption)
         big("Fertig"){onBack()}
         Button("Rolle entnommen / Zuordnung aendern"){changeExisting=true;resetPhysicalProof()}.buttonStyle(.bordered)

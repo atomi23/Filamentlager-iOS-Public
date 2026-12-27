@@ -49,6 +49,8 @@ public struct AliasV2PlacementProjection:Decodable {
 
 /// Read-only status, not a physical identity pin or authorization to mutate a slot.
 public struct AliasKnownPlacement:Equatable {
+    public enum Kind:Equatable{case bambu,wonderMaker}
+    public let kind:Kind
     public let origin:String
     public let serverID:String
     public let stableCarrierID:String
@@ -58,6 +60,14 @@ public struct AliasKnownPlacement:Equatable {
     public let labelID:String
     public let generation:Int
     public let epoch:Int
+    public var display:String {
+        switch kind {
+        case .bambu:return slot=="EXT" ? "Bambu - externe Zufuhr":"Bambu AMS "+slot
+        case .wonderMaker:
+            if let head=Int(slot.dropFirst()),head>=0,head<Int.max{return "WonderMaker - Kopf "+String(head+1)}
+            return "WonderMaker - "+slot
+        }
+    }
 }
 public enum AliasKnownPlacementPolicy {
     public static func current(projection:AliasV2PlacementProjection,capability:AliasReplacementCapability,bambu:BambuManualState,endpoint ep:ServerEndpoint,serverID:String,fillID:Int,expected:AliasReplacementIdentity?=nil,fresh:Bool,pending:Bool)->AliasKnownPlacement? {
@@ -68,11 +78,21 @@ public enum AliasKnownPlacementPolicy {
               let carrier=projection.carrierState.carriers.first(where:{$0.currentFillID==fillID}),carrier.attachmentStatus=="PERMANENT",
               expected.map({$0.valid && $0.mode == .unpackReplace && $0.serverID==serverID && $0.fillID==fillID && $0.newLabelID==label && $0.stableCarrierID==stable && $0.epoch==row.epoch && $0.generation+1==generation}) ?? true else{return nil}
         let identity=AliasV2PlacementPin(origin:ep.origin.absoluteString,serverID:serverID,stableCarrierID:stable,labelID:label,canonicalURL:url.absoluteString,generation:generation,fillID:fillID,epoch:row.epoch)
-        guard projection.exact(identity,endpoint:ep),let physical=projection.slots.rows?.first(where:{$0.id==fillID}),physical.eligible,physical.nativeBambuTagged==false,
-              physical.localManualSlot==nil,let slot=physical.manualBambuSlot,physical.nativeDBProjectionStatus==nil || physical.nativeDBProjectionStatus=="OFF",
-              !projection.slots.slots.contains(where:{$0.spoolID==fillID}),
-              bambu.slots.filter({$0.spoolID==fillID}).count==1,bambu.slots.contains(where:{$0.slot==slot && $0.spoolID==fillID && $0.status=="MANUALLY_CONFIRMED" && $0.observedOriginalSpoolID==nil}) else{return nil}
-        return AliasKnownPlacement(origin:ep.origin.absoluteString,serverID:serverID,stableCarrierID:stable,revision:projection.slots.revision,slot:slot,fillID:fillID,labelID:label,generation:generation,epoch:row.epoch)
+        guard projection.exact(identity,endpoint:ep),let physical=projection.slots.rows?.first(where:{$0.id==fillID}),physical.eligible,physical.nativeBambuTagged==false else{return nil}
+        let kind:AliasKnownPlacement.Kind,slot:String
+        if let local=physical.localManualSlot {
+            let heads=projection.slots.slots.filter{$0.spoolID==fillID}
+            guard physical.manualBambuSlot==nil,physical.nativeDBProjectionStatus=="VERIFIED",let gate=physical.nativeDBConfirmedGate,gate>=0,gate<Int.max,local=="T"+String(gate),
+                  heads.count==1,let head=heads.first,head.slot==local,head.printerID==1,head.protected==false,head.status=="LOCAL_CONFIRMED",head.nativeDBProjectionStatus=="VERIFIED",
+                  !bambu.slots.contains(where:{$0.spoolID==fillID || $0.observedOriginalSpoolID==fillID}) else{return nil}
+            kind = .wonderMaker;slot=local
+        }else{
+            guard let manual=physical.manualBambuSlot,physical.nativeDBProjectionStatus==nil || physical.nativeDBProjectionStatus=="OFF",
+                  !projection.slots.slots.contains(where:{$0.spoolID==fillID}),
+                  bambu.slots.filter({$0.spoolID==fillID}).count==1,bambu.slots.contains(where:{$0.slot==manual && $0.spoolID==fillID && $0.status=="MANUALLY_CONFIRMED" && $0.observedOriginalSpoolID==nil}) else{return nil}
+            kind = .bambu;slot=manual
+        }
+        return AliasKnownPlacement(kind:kind,origin:ep.origin.absoluteString,serverID:serverID,stableCarrierID:stable,revision:projection.slots.revision,slot:slot,fillID:fillID,labelID:label,generation:generation,epoch:row.epoch)
     }
 }
 public enum AliasPlacementNFCPolicy {
