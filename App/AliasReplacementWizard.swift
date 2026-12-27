@@ -134,7 +134,7 @@ struct AliasUnpackInput:Equatable {
     @ViewBuilder private var content:some View {
         switch page {
         case .entry:entryPage
-        case .placement:AliasPlacementPage(model:model,nfc:nfc,origin:origin,spoolID:spoolID,onBack:{page = .entry})
+        case .placement:AliasPlacementPage(model:model,nfc:nfc,origin:origin,spoolID:spoolID,expectedUnpack:completedUnpack,onBack:{dismiss()})
         case .reserve:
             Text("Neuen vorgedruckten QR scannen").font(.title2.bold())
             Text("Nur einen noch freien HC-Aufkleber. Noch nicht aufkleben.")
@@ -367,10 +367,13 @@ struct AliasUnpackInput:Equatable {
         page = .entry;message=""
     }
     private func resumeCompletedUnpack(_ i:AliasReplacementIdentity){
+        if completedUnpack==i,scope,model.aliasCurrentManualPlacement(spoolID:spoolID,expected:i) != nil {
+            page = .placement;message="Diese Rolle ist bereits zentral zugeordnet.";return
+        }
         guard completedUnpack==i,scope,let row=rowIdentity,model.aliasUnpackCompletionReady(i,host:origin,rowIdentity:row) else {
             page = .hold;message="Etikettwechsel bestaetigt. Aktuellen Stand derselben Rolle fuer den Druckerplatz erneut pruefen.";return
         }
-        page = .placement;message="Neuer QR und eigener NFC zentral bestaetigt. Druckerplatz waehlen."
+        page = .placement;message="Neuer QR und eigener NFC zentral bestaetigt."
     }
     private func handle(_ result:AliasReplacementProgress,op:AliasDurableOperation) async {
         clearPhysicalProof();identity=op.replacement

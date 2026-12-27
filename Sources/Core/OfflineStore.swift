@@ -197,6 +197,7 @@ public struct OfflineData:Codable {
     public var aliasCompleted:[AliasDurableOperation]?
     public var aliasMatchedReceipts:[String]?
     public var aliasPlacementPending:[AliasV2PlacementPending]?
+    public var aliasPlacementCompleted:[AliasV2PlacementPending]?
     public init(){}
     public func continuations(origin:String,serverID:String)->[EnrollmentContinuation] {
         let values=(enrollmentContinuations ?? [:]).values.filter{$0.valid && $0.origin==origin && $0.serverID==serverID}

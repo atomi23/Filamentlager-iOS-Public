@@ -275,16 +275,40 @@ enum BambuPlacementSaveResult:Equatable { case confirmed,pending,rejected }
         let current=jobs.filter{$0.operation.pin.origin==origin}
         guard current.count<=1,current.allSatisfy({$0.operation==job.operation}) else{return false}
         jobs.removeAll{$0.operation.pin.origin==origin}
-        if !clear{jobs.append(job)}
+        if !clear{jobs.append(job)}else{
+            guard job.matchedReceipt else{return false}
+            var history=next.aliasPlacementCompleted ?? []
+            history.removeAll{$0.operation.pin.origin==job.operation.pin.origin && $0.operation.pin.serverID==job.operation.pin.serverID && $0.operation.pin.fillID==job.operation.pin.fillID}
+            history.append(job);next.aliasPlacementCompleted=Array(history.suffix(32))
+        }
         next.aliasPlacementPending=jobs;return persist(next)
     }
+    func aliasCurrentManualPlacement(spoolID:Int,expected:AliasReplacementIdentity?=nil)->AliasKnownPlacement? {
+        guard aliasFresh,bambuManualFresh,let sid=verifiedServerID,let ep=endpoint,let cap=aliasCapability,let p=aliasProjection?.placement,let b=bambuManual,
+              aliasJobs.isEmpty,aliasPlacements.isEmpty,!hasShelfPendingWork(spoolID:spoolID),stock.filter({$0.id==spoolID && $0.archived != true}).count==1,
+              mobileRow(spoolID)?.valid==true else{return nil}
+        return AliasKnownPlacementPolicy.current(projection:p,capability:cap,bambu:b,endpoint:ep,serverID:sid,fillID:spoolID,expected:expected,fresh:aliasFresh && bambuManualFresh,pending:aliasPendingForRole(spoolID))
+    }
+    func aliasVerifiedCompletedPlacement(spoolID:Int,known:AliasKnownPlacement) async->Bool {
+        guard aliasCurrentManualPlacement(spoolID:spoolID)==known,let ep=endpoint,let sid=verifiedServerID,let cap=aliasCapability,
+              let p=aliasProjection?.placement,let b=bambuManual else{return false}
+        let matches=(offline.aliasPlacementCompleted ?? []).filter{$0.matchedReceipt && $0.operation.pin.origin==origin && $0.operation.pin.serverID==sid && $0.operation.pin.fillID==spoolID && $0.operation.pin.labelID==known.labelID && $0.operation.pin.generation==known.generation && $0.operation.pin.epoch==known.epoch && $0.operation.bambu?.action == .assign && $0.operation.bambu?.slot==known.slot}
+        guard matches.count==1,let job=matches.first else{return false}
+        let g=generation,e=lifecycle.epoch
+        guard let receipt=try? await LANClient(ep).aliasPlacementReceipt(job.operation),auxReadCurrent(g:g,epoch:e),aliasCurrentManualPlacement(spoolID:spoolID)==known,
+              aliasProjection?.placement.slots.revision==p.slots.revision,bambuManual?.revision==b.revision else{return false}
+        return receipt.confirmsCurrent(job.operation,projection:p,bambuState:b,endpoint:ep,capability:cap,fresh:aliasFresh && bambuManualFresh)
+    }
+    func aliasPlacementScanResult(spoolID:Int,raw:String) async->AliasPlacementScanResult {
+        guard let ep=endpoint,let sid=verifiedServerID,aliasFresh else{return .serverUnavailable}
+        guard case .carrier(let id)=ep.classify(raw),ep.carrierURL(id)?.absoluteString==raw else{return .wrongPhysicalCode}
+        guard let info=await aliasLookup(id,host:origin,serverID:sid),aliasFresh,verifiedServerID==sid,let cap=aliasCapability,let p=aliasProjection?.placement else{return .serverUnavailable}
+        let result=AliasPlacementScanResult.evaluate(projection:p,lookup:info,capability:cap,endpoint:ep,expectedServerID:sid,expectedFill:spoolID,verifiedPhysicalURI:raw,fresh:aliasFresh)
+        if let pin=result.pin,aliasProjection?.placement.exact(pin,endpoint:ep) != true{return .projectionHold}
+        return result
+    }
     func aliasPlacementPin(spoolID:Int,raw:String) async->AliasV2PlacementPin? {
-        guard let ep=endpoint,let sid=verifiedServerID,aliasFresh,let cap=aliasCapability,let p=aliasProjection?.placement,
-              case .carrier(let id)=ep.classify(raw),ep.carrierURL(id)?.absoluteString==raw,
-              let info=await aliasLookup(id,host:origin,serverID:sid),aliasFresh,
-              let pin=AliasV2PlacementPin.make(projection:p,lookup:info,capability:cap,endpoint:ep,expectedServerID:sid,verifiedQR:raw,fresh:true),
-              pin.fillID==spoolID,aliasProjection?.placement.exact(pin,endpoint:ep)==true else{return nil}
-        return pin
+        let result=await aliasPlacementScanResult(spoolID:spoolID,raw:raw);return result.pin
     }
     func aliasPlacementReady(_ pin:AliasV2PlacementPin)->Bool {
         guard storageReady,foreground,aliasFresh,!aliasBusy,!busy,!mutationBusy,!dataMutationBusy,aliasJobs.isEmpty,aliasPlacements.isEmpty,

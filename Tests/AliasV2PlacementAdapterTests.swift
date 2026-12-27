@@ -7,13 +7,15 @@ final class AliasV2PlacementAdapterTests:XCTestCase {
     private func decode<T:Decodable>(_ t:T.Type,_ raw:[String:Any])throws->T{try JSONDecoder().decode(t,from:JSONSerialization.data(withJSONObject:raw))}
     private func cap(_ enabled:Bool=true)throws->AliasReplacementCapability {try decode(AliasReplacementCapability.self,["schema":"hc-alias-central-v2","protocol_version":2,"server_id":sid,"enabled":enabled,"fixture_only":false,"supported_actions":["plan","stage","proof","commit","activate","slot","bambu","confirm_release","refill"]])}
     private var qr:String{ep.carrierURL(external)!.absoluteString}
-    private func lookup(_ status:String="CURRENT",generation:Int=2)throws->AliasReplacementLabel{try decode(AliasReplacementLabel.self,["schema":"hc-label-replacement-core-v1","server_id":sid,"status":status,"label_id":external,"stable_carrier_id":stable,"generation":generation,"fill_id":42,"epoch":1,"active":true,"attachment_status":"PERMANENT"])}
-    private func projection(assigned:Bool=false,verified:Bool=true,empty:Bool=false,readyPack:Bool=false)throws->AliasV2PlacementProjection {
+    private func lookup(_ status:String="CURRENT",generation:Int=2)throws->AliasReplacementLabel{try decode(AliasReplacementLabel.self,["schema":"hc-label-replacement-core-v1","server_id":sid,"enabled":true,"fixture_only":false,"status":status,"label_id":external,"stable_carrier_id":stable,"generation":generation,"fill_id":42,"epoch":1,"active":true,"attachment_status":"PERMANENT"])}
+    private func projection(assigned:Bool=false,verified:Bool=true,empty:Bool=false,readyPack:Bool=false,manualSlot:String?=nil,wrongAlias:Bool=false)throws->AliasV2PlacementProjection {
         let rev=assigned ? 8:7
         var row:[String:Any]=["id":42,"hl_id":"HL-000042","archived":false,"rfid_protected":false,"native_bambu_tagged":false,"possibly_device_location":false,"native_filament_id":8,"remaining_weight":empty ? 0:820,"package_form":"complete","carrier_id":stable,"carrier_active":true,"carrier_assign_blocked":false,"native_db_projection_status":assigned && verified ? "VERIFIED":"OFF"]
         var slot:[String:Any]=["printer_id":1,"slot":"T0","status":"UNKNOWN","protected":false]
         if assigned{row["local_manual_slot"]="T0";slot["spool_id"]=42;slot["status"]="LOCAL_CONFIRMED"}
+        if let m=manualSlot{row["manual_bambu_slot"]=m}
         var carrier:[String:Any]=["carrier_id":stable,"stable_carrier_id":stable,"label_id":external,"label_generation":2,"alias_status":"CURRENT","epoch":1,"current_fill_id":42,"active":true,"attachment_status":"PERMANENT","history":[["fill_id":42,"epoch":1]],"label":["kind":"carrier","id":external,"url":qr,"nfc_url":qr]]
+        if wrongAlias{carrier["label_id"]=stable}
         var rows=[row],packs=[[String:Any]]()
         if readyPack{
             carrier["release"]=["operation_id":"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee","fill_id":42,"epoch":1,"confirmed_at":"2026-01-01T00:00:00Z"]
@@ -24,6 +26,44 @@ final class AliasV2PlacementAdapterTests:XCTestCase {
         return try decode(AliasV2PlacementProjection.self,["schema":"hc-alias-central-v2","server_id":sid,"enabled":true,"fixture_only":false,"revision":rev,"snapshot_token":token,"carrier_snapshot_token":token,"fixture":false,"authority":"MANUAL_UI_ONLY","carrier_authority":"MANUAL_PILOT_ONLY","native_sync":"OFF","usage_sync":"OFF","errors":[],"carrier_errors":[],"rows":rows,"slots":[slot],"carriers":[carrier],"packs":packs,"native_writer":writer])
     }
     private func pin(_ p:AliasV2PlacementProjection)throws->AliasV2PlacementPin {try XCTUnwrap(AliasV2PlacementPin.make(projection:p,lookup:try lookup(),capability:try cap(),endpoint:ep,expectedServerID:sid,verifiedQR:qr,fresh:true))}
+    func testExistingManualPlacementIsReadOnlyAndRequiresExactFreshCrossProjection() throws {
+        let p=try projection(manualSlot:"A1"),capability=try cap()
+        let heads:[[String:Any]]=[
+            ["slot":"A1","status":"MANUALLY_CONFIRMED","reason":"manual","spool_id":42],
+            ["slot":"A2","status":"PROTECTED_ORIGINAL","reason":"original","spool_id":101,"historical_original_spool_id":101,"observed_original_spool_id":101],
+            ["slot":"A3","status":"PROTECTED_ORIGINAL","reason":"original","spool_id":102,"historical_original_spool_id":102,"observed_original_spool_id":102],
+            ["slot":"A4","status":"PROTECTED_ORIGINAL","reason":"original","spool_id":103,"historical_original_spool_id":103,"observed_original_spool_id":103],
+            ["slot":"EXT","status":"READY_MANUAL","reason":"manual"]]
+        func state(_ revision:Int=7,_ slots:[[String:Any]]?=nil)throws->BambuManualState {
+            try decode(BambuManualState.self,["schema":"manual-bambu-placement-v2","revision":revision,"snapshot_token":token,"fixture":false,"native_sync":"OFF","usage_sync":"OFF","manual_only":true,"writes_enabled":true,"writable_slots":["A1","A2","A3","A4","EXT"],"slots":slots ?? heads])
+        }
+        func existing(_ projection:AliasV2PlacementProjection,_ b:BambuManualState,fresh:Bool=true,pending:Bool=false,expected:AliasReplacementIdentity?=nil)->AliasKnownPlacement? {
+            AliasKnownPlacementPolicy.current(projection:projection,capability:capability,bambu:b,endpoint:ep,serverID:sid,fillID:42,expected:expected,fresh:fresh,pending:pending)
+        }
+        let marker=try decode(AliasReplacementIdentity.self,["serverID":sid,"stableCarrierID":stable,"oldLabelID":stable,"newLabelID":external,"fillID":42,"epoch":1,"generation":1,"mode":"UNPACK_REPLACE"])
+        let b=try state()
+        XCTAssertEqual(existing(p,b,expected:marker)?.slot,"A1")
+        XCTAssertNil(existing(p,b,fresh:false));XCTAssertNil(existing(p,b,pending:true))
+        XCTAssertNil(existing(p,try state(8)))
+        XCTAssertNil(existing(try projection(manualSlot:"EXT"),b))
+        XCTAssertNil(existing(try projection(assigned:true,manualSlot:"A1"),b))
+        XCTAssertNil(existing(try projection(manualSlot:"A1",wrongAlias:true),b))
+        var wrong=heads;wrong[0]["spool_id"]=43;XCTAssertNil(existing(p,try state(7,wrong)))
+        wrong=heads;wrong[0]["status"]="CONFLICT_HOLD";XCTAssertNil(existing(p,try state(7,wrong)))
+        wrong=heads;wrong[0]["status"]="MANUAL_CONFIRM_REQUIRED";wrong[0].removeValue(forKey:"spool_id");XCTAssertNil(existing(p,try state(7,wrong)))
+    }
+    func testScanAdmissionSharesExactCanonicalURIAndSeparateHoldReasons()throws {
+        let p=try projection(),capability=try cap(),label=try lookup()
+        func scan(_ value:String,_ info:AliasReplacementLabel?=nil,_ projectionValue:AliasV2PlacementProjection?=nil,fresh:Bool=true,fill:Int=42)->AliasPlacementScanResult {
+            AliasPlacementScanResult.evaluate(projection:projectionValue ?? p,lookup:info ?? label,capability:capability,endpoint:ep,expectedServerID:sid,expectedFill:fill,verifiedPhysicalURI:value,fresh:fresh)
+        }
+        XCTAssertEqual(scan(qr),.ready(try pin(p))) // camera and single NDEF URI use identical admission
+        XCTAssertEqual(scan(stable),.wrongPhysicalCode)
+        XCTAssertEqual(scan(qr,try lookup("RETIRED")),.notCurrent)
+        XCTAssertEqual(scan(qr,fill:43),.notCurrent)
+        XCTAssertEqual(scan(qr,fresh:false),.serverUnavailable)
+        XCTAssertEqual(scan(qr,nil,try projection(wrongAlias:true)),.projectionHold)
+    }
     func testExactSlotWireAndDurableReceipt()throws {
         let p=try projection(),binding=try pin(p),capability=try cap()
         XCTAssertNil(AliasV2PlacementPin.make(projection:p,lookup:try lookup("RETIRED"),capability:capability,endpoint:ep,expectedServerID:sid,verifiedQR:qr,fresh:true))

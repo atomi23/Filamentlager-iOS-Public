@@ -47,6 +47,43 @@ public struct AliasV2PlacementProjection:Decodable {
     }
 }
 
+/// Read-only status, not a physical identity pin or authorization to mutate a slot.
+public struct AliasKnownPlacement:Equatable {
+    public let slot:String
+    public let fillID:Int
+    public let labelID:String
+    public let generation:Int
+    public let epoch:Int
+}
+public enum AliasKnownPlacementPolicy {
+    public static func current(projection:AliasV2PlacementProjection,capability:AliasReplacementCapability,bambu:BambuManualState,endpoint ep:ServerEndpoint,serverID:String,fillID:Int,expected:AliasReplacementIdentity?=nil,fresh:Bool,pending:Bool)->AliasKnownPlacement? {
+        guard fresh,!pending,projection.permits(capability,serverID:serverID),bambu.valid,bambu.isV2,bambu.revision==projection.slots.revision,
+              BambuManualPolicy.fullyReconciled(projection.slots),
+              let row=projection.aliasRows.first(where:{$0.fillID==fillID}),row.status=="CURRENT",row.active,row.stageOp==nil,
+              let label=row.labelID,let stable=row.stableCarrierID,let generation=row.generation,let url=ep.carrierURL(label),
+              let carrier=projection.carrierState.carriers.first(where:{$0.currentFillID==fillID}),carrier.attachmentStatus=="PERMANENT",
+              expected.map({$0.valid && $0.mode == .unpackReplace && $0.serverID==serverID && $0.fillID==fillID && $0.newLabelID==label && $0.stableCarrierID==stable && $0.epoch==row.epoch && $0.generation+1==generation}) ?? true else{return nil}
+        let identity=AliasV2PlacementPin(origin:ep.origin.absoluteString,serverID:serverID,stableCarrierID:stable,labelID:label,canonicalURL:url.absoluteString,generation:generation,fillID:fillID,epoch:row.epoch)
+        guard projection.exact(identity,endpoint:ep),let physical=projection.slots.rows?.first(where:{$0.id==fillID}),physical.eligible,physical.nativeBambuTagged==false,
+              physical.localManualSlot==nil,let slot=physical.manualBambuSlot,physical.nativeDBProjectionStatus==nil || physical.nativeDBProjectionStatus=="OFF",
+              !projection.slots.slots.contains(where:{$0.spoolID==fillID}),
+              bambu.slots.filter({$0.spoolID==fillID}).count==1,bambu.slots.contains(where:{$0.slot==slot && $0.spoolID==fillID && $0.status=="MANUALLY_CONFIRMED" && $0.observedOriginalSpoolID==nil}) else{return nil}
+        return AliasKnownPlacement(slot:slot,fillID:fillID,labelID:label,generation:generation,epoch:row.epoch)
+    }
+}
+/// Read-only scan outcome; distinguish a mismatched physical URI from a server or ownership hold.
+public enum AliasPlacementScanResult:Equatable {
+    case ready(AliasV2PlacementPin),wrongPhysicalCode,notCurrent,serverUnavailable,projectionHold
+    public var pin:AliasV2PlacementPin?{if case .ready(let p)=self{return p};return nil}
+    public static func evaluate(projection:AliasV2PlacementProjection,lookup:AliasReplacementLabel,capability:AliasReplacementCapability,endpoint ep:ServerEndpoint,expectedServerID:String,expectedFill:Int,verifiedPhysicalURI:String,fresh:Bool)->Self {
+        guard fresh,projection.permits(capability,serverID:expectedServerID),lookup.schema=="hc-label-replacement-core-v1",lookup.serverID==expectedServerID,lookup.enabled==true,lookup.fixtureOnly==false else{return .serverUnavailable}
+        guard let url=ep.carrierURL(lookup.labelID),url.absoluteString==verifiedPhysicalURI else{return .wrongPhysicalCode}
+        guard lookup.status=="CURRENT",lookup.active==true,lookup.attachmentStatus=="PERMANENT",lookup.stageOp==nil,lookup.fillID==expectedFill else{return .notCurrent}
+        guard let pin=AliasV2PlacementPin.make(projection:projection,lookup:lookup,capability:capability,endpoint:ep,expectedServerID:expectedServerID,verifiedQR:verifiedPhysicalURI,fresh:fresh),pin.fillID==expectedFill else{return .projectionHold}
+        return .ready(pin)
+    }
+}
+
 /// Construct only from separate fresh lookup (not typed/retired ID) and authoritative versioned state.
 public struct AliasV2PlacementPin:Codable,Equatable {
     public let origin:String,serverID:String,stableCarrierID:String,labelID:String,canonicalURL:String
