@@ -50,10 +50,20 @@ struct SpoolGlyph:View {
         if hues.isEmpty{return [Color.secondary.opacity(0.20),Color.secondary.opacity(0.36)]}
         return hues.count==1 ? [hues[0],hues[0]]:hues
     }
+    /// A distinct paper-like segmented edge, in the chosen body color; never on the filament band.
+    @ViewBuilder private var cardboardTexture:some View {
+        if spoolDesign?.profile.bodyMaterial == .cardboard {
+            ZStack{
+                Ellipse().strokeBorder(bodyInk.opacity(0.65),style:StrokeStyle(lineWidth:2,dash:[1.2,0.9])).padding(1.5)
+                Ellipse().strokeBorder(bodyInk.opacity(0.32),style:StrokeStyle(lineWidth:0.7,dash:[2.0,1.3])).padding(4)
+            }
+        }
+    }
     private var rearFlange:some View {
         Ellipse().fill(bodyFill)
             .overlay(Ellipse().strokeBorder(Color.primary.opacity(0.55),lineWidth:1))
             .overlay(Ellipse().strokeBorder(bodyInk.opacity(0.25),lineWidth:2).padding(2))
+            .overlay(cardboardTexture)
             .frame(width:24,height:32).offset(x:7,y:-2)
     }
     private var woundBand:some View {
@@ -74,6 +84,7 @@ struct SpoolGlyph:View {
         ZStack {
             Circle().fill(bodyFill)
             flangeColor
+            cardboardTexture
             Circle().strokeBorder(Color.primary.opacity(0.64),lineWidth:1)
             Circle().strokeBorder(Color.white.opacity(0.27),lineWidth:0.8).padding(1.8)
             if hues.isEmpty {Image(systemName:"questionmark").font(.system(size:12,weight:.bold)).foregroundStyle(bodyInk.opacity(0.72))}
@@ -88,7 +99,7 @@ struct SpoolGlyph:View {
     }
     private var spokenLabel:String {
         let filament=colors.isEmpty ? "Spule, visueller Farbwert fehlt":"Spule, Filamentfarbe "+colors.map{$0.hex}.joined(separator:", ")
-        if let design=spoolDesign{return filament+", gewähltes Spulendesign "+design.vendorName+" "+design.profile.name}
+        if let design=spoolDesign{return filament+", gewähltes Spulendesign "+design.vendorName+" "+design.profile.name+", Material "+design.profile.materialDisplay}
         return bodyPreset == .automatic ? filament:filament+", gewählte Körperfarbe "+bodyPreset.label
     }
     var body:some View {

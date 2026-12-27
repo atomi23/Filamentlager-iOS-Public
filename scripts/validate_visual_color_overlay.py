@@ -28,6 +28,6 @@ print('B31 exact one POST and matched readback-only recovery source gate PASS')
 assert 'as:VisualColorCapability.self,requiresOrigin:true' in f
 assert 'as:VisualColorSnapshot.self,requiresOrigin:true' in f
 assert 'requiresOrigin:Bool=false' in f and 'if requiresOrigin {r.setValue(endpoint.origin.absoluteString,forHTTPHeaderField:"Origin")}' in f
-assert f.count('requiresOrigin:true')==2
+assert f.count('requiresOrigin:true')==3 and 'as:MobileEditReceiptCapability.self,requiresOrigin:true' in f
 assert 'testB31VisualReadsSendExactScopedOriginAndRejectWrongOrigin' in (r/'Tests/CoreTests.swift').read_text(encoding='utf-8')
 print('B31 exact scoped Origin, unchanged legacy GET transport PASS')

@@ -2203,3 +2203,126 @@ extension CoreTests {
         do { _ = try await api.visualColorOverlay(productID:0,spoolID:901); XCTFail("invalid ID accepted") } catch let error as APIError { XCTAssertEqual(error.localizedDescription,APIError.invalidData.localizedDescription) }
     }
 }
+
+
+extension CoreTests {
+    func testB32SpoolReceiptPythonCanonicalDigestAndExactHistoricalProof() throws {
+        let server="aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",operation="11111111-2222-4333-8444-555555555555",row=String(repeating:"a",count:64),revision=String(repeating:"b",count:64)
+        let changes:[String:[String:Any]]=["location":["expected":"Regal","value":"Lager"],"comment":["expected":NSNull(),"value":"Gr\u{00fc}n / \"x\"\\\n\t \u{1f600}"]]
+        let raw:[String:Any]=["operation_id":operation,"server_id":server,"spool_id":901,"row_identity":row,"changes":changes]
+        let op=try JSONDecoder().decode(MobileEditOperation.self,from:JSONSerialization.data(withJSONObject:raw));XCTAssertTrue(op.valid)
+        let digest=try MobileEditReceiptQuery.digest(op);XCTAssertEqual(digest,"31a20539023b7b0ce23be843135931fa202e9566b1984f7789b314b11af57ab3")
+        let cap=try JSONDecoder().decode(MobileEditReceiptCapability.self,from:JSONSerialization.data(withJSONObject:["schema":"mobile-spool-edit-receipt-v1","server_id":server,"read_only":true,"digest":"sha256-python-jsoncanon-ascii-scope-spool-v1"]))
+        let req=try MobileEditReceiptQuery.request(operation:op,endpoint:endpoint,capability:cap);XCTAssertEqual(req.httpMethod,"GET");XCTAssertNil(req.httpBody);XCTAssertEqual(req.value(forHTTPHeaderField:"Origin"),endpoint.origin.absoluteString);XCTAssertEqual(req.value(forHTTPHeaderField:"X-Mobile-Receipt-Server"),server);XCTAssertEqual(req.value(forHTTPHeaderField:"X-Mobile-Receipt-Spool"),"901");XCTAssertEqual(req.value(forHTTPHeaderField:"X-Mobile-Receipt-Row"),row);XCTAssertEqual(req.value(forHTTPHeaderField:"X-Mobile-Receipt-Digest"),digest)
+        let fields:[String:Any]=["location":"Lager","comment":"Gr\u{00fc}n / \"x\"\\\n\t \u{1f600}","lot_nr":NSNull()]
+        let receipt:[String:Any]=["status":"APPLIED","operation_id":operation,"server_id":server,"spool_id":901,"row_identity":row,"revision":revision,"fields":fields,"replayed":false]
+        var response:[String:Any]=["schema":"mobile-spool-edit-receipt-v1","server_id":server,"spool_id":901,"row_identity":row,"operation_id":operation,"payload_sha256":digest,"original_http_status":200,"receipt":receipt,"current_row_identity_matches":false,"current_fields_match":false]
+        func decode(_ r:[String:Any])throws->MobileEditReceiptEnvelope{try JSONDecoder().decode(MobileEditReceiptEnvelope.self,from:JSONSerialization.data(withJSONObject:r))}
+        let historical=try decode(response);XCTAssertTrue(historical.proves(op));XCTAssertFalse(historical.currentFieldsMatch)
+        response["current_fields_match"]=true;XCTAssertFalse((try decode(response)).proves(op));response["current_row_identity_matches"]=true;XCTAssertTrue((try decode(response)).proves(op));response["payload_sha256"]=row;XCTAssertFalse((try decode(response)).proves(op));response["payload_sha256"]=digest
+        var wrong=receipt;wrong["spool_id"]=902;response["receipt"]=wrong;XCTAssertFalse((try decode(response)).proves(op))
+    }
+}
+
+
+extension CoreTests {
+    func testB32DuplicateProductResolverDoesNotInferPhysicalIdentityOrBindObservedArticle() throws {
+        let server="11111111-2222-4333-8444-555555555555",host=endpoint.origin.absoluteString,identity=String(repeating:"a",count:64)
+        func dec<T:Decodable>(_ t:T.Type,_ v:[String:Any])throws->T{try JSONDecoder().decode(t,from:JSONSerialization.data(withJSONObject:v))}
+        let pf=try dec(V5Preflight.self,["schema":"mobile-inventory-edit-v1","server_id":server,"catalog_identity":identity,"capability":"confirmed-new-product-v2-provenance"])
+        let color=try XCTUnwrap(EnrollmentDraftColor.custom(name:"Green",hex:"007700",exact:false))
+        var draft=EnrollmentDraft(origin:host,serverID:server,name:"PETG Green + Silk",material:"PETG",labelNet:"1000",form:.spool,vendor:"Fixture",color:color,diameterText:"1.75",densityText:"1.27")
+        draft.code="EXAMPLE314";draft.condition = .used;draft.remainingText="500";draft.remainingProvenance = .userEstimate;draft.confirmedRemaining=true;draft.densityProvenance = .userApprovedMaterialEstimate;draft.confirmedDensityEstimate=true
+        let op=try XCTUnwrap(V5Operation.make(preflight:pf,draft:draft,productConfirmed:true,physicalConfirmed:true,createVendor:false));let q=try XCTUnwrap(ExistingProductResolverQuery(op));XCTAssertTrue(q.matches(draft));let req=try q.request(endpoint:endpoint);XCTAssertEqual(req.httpMethod,"GET");XCTAssertNil(req.httpBody);XCTAssertTrue(req.url?.absoluteString.contains("%2B") == true);XCTAssertEqual(req.value(forHTTPHeaderField:"Origin"),host)
+        let rejection=try dec(V5Receipt.self,["status":"CONFLICT","operation_id":op.operationID,"server_id":server,"reason":"PRODUCT_ALREADY_EXISTS","replayed":false]);XCTAssertTrue(rejection.exactDuplicateRejection(op));var job=PendingV5(origin:host,draftID:draft.draftID,operation:op,status:.conflict,message:"PRODUCT_ALREADY_EXISTS");XCTAssertFalse(job.exactDuplicateProductRejection);job.duplicateProductRejection=rejection;XCTAssertTrue(job.exactDuplicateProductRejection)
+        let prod:[String:Any]=["vendor":"Fixture","name":"PETG Green + Silk","material":"PETG","diameter":1.75,"net_grams":1000,"article_number":NSNull(),"package_form":"spool"]
+        let candidate:[String:Any]=["product_id":77,"product_row_identity":identity,"product":prod,"active_count":0,"archived_count":1]
+        var raw:[String:Any]=["schema":"existing-product-resolver-v1","status":"CANDIDATE_REQUIRES_CONFIRMATION","server_id":server,"article_relation":"UNMAPPED_OBSERVATION","candidate":candidate,"physical_identity_inferred":false,"registration_authorized":false]
+        let response=try dec(ExistingProductResolverResponse.self,raw);XCTAssertTrue(response.proves(q));raw["registration_authorized"]=true;XCTAssertFalse((try dec(ExistingProductResolverResponse.self,raw)).proves(q));raw["registration_authorized"]=false
+        let detail:[String:Any]=["schema":"mobile-inventory-edit-v1","server_id":server,"product_id":77,"product_row_identity":identity,"product":prod,"existing_spool_ids":[901],"eligible":true,"reason":NSNull(),"density_provenance":"legacy_unknown","density_value":1.27]
+        let product=try dec(EnrollmentProduct.self,detail);XCTAssertTrue(response.matchesDetail(product,query:q));let proof=ExistingProductResolverProof(origin:host,rejectedOperationID:op.operationID,draftID:draft.draftID,query:q,response:response,product:product);XCTAssertTrue(proof.matches(job:job,draft:draft,serverID:server));XCTAssertEqual(KnownProductMatchPolicy.evaluate(draft,product:product,verifiedServerID:server),.hardConflict)
+        draft.code="DIFFERENT";XCTAssertFalse(proof.matches(job:job,draft:draft,serverID:server));var other=detail;other["product_row_identity"]=String(repeating:"b",count:64);XCTAssertFalse(response.matchesDetail(try dec(EnrollmentProduct.self,other),query:q))
+        var local=OfflineData();local.resolvedV5Rejections=[job];let restore=try JSONDecoder().decode(OfflineData.self,from:JSONEncoder().encode(local));XCTAssertEqual(restore.resolvedV5Rejections?.first?.duplicateProductRejection,rejection)
+    }
+}
+
+extension CoreTests {
+    func testB32VisualDisplayPinBoundedAndExact() throws {
+        let sid="11111111-2222-4333-8444-555555555555",origin="https://filament.example.lan",h=String(repeating:"a",count:64),row=String(repeating:"b",count:64),binding=String(repeating:"c",count:64),rev=String(repeating:"d",count:64)
+        func decodeLocal<T:Decodable>(_ t:T.Type,_ v:[String:Any])throws->T{try JSONDecoder().decode(t,from:JSONSerialization.data(withJSONObject:v))}
+        let cap=try decodeLocal(VisualColorCapability.self,["schema":"mobile-filament-visual-color-v1","server_id":sid,"enabled":true,"fixture_only":false,"visual_only":true,"palette_max":6,"native_color_changed":false])
+        var raw:[String:Any]=["schema":"mobile-filament-visual-color-v1","server_id":sid,"product_id":731,"spool_id":732,"product_identity":h,"spool_row_identity":row,"binding_identity":binding,"eligible":true,"reason":NSNull(),"native_color_hex":NSNull(),"native_multi_color_hexes":NSNull(),"expected_native_color_hex":NSNull(),"expected_native_multi_color_hexes":NSNull(),"visual":["primary_hex":"2B8C5A","ordered_palette_hexes":[]],"provenance":"USER_SELECTED_VISUAL_APPROXIMATION","expected_visual_revision":rev,"snapshot_token":h,"visual_only":true,"native_color_changed":false,"fixture_only":false]
+        let current=try decodeLocal(VisualColorSnapshot.self,raw)
+        let pin=try XCTUnwrap(VisualColorDisplayPin.make(origin:origin,serverID:sid,carrierID:"carrier-A",productID:731,spoolID:732,rowIdentity:row,nativeColor:nil,nativeMulti:nil,productFingerprint:Data("same-product".utf8),capability:cap,snapshot:current))
+        XCTAssertEqual(pin.choice.primaryHex,"2B8C5A")
+        XCTAssertTrue(pin.matches(origin:origin,serverID:sid,carrierID:"carrier-A",productID:731,spoolID:732,rowIdentity:row,nativeColor:nil,nativeMulti:nil,productFingerprint:Data("same-product".utf8)))
+        XCTAssertFalse(pin.matches(origin:origin+"/other",serverID:sid,carrierID:"carrier-A",productID:731,spoolID:732,rowIdentity:row,nativeColor:nil,nativeMulti:nil,productFingerprint:Data("same-product".utf8)))
+        XCTAssertFalse(pin.matches(origin:origin,serverID:sid,carrierID:"carrier-A",productID:731,spoolID:733,rowIdentity:row,nativeColor:nil,nativeMulti:nil,productFingerprint:Data("same-product".utf8)))
+        XCTAssertFalse(pin.matches(origin:origin,serverID:sid,carrierID:"carrier-B",productID:731,spoolID:732,rowIdentity:row,nativeColor:nil,nativeMulti:nil,productFingerprint:Data("same-product".utf8)))
+        XCTAssertFalse(pin.matches(origin:origin,serverID:sid,carrierID:"carrier-A",productID:731,spoolID:732,rowIdentity:h,nativeColor:nil,nativeMulti:nil,productFingerprint:Data("same-product".utf8)))
+        XCTAssertFalse(pin.matches(origin:origin,serverID:sid,carrierID:"carrier-A",productID:731,spoolID:732,rowIdentity:row,nativeColor:"000000",nativeMulti:nil,productFingerprint:Data("same-product".utf8)))
+        XCTAssertFalse(pin.matches(origin:origin,serverID:sid,carrierID:"carrier-A",productID:731,spoolID:732,rowIdentity:row,nativeColor:nil,nativeMulti:nil,productFingerprint:Data("changed-product".utf8)))
+        raw["snapshot_token"]=row
+        XCTAssertTrue(current.sameVisualEditState(as:try decodeLocal(VisualColorSnapshot.self,raw)))
+        raw["expected_visual_revision"]=h
+        XCTAssertFalse(current.sameVisualEditState(as:try decodeLocal(VisualColorSnapshot.self,raw)))
+        raw["fixture_only"]=true
+        XCTAssertNil(VisualColorDisplayPin.make(origin:origin,serverID:sid,carrierID:"carrier-A",productID:731,spoolID:732,rowIdentity:row,nativeColor:nil,nativeMulti:nil,productFingerprint:Data("same-product".utf8),capability:cap,snapshot:try decodeLocal(VisualColorSnapshot.self,raw)))
+        XCTAssertEqual(VisualColorDisplayPin.batchIDs(eligible:Array(1...40),priority:[30,30,99],cursor:0).count,8)
+        XCTAssertEqual(VisualColorDisplayPin.batchIDs(eligible:Array(1...40),priority:[30,30,99],cursor:0).first,30)
+        XCTAssertTrue(VisualColorDisplayPin.batchIDs(eligible:Array(1...40),priority:[],cursor:8).contains(9))
+    }
+}
+
+extension CoreTests {
+    func testB32VisualDisplayRejectsOutOfOrderReadsAndMutationFence() {
+        var fence=VisualColorReadFence()
+        let older=fence.begin(spoolID:732),unrelated=fence.begin(spoolID:733)
+        let newer=fence.begin(spoolID:732)
+        XCTAssertFalse(fence.accepts(spoolID:732,token:older))
+        XCTAssertTrue(fence.accepts(spoolID:732,token:newer))
+        XCTAssertTrue(fence.accepts(spoolID:733,token:unrelated))
+        fence.invalidate(spoolID:732)
+        XCTAssertFalse(fence.accepts(spoolID:732,token:newer))
+        let after=fence.begin(spoolID:732)
+        XCTAssertTrue(fence.accepts(spoolID:732,token:after))
+        XCTAssertFalse(fence.accepts(spoolID:732,token:older))
+        let detail=UUID(),editor=UUID()
+        fence.claimPriority(spoolID:732,owner:detail);fence.claimPriority(spoolID:732,owner:editor)
+        XCTAssertTrue(fence.hasPriority(spoolID:732));XCTAssertFalse(fence.hasPriority(spoolID:733))
+        fence.releasePriority(spoolID:732,owner:detail);XCTAssertTrue(fence.hasPriority(spoolID:732))
+        fence.releasePriority(spoolID:732,owner:editor);XCTAssertFalse(fence.hasPriority(spoolID:732))
+        fence.claimPriority(spoolID:732,owner:editor)
+        fence.reset();XCTAssertFalse(fence.accepts(spoolID:732,token:after));XCTAssertFalse(fence.accepts(spoolID:733,token:unrelated));XCTAssertFalse(fence.hasPriority(spoolID:732))
+    }
+    func testB32VisualDisplayStructureAndProductIdentityInvalidation() throws {
+        func decodeLocal<T:Decodable>(_ t:T.Type,_ v:Any)throws->T{try JSONDecoder().decode(t,from:JSONSerialization.data(withJSONObject:v))}
+        let item:[String:Any]=["id":732,"location":"Regal","archived":false,"filament":["id":731,"name":"Fixture Green","material":"PLA","density":1.24]]
+        let row:[String:Any]=["id":732,"hl_id":"HL-000732","archived":false,"rfid_protected":false,"possibly_device_location":false]
+        let carrier:[String:Any]=["carrier_id":"HC-ABCDEF0123456789","epoch":1,"active":true,"current_fill_id":732,"attachment_status":"PERMANENT"]
+        var slotState:[String:Any]=["revision":1,"slots":[],"rows":[row]]
+        var carrierState:[String:Any]=["fixture":false,"errors":[],"carrier_errors":[],"carriers":[carrier],"packs":[]]
+        func check(stock:[Any]=[],manual:Bool=false,alias:Bool=false)throws->Carrier? {
+            VisualColorStructuralScope.carrier(spoolID:732,productID:731,stock:try decodeLocal([Spool].self,stock.isEmpty ? [item]:stock),slots:try decodeLocal(SlotState.self,slotState),carriers:try decodeLocal(CarrierState.self,carrierState),manualBlocked:manual,aliasBlocked:alias)
+        }
+        XCTAssertEqual(try check()?.id,"HC-ABCDEF0123456789")
+        var moved=item;moved["location"]="A1";XCTAssertNil(try check(stock:[moved]))
+        var second=item;second["id"]=733;XCTAssertNil(try check(stock:[item,second]))
+        XCTAssertNil(try check(manual:true));XCTAssertNil(try check(alias:true))
+        for field in ["rfid_protected","native_bambu_tagged","possibly_device_location","archived"] {
+            var changed=row;changed[field]=true;slotState["rows"]=[changed];XCTAssertNil(try check(),field)
+        }
+        for field in ["native_printer_id","local_manual_slot","manual_bambu_slot"] {
+            var changed=row;changed[field]=(field=="native_printer_id" ? (2 as Any):("T0" as Any));slotState["rows"]=[changed];XCTAssertNil(try check(),field)
+        }
+        slotState["rows"]=[row,row];XCTAssertNil(try check())
+        slotState["rows"]=[row];slotState["slots"]=[["printer_id":1,"slot":"T0","spool_id":732]];XCTAssertNil(try check());slotState["slots"]=[]
+        carrierState["packs"]=[["pack_id":"RP-ABCDEF0123456789","fill_id":732,"state":"READY"]];XCTAssertNil(try check());carrierState["packs"]=[]
+        var changedCarrier=carrier;changedCarrier["epoch"]=2;carrierState["carriers"]=[changedCarrier];XCTAssertNil(try check())
+        let product=try XCTUnwrap(try decodeLocal(Spool.self,item).filament),fp=try XCTUnwrap(VisualColorStructuralScope.productFingerprint(product))
+        var changedProduct:[String:Any]=["id":731,"name":"Other product","material":"PLA","density":1.24]
+        XCTAssertNotEqual(fp,try XCTUnwrap(VisualColorStructuralScope.productFingerprint(try decodeLocal(Filament.self,changedProduct))))
+        changedProduct["name"]="Fixture Green";changedProduct["density"]=1.27
+        XCTAssertNotEqual(fp,try XCTUnwrap(VisualColorStructuralScope.productFingerprint(try decodeLocal(Filament.self,changedProduct))))
+    }
+}

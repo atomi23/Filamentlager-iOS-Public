@@ -141,6 +141,7 @@ public struct V5Receipt:Codable,Equatable {
     public var carrierKindSource:String?=nil
     public var carrierKindRevision:String?=nil
     enum CodingKeys:String,CodingKey{case status,form,replayed,reason;case manufacturerLabelSN="manufacturer_label_sn",manufacturerLabelSNProvenance="manufacturer_label_sn_provenance",carrierKind="carrier_kind",carrierKindSource="carrier_kind_source",carrierKindRevision="carrier_kind_revision",operationID="operation_id",serverID="server_id",productID="product_id",vendorID="vendor_id",spoolID="spool_id",rowIdentity="row_identity",spoolReference="spool_reference",initialWeight="initial_weight",remainingWeight="remaining_weight",densityProvenance="density_provenance",remainingProvenance="remaining_provenance",automaticUsageProvenanceOK="automatic_usage_provenance_ok"}
+    public func exactDuplicateRejection(_ op:V5Operation)->Bool {op.valid && status=="CONFLICT" && reason=="PRODUCT_ALREADY_EXISTS" && operationID==op.operationID && serverID==op.serverID && replayed != nil && productID==nil && vendorID==nil && spoolID==nil && rowIdentity==nil && spoolReference==nil && form==nil && initialWeight==nil && remainingWeight==nil && densityProvenance==nil && remainingProvenance==nil && automaticUsageProvenanceOK==nil && manufacturerLabelSN==nil && manufacturerLabelSNProvenance==nil && carrierKind==nil && carrierKindSource==nil && carrierKindRevision==nil}
     public func matches(_ op:V5Operation)->Bool {
         guard status=="APPLIED",operationID==op.operationID,serverID==op.serverID,let product=productID,product>0,let vendor=vendorID,vendor>0,let id=spoolID,id>0,
               let identity=rowIdentity,identity.range(of:#"^[a-f0-9]{64}$"#,options:.regularExpression) != nil,
@@ -157,6 +158,11 @@ public struct PendingV5:Codable,Identifiable,Equatable {
     public var message:String?
     public var kindSupersession:EnrollmentKindSupersession?=nil
     public var matchedReceipt:V5Receipt?=nil
+    public var duplicateProductRejection:V5Receipt?=nil
+    public var exactDuplicateProductRejection:Bool {
+        guard status == .conflict,matchedReceipt==nil,kindSupersession==nil,operation.valid,let receipt=duplicateProductRejection else{return false}
+        return receipt.exactDuplicateRejection(operation)
+    }
 }
 
 /// One explicit user confirmation either starts one operation or rechecks its durable original.

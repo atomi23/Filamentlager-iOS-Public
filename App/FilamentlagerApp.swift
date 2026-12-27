@@ -51,6 +51,7 @@ extension View {
 
 struct VisualColorProof:Equatable {
     let origin:String,generation:UUID,epoch:UUID,baselineAt:Date,fetchedAt:Date,carrierID:String
+    let readToken:UUID,productFingerprint:Data
     let capability:VisualColorCapability,snapshot:VisualColorSnapshot
 }
 
@@ -108,6 +109,10 @@ enum BambuPlacementSaveResult:Equatable { case confirmed,pending,rejected }
     @Published private(set) var dataMutationBusy=false
     @Published private(set) var mobileStatus=""
     @Published private(set) var visualColorStatus=""
+    @Published private var visualDisplayColors:[Int:VisualColorDisplayPin]=[:]
+    @Published private var visualReadFence=VisualColorReadFence()
+    private var visualInventoryReadID:UUID?
+    private var visualInventoryCursor=0
     @Published private(set) var inventoryReadFailure:WorkflowFailure?
     var locationAuthorityHold:Bool {inventoryReadFailure == .unavailable || queuedEdits.contains(where:{$0.failure == .unavailable && !$0.hasExactLocationReceipt && $0.status != .conflict && Set($0.operation.changes.keys)==["location"]})}
     @Published private(set) var cachedAt:Date?
@@ -617,10 +622,48 @@ enum BambuPlacementSaveResult:Equatable { case confirmed,pending,rejected }
             guard generation==g,origin==host,lifecycle.accepts(epoch,cancelled:Task.isCancelled),let remaining=queuedEdits.first(where:{$0.id==job.id && $0.operation==op && $0.status != .conflict}) else{return}
             if let sid=verifiedServerID {
                 guard remaining.exactLocationScope(origin:host,serverID:sid,spoolID:op.spoolID,rowIdentity:mobileRow(op.spoolID)?.rowIdentity ?? "") else{return}
-                // No exact stored receipt: a fresh read can enable an explicit same-ID retry, never prove the mutation.
-                if !remaining.hasExactLocationReceipt{return}
+                // Fresh values alone are not a receipt. A capability-gated GET may recover the original exact proof, without resending the edit.
+                if !remaining.hasExactLocationReceipt {
+                    if remaining.status == .uncertain {await recoverGuidedLocationReceipt(remaining,g:g,epoch:epoch,host:host)}
+                    return
+                }
             }
             if current.hasExactLocationReceipt && !remaining.hasExactLocationReceipt{return}
+        }
+    }
+    // The future read-only endpoint is optional. Old/unarmed server or unmatched receipt leaves the original job unchanged.
+    private func recoverGuidedLocationReceipt(_ job:MobileQueuedEdit,g:UUID,epoch:UUID,host:String) async {
+        let op=job.operation
+        guard storageReady,auxReadCurrent(g:g,epoch:epoch),origin==host,!busy,!mutationBusy,!dataMutationBusy,
+              let ep=endpoint,let sid=verifiedServerID,job.exactLocationScope(origin:host,serverID:sid,spoolID:op.spoolID,rowIdentity:mobileRow(op.spoolID)?.rowIdentity ?? ""),
+              queuedEdits.contains(where:{$0==job && $0.status == .uncertain && $0.matchedReceipt==nil}) else{return}
+        dataMutationBusy=true;defer{dataMutationBusy=false}
+        let api=LANClient(ep)
+        func stillCurrent()->Bool {
+            storageReady && auxReadCurrent(g:g,epoch:epoch) && origin==host && verifiedServerID==sid && !busy && !mutationBusy &&
+            job.exactLocationScope(origin:host,serverID:sid,spoolID:op.spoolID,rowIdentity:mobileRow(op.spoolID)?.rowIdentity ?? "") &&
+            queuedEdits.contains(where:{$0==job && $0.status == .uncertain && $0.matchedReceipt==nil})
+        }
+        do {
+            let cap=try await api.mobileEditReceiptCapability()
+            guard stillCurrent(),cap.permits(serverID:sid) else{return}
+            guard let found=try await api.mobileEditReceiptReadback(op,capability:cap),stillCurrent(),found.proves(op) else{return}
+            var next=offline
+            guard let i=next.edits.firstIndex(where:{$0==job}) else{return}
+            if found.originalHTTPStatus==200,found.receipt.matches(op) {
+                // Persist even a historical exact receipt: subsequent retry must be GET-only, never another POST.
+                next.edits[i].matchedReceipt=found.receipt;next.edits[i].failure=nil
+                let stored=next.edits[i];guard persist(next),auxReadCurrent(g:g,epoch:epoch) else{return}
+                await refresh(allowReplay:false)
+                guard auxReadCurrent(g:g,epoch:epoch),origin==host,verifiedServerID==sid else{return}
+                closeMobileReadback(stored)
+            }else if found.originalHTTPStatus==409,next.acceptReceipt(found.receipt,id:job.id,origin:host),persist(next) {
+                mobileStatus="Originalvorgang wurde abgelehnt. Aktuelle Rollenwerte pr\u{00fc}fen."
+            }
+        }catch {
+            // No receipt, old route, capability HOLD or network failure is never proof of a mutation.
+            // Keep the original queued operation and existing typed error; the explicit legacy same-ID retry remains available.
+            return
         }
     }
     func retryMobileEdit(_ job:MobileQueuedEdit) async {
@@ -1207,19 +1250,87 @@ enum BambuPlacementSaveResult:Equatable { case confirmed,pending,rejected }
         }catch{guard auxReadCurrent(g:g,epoch:epoch),!InventoryReadLifecycle.isCancellation(error) else{return nil};mobileStatus="Produktaufnahme nicht online verfügbar: "+WorkflowFailure.classify(error).explanation;return nil}
     }
     var onlineVisualColorEdits:[PendingVisualColor]{(offline.visualColorEdits ?? []).filter{$0.origin==origin}}
+    // Read-only, last server-confirmed visual choice. It can remain visible during a
+    // refresh, but only on the exact current/cached server, row, product and carrier.
+    // The independently expiring editor proof below is still required for every edit.
+    private func structuralVisualColorCarrier(spoolID:Int,productID:Int)->Carrier? {
+        VisualColorStructuralScope.carrier(spoolID:spoolID,productID:productID,stock:stock,slots:slots,carriers:carriers,
+            manualBlocked:currentBambuManual(spoolID) != nil || currentBambuManualConflict(spoolID) != nil,aliasBlocked:aliasRequiresV2(spoolID))
+    }
+    private func visualDisplayPinMatches(_ pin:VisualColorDisplayPin)->Bool {
+        guard let base=baseline?.inventory,offline.snapshots[origin]?.serverID==base.serverID,
+              let s=stock.first(where:{$0.id==pin.spoolID}),let product=s.filament,let pid=product.id,
+              let fp=VisualColorStructuralScope.productFingerprint(product),let row=mobileRow(s.id),row.valid,
+              let carrier=structuralVisualColorCarrier(spoolID:s.id,productID:pid) else{return false}
+        return pin.matches(origin:origin,serverID:base.serverID,carrierID:carrier.id,productID:pid,spoolID:s.id,rowIdentity:row.rowIdentity,nativeColor:product.colorHex,nativeMulti:product.multiColorHexes,productFingerprint:fp)
+    }
+    func visualDisplayChoice(for s:Spool)->VisualColorChoice? {
+        guard let pin=visualDisplayColors[s.id],let product=s.filament,
+              VisualColorStructuralScope.productFingerprint(product)==pin.productFingerprint,visualDisplayPinMatches(pin) else{return nil}
+        return pin.choice
+    }
+    // A confirmed new inventory snapshot may invalidate eligibility or product
+    // identity without changing ids/native colors. Retire both the pin and its
+    // outstanding tokens; a later return to eligible scope must read again.
+    private func pruneVisualDisplay(){
+        let invalid=visualDisplayColors.values.filter{!visualDisplayPinMatches($0)}.map{$0.spoolID}
+        for id in invalid{visualDisplayColors.removeValue(forKey:id);visualReadFence.invalidate(spoolID:id)}
+    }
+    func displayColors(for s:Spool)->[FilamentColor] {
+        visualDisplayChoice(for:s)?.displayHexes.compactMap{FilamentColor.parse($0)} ?? s.filament?.colors ?? []
+    }
+    private func reconcileVisualDisplay(_ snap:VisualColorSnapshot,cap:VisualColorCapability,host:String,serverID:String,token:UUID) {
+        guard visualReadFence.accepts(spoolID:snap.spoolID,token:token),visualSnapshotMatchesLocal(snap,host:host,serverID:serverID),let carrier=localVisualColorCarrier(spoolID:snap.spoolID,productID:snap.productID),
+              let row=mobileRow(snap.spoolID),row.valid,let product=stock.first(where:{$0.id==snap.spoolID && $0.archived != true})?.filament,let pid=product.id,pid==snap.productID,let fp=VisualColorStructuralScope.productFingerprint(product) else{return}
+        visualDisplayColors[snap.spoolID]=VisualColorDisplayPin.make(origin:host,serverID:serverID,carrierID:carrier.id,productID:pid,spoolID:snap.spoolID,rowIdentity:row.rowIdentity,nativeColor:product.colorHex,nativeMulti:product.multiColorHexes,productFingerprint:fp,capability:cap,snapshot:snap)
+        // Recover only an exact already-durable receipt. A matching displayed choice
+        // without the original receipt is not evidence that this operation applied.
+        if !busy,!mutationBusy,!dataMutationBusy,let job=onlineVisualColorEdits.first(where:{$0.status == .uncertain && $0.operation.spoolID==snap.spoolID && $0.operation.serverID==serverID}),
+           let receipt=job.receipt,receipt.readback(snap,operation:job.operation){
+            var next=offline;next.visualColorEdits=(next.visualColorEdits ?? []).filter{!($0.origin==host && $0.operation==job.operation)}
+            if persist(next){visualColorStatus="Visuelle Näherung exakt bestätigt; native Farbe und Bestand unverändert."}
+        }
+    }
+    func claimVisualDetailPriority(spoolID:Int,owner:UUID,host:String){
+        guard origin==host,spoolID>0 else{return}
+        visualReadFence.claimPriority(spoolID:spoolID,owner:owner)
+    }
+    func releaseVisualDetailPriority(spoolID:Int,owner:UUID,host:String){
+        guard origin==host else{return}
+        visualReadFence.releasePriority(spoolID:spoolID,owner:owner)
+    }
+    private func refreshVisualInventory() async {
+        guard visualInventoryReadID==nil,!busy,!mutationBusy,!dataMutationBusy,let ep=endpoint,let sid=verifiedServerID,let at=baseline?.fetchedAt else{return}
+        let g=generation,epoch=lifecycle.epoch,host=origin,id=UUID(),api=LANClient(ep)
+        let candidates=stock.filter{s in guard !visualReadFence.hasPriority(spoolID:s.id),let pid=s.filament?.id else{return false};return localVisualColorCarrier(spoolID:s.id,productID:pid) != nil}
+        let priority=onlineVisualColorEdits.map{$0.operation.spoolID}+candidates.filter{$0.filament?.colors.isEmpty != false && visualDisplayChoice(for:$0)==nil}.map{$0.id}
+        let ids=VisualColorDisplayPin.batchIDs(eligible:candidates.map{$0.id},priority:priority,cursor:visualInventoryCursor)
+        guard !ids.isEmpty else{return}
+        visualInventoryReadID=id
+        defer{if visualInventoryReadID==id{visualInventoryReadID=nil}}
+        func current()->Bool{visualInventoryReadID==id && auxReadCurrent(g:g,epoch:epoch) && origin==host && verifiedServerID==sid && baseline?.fetchedAt==at && !busy && !mutationBusy && !dataMutationBusy}
+        do {
+            let cap=try await api.visualColorCapability()
+            guard current(),cap.permits(serverID:sid) else{return}
+            for spoolID in ids {
+                if visualReadFence.hasPriority(spoolID:spoolID){continue}
+                guard current(),let pid=stock.first(where:{$0.id==spoolID})?.filament?.id,localVisualColorCarrier(spoolID:spoolID,productID:pid) != nil else{return}
+                let token=visualReadFence.begin(spoolID:spoolID)
+                let snap=try await api.visualColorOverlay(productID:pid,spoolID:spoolID)
+                guard current(),snap.serverID==sid,snap.spoolID==spoolID,snap.productID==pid else{return}
+                guard visualReadFence.accepts(spoolID:spoolID,token:token) else{continue}
+                // The exact role is no longer display-eligible, so retire its cached overlay.
+                if !snap.eligibleValid{visualDisplayColors.removeValue(forKey:spoolID);visualReadFence.invalidate(spoolID:spoolID)}
+                else{reconcileVisualDisplay(snap,cap:cap,host:host,serverID:sid,token:token)}
+                visualInventoryCursor=(visualInventoryCursor+1)%max(1,candidates.count)
+            }
+        }catch{/* transient read only; no POST and no loop on authority failure */}
+    }
     private func localVisualColorCarrier(spoolID:Int,productID:Int)->Carrier? {
         guard storageReady,foreground,freshPhysical,verifiedServerID != nil,
-              let spool=stock.first(where:{$0.id==spoolID && $0.archived != true && $0.filament?.id==productID}),
-              stock.filter({$0.filament?.id==productID && $0.archived != true}).count==1,let place=spool.location,PlacementPolicy.ordinaryShelf(place),
               !hasShelfPendingWork(spoolID:spoolID),!onlineProductEdits.contains(where:{$0.operation.productID==productID}),
-              !onlineLabelEvidence.contains(where:{$0.productID==productID}),!onlineReviewEdits.contains(where:{$0.operation.spoolID==spoolID}),
-              !aliasRequiresV2(spoolID),let row=slots?.rows?.first(where:{$0.id==spoolID}),!row.archived,!row.rfidProtected,row.nativeBambuTagged != true,
-              row.nativePrinterID==nil,row.possiblyDeviceLocation != true,row.localManualSlot==nil,row.manualBambuSlot==nil,
-              slots?.slots.contains(where:{$0.spoolID==spoolID})==false,currentBambuManual(spoolID)==nil,currentBambuManualConflict(spoolID)==nil,
-              let state=carriers,state.fixture==false,state.errors==[],state.carrierErrors==[],!state.packs.contains(where:{$0.fillID==spoolID}) else{return nil}
-        let hits=state.carriers.filter{$0.currentFillID==spoolID}
-        guard hits.count==1,let c=hits.first,c.active,c.epoch==1,c.attachmentStatus=="PERMANENT",c.packagingFoil==nil,c.aliasLabelID==nil,c.aliasGeneration==nil,c.aliasUpgradeRequired != true else{return nil}
-        return c
+              !onlineLabelEvidence.contains(where:{$0.productID==productID}),!onlineReviewEdits.contains(where:{$0.operation.spoolID==spoolID}) else{return nil}
+        return structuralVisualColorCarrier(spoolID:spoolID,productID:productID)
     }
     private func visualSnapshotMatchesLocal(_ s:VisualColorSnapshot,host:String,serverID:String)->Bool {
         guard s.eligibleValid,s.serverID==serverID,origin==host,verifiedServerID==serverID,mobileRow(s.spoolID)?.rowIdentity==s.spoolRowIdentity,
@@ -1227,20 +1338,29 @@ enum BambuPlacementSaveResult:Equatable { case confirmed,pending,rejected }
               native.colorHex==s.nativeColorHex,native.multiColorHexes==s.nativeMultiColorHexes else{return false}
         return localVisualColorCarrier(spoolID:s.spoolID,productID:s.productID) != nil
     }
+    private func currentVisualProductFingerprint(spoolID:Int)->Data? {
+        guard let product=stock.first(where:{$0.id==spoolID})?.filament else{return nil}
+        return VisualColorStructuralScope.productFingerprint(product)
+    }
     func visualColorProofCurrent(_ proof:VisualColorProof)->Bool {
-        proof.origin==origin && generation==proof.generation && lifecycle.accepts(proof.epoch,cancelled:Task.isCancelled) && baseline?.fetchedAt==proof.baselineAt && Date().timeIntervalSince(proof.fetchedAt)<=45 && proof.capability.permits(serverID:proof.snapshot.serverID) && visualSnapshotMatchesLocal(proof.snapshot,host:proof.origin,serverID:proof.snapshot.serverID) && localVisualColorCarrier(spoolID:proof.snapshot.spoolID,productID:proof.snapshot.productID)?.id==proof.carrierID
+        proof.origin==origin && generation==proof.generation && visualReadFence.accepts(spoolID:proof.snapshot.spoolID,token:proof.readToken) && currentVisualProductFingerprint(spoolID:proof.snapshot.spoolID)==proof.productFingerprint && lifecycle.accepts(proof.epoch,cancelled:Task.isCancelled) && baseline?.fetchedAt==proof.baselineAt && Date().timeIntervalSince(proof.fetchedAt)<=45 && proof.capability.permits(serverID:proof.snapshot.serverID) && visualSnapshotMatchesLocal(proof.snapshot,host:proof.origin,serverID:proof.snapshot.serverID) && localVisualColorCarrier(spoolID:proof.snapshot.spoolID,productID:proof.snapshot.productID)?.id==proof.carrierID
     }
     func loadVisualColor(spoolID:Int) async->VisualColorProof? {
         guard !busy,!mutationBusy,!dataMutationBusy,let ep=endpoint,let sid=verifiedServerID,let at=baseline?.fetchedAt,
               let pid=stock.first(where:{$0.id==spoolID && $0.archived != true})?.filament?.id,
-              let carrier=localVisualColorCarrier(spoolID:spoolID,productID:pid) else{return nil}
+              let carrier=localVisualColorCarrier(spoolID:spoolID,productID:pid),let fp=currentVisualProductFingerprint(spoolID:spoolID) else{return nil}
         let g=generation,epoch=lifecycle.epoch,host=origin,started=Date(),api=LANClient(ep)
         do {
             let cap=try await api.visualColorCapability()
             guard auxReadCurrent(g:g,epoch:epoch),origin==host,baseline?.fetchedAt==at,verifiedServerID==sid,cap.permits(serverID:sid),!busy,!dataMutationBusy,!mutationBusy else{return nil}
+            let token=visualReadFence.begin(spoolID:spoolID)
             let snap=try await api.visualColorOverlay(productID:pid,spoolID:spoolID)
-            let proof=VisualColorProof(origin:host,generation:g,epoch:epoch,baselineAt:at,fetchedAt:started,carrierID:carrier.id,capability:cap,snapshot:snap)
+            guard auxReadCurrent(g:g,epoch:epoch),origin==host,verifiedServerID==sid,baseline?.fetchedAt==at,!busy,!mutationBusy,!dataMutationBusy,
+                  visualReadFence.accepts(spoolID:spoolID,token:token),snap.serverID==sid,snap.spoolID==spoolID,snap.productID==pid else{return nil}
+            if !snap.eligibleValid{visualDisplayColors.removeValue(forKey:spoolID);visualReadFence.invalidate(spoolID:spoolID);return nil}
+            let proof=VisualColorProof(origin:host,generation:g,epoch:epoch,baselineAt:at,fetchedAt:started,carrierID:carrier.id,readToken:token,productFingerprint:fp,capability:cap,snapshot:snap)
             guard visualColorProofCurrent(proof),!busy,!dataMutationBusy,!mutationBusy else{return nil}
+            reconcileVisualDisplay(snap,cap:cap,host:host,serverID:sid,token:token)
             return proof
         }catch{return nil}
     }
@@ -1265,7 +1385,13 @@ enum BambuPlacementSaveResult:Equatable { case confirmed,pending,rejected }
               localVisualColorCarrier(spoolID:op.spoolID,productID:op.productID) != nil,let ep=endpoint,let at=baseline?.fetchedAt else{return}
         let host=origin,g=generation,epoch=lifecycle.epoch,api=LANClient(ep)
         dataMutationBusy=true;defer{dataMutationBusy=false}
-        func current()->Bool{auxReadCurrent(g:g,epoch:epoch) && origin==host && verifiedServerID==op.serverID && baseline?.fetchedAt==at && localVisualColorCarrier(spoolID:op.spoolID,productID:op.productID) != nil}
+        visualReadFence.invalidate(spoolID:op.spoolID)
+        let token=visualReadFence.begin(spoolID:op.spoolID)
+        func current()->Bool{visualReadFence.accepts(spoolID:op.spoolID,token:token) && auxReadCurrent(g:g,epoch:epoch) && origin==host && verifiedServerID==op.serverID && baseline?.fetchedAt==at && localVisualColorCarrier(spoolID:op.spoolID,productID:op.productID) != nil}
+        func retireIneligible(_ snap:VisualColorSnapshot){
+            guard current(),snap.serverID==op.serverID,snap.spoolID==op.spoolID,snap.productID==op.productID,!snap.eligibleValid else{return}
+            visualDisplayColors.removeValue(forKey:op.spoolID);visualReadFence.invalidate(spoolID:op.spoolID)
+        }
         func store(_ status:MobileQueueStatus,receipt:VisualColorReceipt?)->Bool {
             var next=offline;guard let i=next.visualColorEdits?.firstIndex(where:{$0.origin==host && $0.operation==op && $0.status != .conflict}) else{return false};next.visualColorEdits?[i].status=status;next.visualColorEdits?[i].receipt=receipt;return persist(next)
         }
@@ -1274,7 +1400,9 @@ enum BambuPlacementSaveResult:Equatable { case confirmed,pending,rejected }
             let cap=try await api.visualColorCapability()
             guard current(),cap.permits(serverID:op.serverID) else{visualColorStatus="Visueller Farbserver nicht freigegeben; kein Schreibvorgang.";return}
             let state=try await api.visualColorOverlay(productID:op.productID,spoolID:op.spoolID)
+            retireIneligible(state)
             guard current(),op.sameScope(state),visualSnapshotMatchesLocal(state,host:host,serverID:op.serverID) else{visualColorStatus="Rolle oder Farbstand nicht sicher freigegeben; Originalvorgang bleibt offen.";return}
+            reconcileVisualDisplay(state,cap:cap,host:host,serverID:op.serverID,token:token)
             if let receipt=job.receipt {
                 // A stored APPLIED receipt is GET-only recovery, even when current readback differs.
                 if receipt.readback(state,operation:op){finish()}
@@ -1293,9 +1421,27 @@ enum BambuPlacementSaveResult:Equatable { case confirmed,pending,rejected }
             guard current() else{return}
             let afterCap=try await api.visualColorCapability();guard current(),afterCap.permits(serverID:op.serverID) else{return}
             let after=try await api.visualColorOverlay(productID:op.productID,spoolID:op.spoolID)
+            retireIneligible(after)
             guard current(),visualSnapshotMatchesLocal(after,host:host,serverID:op.serverID),receipt.readback(after,operation:op) else{visualColorStatus="Farbbeleg gespeichert. Exakter aktueller Readback steht aus.";return}
+            reconcileVisualDisplay(after,cap:afterCap,host:host,serverID:op.serverID,token:token)
             finish()
-        }catch{if generation==g,origin==host{visualColorStatus=WorkflowFailure.pending(error)}}
+        }catch{
+            guard generation==g,origin==host else{return}
+            visualColorStatus=WorkflowFailure.pending(error)
+            // A POST response or subsequent GET may fail after commit. Probe once via
+            // GET only. Never infer the original receipt from coincidentally equal color.
+            guard [WorkflowFailure.unavailable,.timedOut,.offline].contains(WorkflowFailure.classify(error)),current() else{return}
+            do{
+                let cap=try await api.visualColorCapability()
+                guard current(),cap.permits(serverID:op.serverID) else{return}
+                let snap=try await api.visualColorOverlay(productID:op.productID,spoolID:op.spoolID)
+                retireIneligible(snap)
+                guard current(),op.sameScope(snap),visualSnapshotMatchesLocal(snap,host:host,serverID:op.serverID) else{return}
+                reconcileVisualDisplay(snap,cap:cap,host:host,serverID:op.serverID,token:token)
+                if let stored=onlineVisualColorEdits.first(where:{$0.operation==op})?.receipt,stored.readback(snap,operation:op){finish()}
+                else if snap.visual==op.visual{visualColorStatus="Deine Farbe ist im aktuellen Serverstand sichtbar. Originalbeleg fehlt noch; keine erneute Übertragung ohne deine Auswahl."}
+            }catch{/* next ordinary read will retry display, never mutation */}
+        }
     }
     var onlineLabelEvidence:[PendingLabelEvidence]{(offline.labelEvidenceEdits ?? []).filter{$0.origin==origin}}
     private func captureEvidence(_ next:inout OfflineData,draftID:UUID,serverID:String,productID:Int,spoolID:Int,rowIdentity:String?,host:String){
@@ -1364,7 +1510,7 @@ enum BambuPlacementSaveResult:Equatable { case confirmed,pending,rejected }
         catch{guard auxReadCurrent(g:g,epoch:epoch),!InventoryReadLifecycle.isCancellation(error) else{return nil};mobileStatus="Aufnahme mit Restmengen-/Dichteherkunft auf diesem Server noch nicht freigegeben.";return nil}
     }
     func saveV5(preflight:V5Preflight,draft:EnrollmentDraft,productConfirmed:Bool,physicalConfirmed:Bool,physicalIntent:IntakePhysicalRoleIntent,createVendor:Bool,deferEvidence:Bool=false) async {
-        guard PhysicalRoleIntakePolicy.permitsNew(intent:physicalIntent,physicalConfirmed:physicalConfirmed),newProductReady,onlineV5Edits.isEmpty,draft.origin==origin,verifiedServerID==preflight.serverID,
+        guard PhysicalRoleIntakePolicy.permitsNew(intent:physicalIntent,physicalConfirmed:physicalConfirmed),resolvedDuplicateRejection(draft:draft)==nil,newProductReady,onlineV5Edits.isEmpty,draft.origin==origin,verifiedServerID==preflight.serverID,
               let op=V5Operation.make(preflight:preflight,draft:draft,productConfirmed:productConfirmed,physicalConfirmed:physicalConfirmed,createVendor:createVendor) else{mobileStatus="Neue Rolle oder Herkunft der Angaben nicht vollständig bestätigt.";return}
         let job=PendingV5(origin:origin,draftID:draft.draftID,operation:op,status:.uncertain,message:"Aufnahme noch nicht bestätigt.")
         var next=offline;next.v5Edits=(next.v5Edits ?? [])+[job];var drafts=next.enrollmentDrafts ?? [:];drafts[origin]=draft;next.enrollmentDrafts=drafts
@@ -1437,7 +1583,9 @@ enum BambuPlacementSaveResult:Equatable { case confirmed,pending,rejected }
             }else if receipt.operationID==job.id,receipt.status=="CONFLICT" || receipt.status=="INVALID" {
                 guard job.kindSupersession==nil else{mobileStatus="Widersprüchliche Antwort nach bestätigter Aufnahme. Nicht verwerfen oder neu anlegen.";return}
                 var next=offline;var jobs=next.v5Edits ?? [];guard let index=jobs.firstIndex(where:{$0.id==job.id}) else{return}
-                jobs[index].status = .conflict;jobs[index].message=receipt.reason ?? "Server hat Aufnahme abgelehnt.";next.v5Edits=jobs;_ = persist(next);mobileStatus=jobs[index].message ?? "Aufnahme-Konflikt"
+                jobs[index].status = .conflict;jobs[index].message=receipt.reason ?? "Server hat Aufnahme abgelehnt."
+                if receipt.exactDuplicateRejection(job.operation),jobs[index].matchedReceipt==nil {jobs[index].duplicateProductRejection=receipt}
+                next.v5Edits=jobs;_ = persist(next);mobileStatus=jobs[index].message ?? "Aufnahme-Konflikt"
             }else{mobileStatus="Aufnahmeantwort ungeklärt; keine neue ID."}
         }catch{if generation==g{mobileStatus=WorkflowFailure.pending(error)}}
     }
@@ -1554,6 +1702,38 @@ enum BambuPlacementSaveResult:Equatable { case confirmed,pending,rejected }
         let expectedForm=base.form == .spool ? "complete":"refill"
         return slots?.rows?.contains(where:{$0.id==id && $0.packageForm==expectedForm})==true && baseline?.inventory.rows.contains(where:{$0.spoolID==id && $0.rowIdentity==receipt.rowIdentity})==true
     }
+    func resolvedDuplicateRejection(draft:EnrollmentDraft)->PendingV5? {
+        let hits=(offline.resolvedV5Rejections ?? []).filter{$0.origin==origin && $0.draftID==draft.draftID && $0.exactDuplicateProductRejection && ExistingProductResolverQuery($0.operation)?.matches(draft)==true}
+        return hits.count==1 ? hits[0]:nil
+    }
+    private func hasExactRejection(_ job:PendingV5,draft:EnrollmentDraft)->Bool {onlineV5Edits.contains(job) || resolvedDuplicateRejection(draft:draft)==job}
+    // A resolver response identifies a product candidate only. It never authorizes registration or identifies a physical role.
+    func readDuplicateProductCandidate(_ job:PendingV5,draft:EnrollmentDraft) async->ExistingProductResolverProof? {
+        guard storageReady,foreground,!busy,!mutationBusy,!dataMutationBusy,job.origin==origin,hasExactRejection(job,draft:draft),job.exactDuplicateProductRejection,
+              let ep=endpoint,let sid=verifiedServerID,sid==job.operation.serverID,let q=ExistingProductResolverQuery(job.operation),q.matches(draft),draft.draftID==job.draftID,draft.origin==origin else{return nil}
+        let g=generation,epoch=lifecycle.epoch,host=origin,api=LANClient(ep)
+        func current()->Bool {auxReadCurrent(g:g,epoch:epoch) && origin==host && verifiedServerID==sid && !busy && !mutationBusy && !dataMutationBusy && hasExactRejection(job,draft:draft)}
+        do {
+            let response=try await api.existingProductResolver(q)
+            guard current(),response.proves(q),let candidate=response.candidate else{return nil}
+            let cap=try await api.knownUsedEnrollmentCapability();guard current(),cap.serverID==sid,cap.valid else{return nil}
+            let p=try await api.knownUsedEnrollmentProduct(candidate.productID)
+            guard current(),response.matchesDetail(p,query:q) else{return nil}
+            return ExistingProductResolverProof(origin:host,rejectedOperationID:job.id,draftID:draft.draftID,query:q,response:response,product:p)
+        }catch{return nil}
+    }
+    func acknowledgeDuplicateProductCandidate(_ shown:ExistingProductResolverProof,job:PendingV5,draft:EnrollmentDraft) async->ExistingProductResolverProof? {
+        let g=generation,epoch=lifecycle.epoch,host=origin
+        guard shown.matches(job:job,draft:draft,serverID:verifiedServerID),let fresh=await readDuplicateProductCandidate(job,draft:draft),
+              auxReadCurrent(g:g,epoch:epoch),origin==host,fresh.matches(job:job,draft:draft,serverID:verifiedServerID),fresh.product.productID==shown.product.productID,fresh.product.productRowIdentity==shown.product.productRowIdentity,
+              !busy,!mutationBusy,!dataMutationBusy,hasExactRejection(job,draft:draft),savedEnrollmentDraft?.draftID==job.draftID else{return nil}
+        if resolvedDuplicateRejection(draft:draft)==job{return fresh}
+        // Explicit navigation only: retain exact rejected original request and receipt, remove it from active queue; no enrollment, archive or QR server call.
+        var next=offline;var history=next.resolvedV5Rejections ?? []
+        guard !history.contains(where:{$0.id==job.id}) else{return nil}
+        history.append(job);next.resolvedV5Rejections=history;next.v5Edits=(next.v5Edits ?? []).filter{$0.id != job.id}
+        guard persist(next) else{return nil};return fresh
+    }
     func discardV5Conflict(_ job:PendingV5){
         guard !dataMutationBusy,job.origin==origin,job.status == .conflict,job.kindSupersession==nil,job.matchedReceipt==nil else{return}
         var next=offline;next.v5Edits=(next.v5Edits ?? []).filter{$0.id != job.id};_ = persist(next)
@@ -1633,14 +1813,15 @@ enum BambuPlacementSaveResult:Equatable { case confirmed,pending,rejected }
     }
     func saveEnrollment(product:EnrollmentProduct,draft:EnrollmentDraft,confirmed:Bool,physicalIntent:IntakePhysicalRoleIntent,deferEvidence:Bool=false) async {
         let isUsed=draft.condition == .used
-        guard !isUsed || (KnownUsedEnrollmentCapability.densityValid(product.densityProvenance) && IntakeDraftPolicy.remainingValid(draft) && draft.form == .spool) else{mobileStatus="Gebrauchte Rolle: aktuelle Produktfreigabe und Restgewicht erforderlich. Entwurf bleibt erhalten.";return}
+        let useV4=isUsed || (product.densityProvenance != nil && product.densityValue != nil)
+        guard !useV4 || (KnownUsedEnrollmentCapability.densityValid(product.densityProvenance) && IntakeDraftPolicy.remainingValid(draft) && (!isUsed || draft.form == .spool)) else{mobileStatus="Gebrauchte Rolle: aktuelle Produktfreigabe und Restgewicht erforderlich. Entwurf bleibt erhalten.";return}
 
         guard PhysicalRoleIntakePolicy.permitsNew(intent:physicalIntent,physicalConfirmed:confirmed),storageReady,!busy,!mutationBusy,!dataMutationBusy,draft.origin==origin,verifiedServerID==product.serverID,
               onlineCarrierEdits.isEmpty,onlineRefillEdits.isEmpty,onlineProductEdits.isEmpty,onlineNewProductEdits.isEmpty,onlineV5Edits.isEmpty,
               !(offline.enrollmentEdits ?? []).contains(where:{$0.origin==origin && ($0.operation.productID==product.productID || $0.draftID==draft.draftID)}),
               let net=Double(draft.labelNet.replacingOccurrences(of:",",with:".")),let form=draft.form,
-              let op=EnrollmentOperation.make(product:product,confirmed:confirmed,labelNet:net,form:form,article:draft.code.isEmpty ? nil:draft.code,serial:draft.serial.isEmpty ? nil:draft.serial,location:draft.location.isEmpty ? nil:draft.location,manufacturerLabelSN:PrintedManufacturerLabelSN.clean(draft.printedLabelSN),carrierKind:isUsed ? (draft.carrierKind ?? .unknown):draft.carrierKind,condition:isUsed ? .used:nil,remainingGrams:isUsed ? IntakeDraftPolicy.number(draft.remainingText):nil,remainingProvenance:isUsed ? draft.remainingProvenance:nil,confirmedRemaining:isUsed ? draft.confirmedRemaining:nil) else{mobileStatus="Neue Rolle nicht eindeutig bestätigt. Produkt, Packungsart, Nettogewicht und bestehende Rollen prüfen.";return}
-        if isUsed {
+              let op=EnrollmentOperation.make(product:product,confirmed:confirmed,labelNet:net,form:form,article:draft.code.isEmpty ? nil:draft.code,serial:draft.serial.isEmpty ? nil:draft.serial,location:draft.location.isEmpty ? nil:draft.location,manufacturerLabelSN:PrintedManufacturerLabelSN.clean(draft.printedLabelSN),carrierKind:useV4 ? (draft.carrierKind ?? .unknown):draft.carrierKind,condition:useV4 ? draft.condition:nil,remainingGrams:useV4 ? IntakeDraftPolicy.number(draft.remainingText):nil,remainingProvenance:useV4 ? draft.remainingProvenance:nil,confirmedRemaining:useV4 ? draft.confirmedRemaining:nil) else{mobileStatus="Neue Rolle nicht eindeutig bestätigt. Produkt, Packungsart, Nettogewicht und bestehende Rollen prüfen.";return}
+        if useV4 {
             guard let ep=endpoint,foreground else{return};let g=generation;let sid=op.serverID;let host=origin
             do{let cap=try await LANClient(ep).knownUsedEnrollmentCapability()
                 guard generation==g,origin==host,verifiedServerID==sid,foreground,!busy,!mutationBusy,!dataMutationBusy,onlineEnrollments.isEmpty,onlineV5Edits.isEmpty,onlineNewProductEdits.isEmpty,onlineCarrierEdits.isEmpty,onlineRefillEdits.isEmpty,onlineProductEdits.isEmpty,cap.serverID==sid else{mobileStatus="Server oder Vorgang hat sich geändert. Entwurf bleibt erhalten.";return}
@@ -1940,6 +2121,7 @@ enum BambuPlacementSaveResult:Equatable { case confirmed,pending,rejected }
         guard !mutationBusy,!dataMutationBusy,servers.contains(server), ServerEndpoint(server) != nil else { return }
         mutationStatus=""
         usageEstimate=nil;verifiedEnrollmentResult=nil;reviewState=nil;reviewFetched=nil;reviewStatus="";bambuManual=nil;bambuManualFetched=nil;bambuManualServerID=nil;bambuManualProjectionChecked=false;bambuManualStatus="";generation = UUID();activeReadID=nil;deferredRead=false; origin = server; UserDefaults.standard.set(server, forKey:"server")
+        visualDisplayColors=[:];visualInventoryCursor=0;visualInventoryReadID=nil;visualReadFence.reset()
         scan=nil;raw="";suggestions=[];busy=false;mobileStatus="";visualColorStatus="";inventoryReadFailure=nil;status="Server gewechselt";restoreVisibleCache()
     }
     func add(_ s: String) -> Bool {
@@ -2036,9 +2218,10 @@ enum BambuPlacementSaveResult:Equatable { case confirmed,pending,rejected }
             }else{aliasProjection=nil;aliasFetched=nil;aliasOrigin=nil;aliasCapability=nil}
         }
         guard readCurrent(g:g,host:host,epoch:epoch,id:readID) else{return}
-        if readOK,mobile != nil {inventoryReadFailure=nil;lastSync=coreStarted;status=Date().timeIntervalSince(coreStarted)<=45 ? "Bestand synchronisiert":"Bestand gelesen, Frische abgelaufen - erneut prüfen"}
+        if readOK,mobile != nil {inventoryReadFailure=nil;lastSync=coreStarted;pruneVisualDisplay();status=Date().timeIntervalSince(coreStarted)<=45 ? "Bestand synchronisiert":"Bestand gelesen, Frische abgelaufen - erneut prüfen"}
         finishRead(g:g,id:readID)
         if readOK,verifiedServerID != nil,lifecycle.accepts(epoch,cancelled:Task.isCancelled){
+            Task{await refreshVisualInventory()}
             Task{await loadSpoolAppearance()}
         }
         // Reconcile legacy foil marks or durable matching receipts with this exact fresh read only.
@@ -2498,7 +2681,7 @@ struct MainView: View {
     private var onlinePendingCount:Int {
         let dataCount:Int=model.onlineEnrollments.count+model.onlineProductEdits.count+model.onlineNewProductEdits.count+model.onlineV5Edits.count
         let carrierCount:Int=model.onlineRefillEdits.count+model.onlineCarrierEdits.count+model.onlinePoolEdits.count
-        return dataCount+carrierCount+model.onlineReviewEdits.count+model.onlineBambuManualEdits.count+model.onlineLabelEvidence.count
+        return dataCount+carrierCount+model.onlineReviewEdits.count+model.onlineBambuManualEdits.count+model.onlineLabelEvidence.count+model.onlineVisualColorEdits.count
     }
     private var pendingOnlineSection:some View {
         Section("Offene Online-Vorgänge · keine automatische Wiederholung"){
@@ -2511,6 +2694,13 @@ struct MainView: View {
                     Text("Etikettwerte · Rolle #\(job.spoolID)").font(.headline)
                     Text(job.conflict ? "Etikettwerte widersprüchlich; Rolle bleibt gespeichert.":"Rolle bereits gespeichert. Etikettwerte stehen noch aus.").font(.caption)
                     if !job.conflict{Button("Etikettwerte prüfen"){Task{await model.retryLabelEvidence(job.id)}}.disabled(model.busy || model.mutationBusy || model.dataMutationBusy || model.verifiedServerID != job.serverID)}
+                }
+            }
+            ForEach(model.onlineVisualColorEdits){job in
+                VStack(alignment:.leading,spacing:4){
+                    Text("Visuelle Farbe – Rolle #"+String(job.operation.spoolID)).font(.headline)
+                    Text(job.status == .conflict ? "Farbvorgang abgelehnt." : "Originalbeleg noch offen; Serverfarbe in Rollendetails prüfen.").font(.caption)
+                    Button("Rollendetails öffnen"){stockDetail=StockDetailInput(origin:model.origin,spoolID:job.operation.spoolID)}.buttonStyle(.borderless)
                 }
             }
             ForEach(model.onlineProductEdits){job in pendingProductRow(job)}
@@ -3019,10 +3209,11 @@ struct MainView: View {
     private func spoolRow(_ s:Spool)->some View {
         Button {stockDetail=StockDetailInput(origin:model.origin,spoolID:s.id)} label:{
             HStack(alignment:.center,spacing:12){
-                SpoolGlyph(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name,spoolDesign:model.spoolDesign(for:s))
+                SpoolGlyph(colors:model.displayColors(for:s),vendor:s.filament?.vendor?.name,spoolDesign:model.spoolDesign(for:s))
                 VStack(alignment:.leading,spacing:5){
                     Text(s.title.isEmpty ? s.hl:s.title).font(.headline).foregroundStyle(.primary)
                     Text(s.hl+" · "+(s.filament?.material ?? "Material unbekannt")).font(.caption).foregroundStyle(.secondary)
+                    if model.visualDisplayChoice(for:s) != nil {Text("Visuelle Näherung – zuletzt serverbestätigt").font(.caption2).foregroundStyle(.secondary)}
                     Text(RollInfoPolicy.weightDescription(s)).font(.caption).foregroundStyle(.secondary)
                     if model.carriers?.carriers.first(where:{$0.currentFillID==s.id})?.isPackagingFoil==true{Text("Auf Verpackungsfolie · inaktiv").font(.caption2).foregroundStyle(.orange)}
                 }

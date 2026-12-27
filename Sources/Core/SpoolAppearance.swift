@@ -12,6 +12,11 @@ public enum SpoolBodyStyle:String,Codable,CaseIterable,Equatable {
     public var opacity:Double {switch self{case .opaque:return 1;case .translucent:return 0.55;case .clear:return 0.18}}
     public var display:String {switch self{case .opaque:return "Deckend";case .translucent:return "Durchscheinend";case .clear:return "Transparent"}}
 }
+/// Appearance only. Never infer material from opacity, vendor or disposable/refill status.
+public enum SpoolBodyMaterial:String,Codable,CaseIterable,Equatable {
+    case unknown,plastic,cardboard
+    public var display:String {switch self{case .unknown:return "Unbekannt";case .plastic:return "Kunststoff";case .cardboard:return "Pappe"}}
+}
 public struct SpoolDesignVendor:Codable,Identifiable,Equatable {
     public let vendorID:Int,vendorIdentity:String,name:String
     public var id:String{"\(vendorID):\(vendorIdentity)"}
@@ -19,10 +24,17 @@ public struct SpoolDesignVendor:Codable,Identifiable,Equatable {
 }
 public struct SpoolDesignProfile:Codable,Identifiable,Equatable {
     public let profileID:String,vendorID:Int,vendorIdentity:String,name:String,bodyHex:String,bodyStyle:SpoolBodyStyle,spokes:Int?
+    public let bodyMaterial:SpoolBodyMaterial?
+    public var materialDisplay:String{(bodyMaterial ?? .unknown).display}
     public var id:String{profileID}
-    enum CodingKeys:String,CodingKey{case profileID="profile_id",vendorID="vendor_id",vendorIdentity="vendor_identity",name,bodyHex="body_hex",bodyStyle="body_style",spokes}
-    public init(profileID:String=UUID().uuidString.lowercased(),vendorID:Int,vendorIdentity:String,name:String,bodyHex:String,bodyStyle:SpoolBodyStyle,spokes:Int?){
-        self.profileID=profileID;self.vendorID=vendorID;self.vendorIdentity=vendorIdentity;self.name=name;self.bodyHex=bodyHex;self.bodyStyle=bodyStyle;self.spokes=spokes
+    enum CodingKeys:String,CodingKey{case profileID="profile_id",vendorID="vendor_id",vendorIdentity="vendor_identity",name,bodyHex="body_hex",bodyStyle="body_style",spokes,bodyMaterial="body_material"}
+    public init(profileID:String=UUID().uuidString.lowercased(),vendorID:Int,vendorIdentity:String,name:String,bodyHex:String,bodyStyle:SpoolBodyStyle,spokes:Int?,bodyMaterial:SpoolBodyMaterial?=nil){
+        self.profileID=profileID;self.vendorID=vendorID;self.vendorIdentity=vendorIdentity;self.name=name;self.bodyHex=bodyHex;self.bodyStyle=bodyStyle;self.spokes=spokes;self.bodyMaterial=bodyMaterial
+    }
+    /// For an old queued upsert, omitted material was not part of the user's intent.
+    /// Explicit values (including .unknown) must still read back exactly.
+    public func matchesUpsert(_ expected:Self)->Bool {
+        profileID==expected.profileID && vendorID==expected.vendorID && vendorIdentity==expected.vendorIdentity && name==expected.name && bodyHex==expected.bodyHex && bodyStyle==expected.bodyStyle && spokes==expected.spokes && (expected.bodyMaterial==nil || bodyMaterial==expected.bodyMaterial)
     }
     public static func normalizedName(_ value:String)->String {
         value.split(whereSeparator:{$0.isWhitespace}).joined(separator:" ").precomposedStringWithCanonicalMapping
@@ -35,7 +47,7 @@ public struct SpoolDesignProfile:Codable,Identifiable,Equatable {
     public func encode(to e:Encoder)throws {
         var c=e.container(keyedBy:CodingKeys.self)
         try c.encode(profileID,forKey:.profileID);try c.encode(vendorID,forKey:.vendorID);try c.encode(vendorIdentity,forKey:.vendorIdentity);try c.encode(name,forKey:.name)
-        try c.encode(bodyHex,forKey:.bodyHex);try c.encode(bodyStyle,forKey:.bodyStyle);try c.encode(spokes,forKey:.spokes)
+        try c.encode(bodyHex,forKey:.bodyHex);try c.encode(bodyStyle,forKey:.bodyStyle);try c.encode(spokes,forKey:.spokes);try c.encodeIfPresent(bodyMaterial,forKey:.bodyMaterial)
     }
 }
 public struct SpoolDesignVisual:Equatable {
@@ -61,8 +73,10 @@ public struct SpoolDesignOverride:Codable,Equatable {
 }
 public struct SpoolDesignCapability:Codable,Equatable {
     public let maxProfiles:Int,maxProfilesPerVendor:Int,maxOverrides:Int,maxNameChars:Int,bodyStyles:[String],spokes:[Int],bodyHexFormat:String
-    enum CodingKeys:String,CodingKey{case maxProfiles="max_profiles",maxProfilesPerVendor="max_profiles_per_vendor",maxOverrides="max_overrides",maxNameChars="max_name_chars",bodyStyles="body_styles",spokes,bodyHexFormat="body_hex_format"}
-    public var valid:Bool{maxProfiles==64 && maxProfilesPerVendor==16 && maxOverrides==128 && maxNameChars==48 && bodyStyles==["opaque","translucent","clear"] && spokes==[3,4,5,6] && bodyHexFormat=="RRGGBB"}
+    public let bodyMaterials:[String]?
+    public var supportsBodyMaterial:Bool{bodyMaterials==["unknown","plastic","cardboard"]}
+    enum CodingKeys:String,CodingKey{case maxProfiles="max_profiles",maxProfilesPerVendor="max_profiles_per_vendor",maxOverrides="max_overrides",maxNameChars="max_name_chars",bodyStyles="body_styles",spokes,bodyHexFormat="body_hex_format",bodyMaterials="body_materials"}
+    public var valid:Bool{maxProfiles==64 && maxProfilesPerVendor==16 && maxOverrides==128 && maxNameChars==48 && bodyStyles==["opaque","translucent","clear"] && spokes==[3,4,5,6] && bodyHexFormat=="RRGGBB" && (bodyMaterials==nil || supportsBodyMaterial)}
 }
 public struct SpoolDesignState:Codable,Equatable {
     public let schema:String,serverID:String,revision:Int,vendors:[SpoolDesignVendor],profiles:[SpoolDesignProfile],defaults:[SpoolDesignDefault],overrides:[SpoolDesignOverride],capability:SpoolDesignCapability
@@ -71,7 +85,7 @@ public struct SpoolDesignState:Codable,Equatable {
         guard schema=="mobile-spool-appearance-v1",designUUID(serverID),revision>=0,revision<=9_007_199_254_740_991,capability.valid,
               profiles.count<=64,defaults.count<=64,overrides.count<=128,
               Set(vendors.map(\.vendorID)).count==vendors.count,vendors.allSatisfy({$0.vendorID>0 && designHash($0.vendorIdentity) && !$0.name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty}),
-              Set(profiles.map(\.profileID)).count==profiles.count,profiles.allSatisfy({$0.valid}),overrides.allSatisfy({$0.valid}),
+              Set(profiles.map(\.profileID)).count==profiles.count,profiles.allSatisfy({$0.valid && ($0.bodyMaterial==nil || capability.supportsBodyMaterial)}),overrides.allSatisfy({$0.valid}),
               Set(overrides.map(\.key)).count==overrides.count,
               Set(defaults.map{"\($0.vendorID):\($0.vendorIdentity)"}).count==defaults.count else{return false}
         let groups=Dictionary(grouping:profiles){"\($0.vendorID):\($0.vendorIdentity)"}
@@ -106,7 +120,7 @@ public struct SpoolDesignState:Codable,Equatable {
     public func matches(_ op:SpoolDesignOperation)->Bool {
         guard serverID==op.serverID,valid else{return false}
         switch op.action {
-        case .upsertProfile:guard let profile=op.profile else{return false};return profiles.contains(profile)
+        case .upsertProfile:guard let profile=op.profile else{return false};return profiles.contains{$0.matchesUpsert(profile)}
         case .setDefault:return defaults.first(where:{$0.vendorID==op.vendorID && $0.vendorIdentity==op.vendorIdentity})?.profileID==op.profileID
         case .setOverride:return overrides.first(where:{$0.key==op.target?.key})?.profileID==op.profileID
         case .deleteProfile:return !profiles.contains{$0.profileID==op.profileID}
@@ -141,7 +155,7 @@ public struct SpoolDesignOperation:Codable,Equatable {
     public let profile:SpoolDesignProfile?,vendorID:Int?,vendorIdentity:String?,profileID:String?,target:SpoolDesignTarget?
     enum CodingKeys:String,CodingKey{case operationID="operation_id",serverID="server_id",expectedRevision="expected_revision",action,profile,vendorID="vendor_id",vendorIdentity="vendor_identity",profileID="profile_id",target}
     public static func make(state:SpoolDesignState,action:SpoolDesignAction,profile:SpoolDesignProfile?=nil,vendor:SpoolDesignVendor?=nil,profileID:String?=nil,target:SpoolDesignTarget?=nil)->Self? {
-        guard state.valid else{return nil}
+        guard state.valid,profile?.bodyMaterial==nil || state.capability.supportsBodyMaterial else{return nil}
         let op=Self(operationID:UUID().uuidString.lowercased(),serverID:state.serverID,expectedRevision:state.revision,action:action,profile:profile,vendorID:vendor?.vendorID,vendorIdentity:vendor?.vendorIdentity,profileID:profileID,target:target)
         return op.valid ? op:nil
     }

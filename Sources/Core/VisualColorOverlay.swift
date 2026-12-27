@@ -41,6 +41,16 @@ public struct VisualColorSnapshot:Decodable,Equatable {
         return provenance==nil && expectedVisualRevision==nil
     }
 }
+public extension VisualColorSnapshot {
+    // A replacement read may have a new token. It must not silently rebase a
+    // user-entered draft onto a different physical role, product or visual revision.
+    func sameVisualEditState(as other:Self)->Bool {
+        eligibleValid && other.eligibleValid && serverID==other.serverID && productID==other.productID && spoolID==other.spoolID &&
+        productIdentity==other.productIdentity && spoolRowIdentity==other.spoolRowIdentity && bindingIdentity==other.bindingIdentity &&
+        nativeColorHex==other.nativeColorHex && nativeMultiColorHexes==other.nativeMultiColorHexes &&
+        expectedVisualRevision==other.expectedVisualRevision && visual==other.visual && provenance==other.provenance
+    }
+}
 public struct VisualColorOperation:Codable,Equatable {
     public let operationID:String,serverID:String,productID:Int,spoolID:Int,productIdentity:String,spoolRowIdentity:String,bindingIdentity:String,snapshotToken:String,expectedVisualRevision:String?,expectedNativeColorHex:String?,expectedNativeMultiColorHexes:String?,confirmedVisualOnly:Bool,visual:VisualColorChoice
     enum CodingKeys:String,CodingKey{case visual;case operationID="operation_id",serverID="server_id",productID="product_id",spoolID="spool_id",productIdentity="product_identity",spoolRowIdentity="spool_row_identity",bindingIdentity="binding_identity",snapshotToken="snapshot_token",expectedVisualRevision="expected_visual_revision",expectedNativeColorHex="expected_native_color_hex",expectedNativeMultiColorHexes="expected_native_multi_color_hexes",confirmedVisualOnly="confirmed_visual_only"}
@@ -74,4 +84,79 @@ public struct PendingVisualColor:Codable,Equatable,Identifiable {
     public var status:MobileQueueStatus,receipt:VisualColorReceipt?
     public var id:String {operation.operationID}
     public init(origin:String,operation:VisualColorOperation,status:MobileQueueStatus,receipt:VisualColorReceipt?=nil){self.origin=origin;self.operation=operation;self.status=status;self.receipt=receipt}
+}
+
+// A read-only presentation value, never an editor proof or a native/manufacturer color.
+public struct VisualColorDisplayPin: Equatable {
+    public let origin:String,serverID:String,carrierID:String,productID:Int,spoolID:Int,rowIdentity:String
+    public let nativeColor:String?,nativeMulti:String?,choice:VisualColorChoice,productFingerprint:Data
+    public static func make(origin:String,serverID:String,carrierID:String,productID:Int,spoolID:Int,rowIdentity:String,nativeColor:String?,nativeMulti:String?,productFingerprint:Data,capability:VisualColorCapability,snapshot:VisualColorSnapshot)->Self? {
+        guard ServerEndpoint(origin)?.origin.absoluteString==origin,!carrierID.isEmpty,!productFingerprint.isEmpty,capability.permits(serverID:serverID),snapshot.eligibleValid,snapshot.serverID==serverID,snapshot.productID==productID,snapshot.spoolID==spoolID,snapshot.spoolRowIdentity==rowIdentity,snapshot.nativeColorHex==nativeColor,snapshot.nativeMultiColorHexes==nativeMulti,let choice=snapshot.visual else{return nil}
+        return Self(origin:origin,serverID:serverID,carrierID:carrierID,productID:productID,spoolID:spoolID,rowIdentity:rowIdentity,nativeColor:nativeColor,nativeMulti:nativeMulti,choice:choice,productFingerprint:productFingerprint)
+    }
+    public func matches(origin:String,serverID:String,carrierID:String,productID:Int,spoolID:Int,rowIdentity:String,nativeColor:String?,nativeMulti:String?,productFingerprint:Data)->Bool {
+        self.origin==origin && self.serverID==serverID && self.carrierID==carrierID && self.productID==productID && self.spoolID==spoolID && self.rowIdentity==rowIdentity && self.nativeColor==nativeColor && self.nativeMulti==nativeMulti && self.productFingerprint==productFingerprint && choice.valid
+    }
+    // One foreground refresh: at most eight role GETs, at most two urgent IDs;
+    // rotate the others so larger inventories are not permanently starved.
+    public static func batchIDs(eligible:[Int],priority:[Int],cursor:Int)->[Int] {
+        let ids=Array(Set(eligible.filter{$0>0})).sorted()
+        guard !ids.isEmpty else{return []}
+        var selected:[Int]=[]
+        for id in priority where ids.contains(id) && !selected.contains(id) {
+            if selected.count==2{break}
+            selected.append(id)
+        }
+        let start=max(0,cursor)%ids.count
+        for offset in 0..<ids.count {
+            let id=ids[(start+offset)%ids.count]
+            if !selected.contains(id){selected.append(id)}
+            if selected.count==8{break}
+        }
+        return selected
+    }
+}
+
+// Tokens are scoped to a physical spool. The latest started read wins; a late
+// older read can neither replace a display pin nor close an original receipt.
+public struct VisualColorReadFence {
+    private var tokens:[Int:UUID]=[:]
+    private var priorities:[Int:Set<UUID>]=[:]
+    public init(){}
+    public mutating func begin(spoolID:Int)->UUID{let token=UUID();tokens[spoolID]=token;return token}
+    public func accepts(spoolID:Int,token:UUID)->Bool{tokens[spoolID]==token}
+    public mutating func invalidate(spoolID:Int){tokens.removeValue(forKey:spoolID)}
+    public mutating func claimPriority(spoolID:Int,owner:UUID){priorities[spoolID,default:[]].insert(owner)}
+    public mutating func releasePriority(spoolID:Int,owner:UUID){
+        priorities[spoolID]?.remove(owner)
+        if priorities[spoolID]?.isEmpty==true{priorities.removeValue(forKey:spoolID)}
+    }
+    public func hasPriority(spoolID:Int)->Bool{priorities[spoolID]?.isEmpty==false}
+    public mutating func reset(){tokens.removeAll();priorities.removeAll()}
+}
+
+// Shared structural facts for presentation and edit proof. Freshness and pending
+// mutation gates stay separately in Lager. No display of owned/assigned printer
+// roles through this existing strictly unowned-shelf endpoint.
+public enum VisualColorStructuralScope {
+    public static func productFingerprint(_ product:Filament)->Data? {
+        guard product.id != nil else{return nil}
+        let encoder=JSONEncoder();encoder.outputFormatting=[.sortedKeys]
+        return try? encoder.encode(product)
+    }
+    public static func carrier(spoolID:Int,productID:Int,stock:[Spool],slots:SlotState?,carriers:CarrierState?,manualBlocked:Bool,aliasBlocked:Bool)->Carrier? {
+        guard !manualBlocked,!aliasBlocked,
+              stock.filter({$0.id==spoolID}).count==1,let spool=stock.first(where:{$0.id==spoolID && $0.archived != true && $0.filament?.id==productID}),
+              stock.filter({$0.filament?.id==productID && $0.archived != true}).count==1,let place=spool.location,PlacementPolicy.ordinaryShelf(place),
+              let slots=slots,let rows=slots.rows else{return nil}
+        let hits=rows.filter{$0.id==spoolID}
+        guard hits.count==1,let row=hits.first,!row.archived,!row.rfidProtected,row.nativeBambuTagged != true,
+              row.nativePrinterID==nil,row.possiblyDeviceLocation != true,row.localManualSlot==nil,row.manualBambuSlot==nil,
+              !slots.slots.contains(where:{$0.spoolID==spoolID}),
+              let state=carriers,state.fixture==false,state.errors==[],state.carrierErrors==[],!state.packs.contains(where:{$0.fillID==spoolID}) else{return nil}
+        let attached=state.carriers.filter{$0.currentFillID==spoolID}
+        guard attached.count==1,let c=attached.first,c.active,c.epoch==1,c.attachmentStatus=="PERMANENT",
+              c.packagingFoil==nil,c.aliasLabelID==nil,c.aliasGeneration==nil,c.aliasUpgradeRequired != true else{return nil}
+        return c
+    }
 }

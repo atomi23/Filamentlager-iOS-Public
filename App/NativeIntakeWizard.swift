@@ -62,6 +62,7 @@ private enum IntakePage:Equatable {
     private var pendingEnrollment:PendingEnrollment?{model.onlineEnrollments.first{$0.draftID==draft.draftID}}
     private var pendingV5:PendingV5?{model.onlineV5Edits.first{$0.draftID==draft.draftID}}
     private var hasPending:Bool{pendingEnrollment != nil || pendingV5 != nil}
+    private var duplicateRejectionJob:PendingV5?{if let pendingV5,pendingV5.exactDuplicateProductRejection{return pendingV5};return model.resolvedDuplicateRejection(draft:draft)}
     private var hasConflict:Bool{(pendingEnrollment != nil && pendingV5 != nil) || (pendingEnrollment.map{$0.status != .uncertain} ?? false) || (pendingV5.map{$0.status != .uncertain} ?? false)}
     private var pendingRetry:Bool{hasPending && !hasConflict}
     private var pendingKindSupersession:EnrollmentKindSupersession?{hasConflict ? nil:(pendingEnrollment?.kindSupersession ?? pendingV5?.kindSupersession)}
@@ -70,6 +71,8 @@ private enum IntakePage:Equatable {
     }
     @State private var note=""
     @State private var known:EnrollmentProduct?
+    @State private var duplicateProductProof:ExistingProductResolverProof?
+    @State private var resolvedProductProof:ExistingProductResolverProof?
     @State private var existingReviewChoice:IntakeExistingReviewChoice?
     @State private var existingReviewVerifiedID:Int?
     @State private var knownEvidence:ProductLabelEvidence?
@@ -491,6 +494,7 @@ private enum IntakePage:Equatable {
             if let product=known {
                 let match=knownMatch(product)
                 let knownNameDiffers=match == .nameDiffers
+                let resolvedUnmapped=resolvedProductProof.map{$0.origin==model.origin && $0.query.serverID==model.verifiedServerID && $0.query.matches(draft) && $0.response.articleRelation=="UNMAPPED_OBSERVATION" && $0.response.matchesDetail(product,query:$0.query)}==true && !(draft.color.map{color in color.exactHex && knownColorHex(product).map{color.hex.caseInsensitiveCompare($0) != .orderedSame}==true} ?? false)
                 let existing=existingSpools(product:product)
                 Text(product.product.vendor+" · "+product.product.name).font(.headline)
                 Text(product.product.material+" · "+KnownProductMatchPolicy.displayNumber(product.product.diameter)+" mm · "+KnownProductMatchPolicy.displayNumber(product.product.netGrams)+" g")
@@ -499,7 +503,12 @@ private enum IntakePage:Equatable {
                 if let evidence=knownEvidence{ForEach(evidence.lines,id:\.self){Text($0).font(.caption)}}
                 if match == .hardConflict{Text(product.reason ?? "Artikelcode, Hersteller, Material, Gewicht, Durchmesser, Kaufart oder bestätigte Farbe widersprechen sich. Bitte korrigieren.").font(.caption).foregroundStyle(.orange)}
                 if knownNameDiffers{Text("Bezeichnung auf dem Etikett weicht ab. Vergleiche die tatsächliche Farbe und das Produkt; nur bei Übereinstimmung bestätigen.").font(.caption).foregroundStyle(.orange)}
-                if !existing.isEmpty && match != .hardConflict {
+                if let resolved=resolvedProductProof,resolved.product.productID==product.productID,resolved.product.productRowIdentity==product.productRowIdentity,let c=resolved.response.candidate {
+                    Text("Vorhandenes Produkt: \(c.activeCount) aktive, \(c.archivedCount) archivierte Rollen. Der Artikelcode bestimmt keine physische Rolle.").font(.caption)
+                    if c.archivedCount>0{Text("Ist dies dieselbe archivierte Rolle, zuerst den archivierten Bestand separat pr\u{00fc}fen; nicht als neue Rolle anlegen.").font(.caption).foregroundStyle(.orange)}
+                    if resolvedUnmapped{Text("Gelesener Barcode ist nicht als Produktartikel hinterlegt. Er bleibt im Originalbeleg; keine automatische Zuordnung oder neue Aufnahme daraus.").font(.caption).foregroundStyle(.orange)}
+                }
+                if !existing.isEmpty && (match != .hardConflict || resolvedUnmapped) {
                     Text("Ist es eine dieser bereits erfassten physischen Rollen?").font(.headline)
                     ScrollView{VStack(alignment:.leading,spacing:6){
                         ForEach(existing){spool in existingRoleButton(spool,product:product)}
@@ -513,7 +522,7 @@ private enum IntakePage:Equatable {
                     physicalIntent = .additional;newPhysicalConfirmed=false
                     acceptKnown(product,confirmNameDifference:knownNameDiffers)
                 }.disabled(match == .hardConflict || (!product.existingSpoolIDs.isEmpty && !model.reviewFresh))
-                Button("Code oder Etikett korrigieren"){known=nil;knownEvidence=nil;knownRejected=false;go(.photoReview)}.buttonStyle(.borderless)
+                Button("Code oder Etikett korrigieren"){known=nil;knownEvidence=nil;resolvedProductProof=nil;duplicateProductProof=nil;knownRejected=false;go(.photoReview)}.buttonStyle(.borderless)
             }
         }
     }
@@ -652,7 +661,15 @@ private enum IntakePage:Equatable {
         Group {
             if page == .review {
                 if busy{big("Wird gespeichert …",action:{}).disabled(true)}
-                else if hasConflict{big("Entwurf sichern",action:saveAndClose)}
+                else if hasConflict || (known==nil && duplicateRejectionJob != nil){
+                    if let job=duplicateRejectionJob,job.exactDuplicateProductRejection,pendingEnrollment==nil {
+                        if let proof=duplicateProductProof,proof.matches(job:job,draft:draft,serverID:model.verifiedServerID),let c=proof.response.candidate {
+                            Text("Vorhandenes Produkt: "+c.product.vendor+" / "+c.product.name+". Keine Rolle angelegt. \(c.activeCount) aktiv, \(c.archivedCount) archiviert.").font(.caption)
+                            big("Zur Auswahl der vorhandenen Rolle oder eines weiteren Exemplars"){openResolvedProduct(proof,job:job)}
+                        }else{big("Vorhandenes Produkt pr\u{00fc}fen"){resolveRejectedProduct(job)}}
+                    }
+                    big("Entwurf sichern",action:saveAndClose)
+                }
                 else if let proof=pendingKindSupersession{
                     Text("Bereits gespeichert: "+proof.spoolReference+"; aktueller bestätigter Typ: "+proof.currentKind.display+". Keine neue Rolle.").font(.caption).foregroundStyle(.orange)
                     big("Aufnahme abschließen – aktuellen Typ behalten",action:acceptCurrentKind)
@@ -685,7 +702,7 @@ private enum IntakePage:Equatable {
     }
     private func begin(){
         guard !started else{return};started=true
-        if let saved=model.savedEnrollmentDraft,model.onlineEnrollments.contains(where:{$0.draftID==saved.draftID}) || model.onlineV5Edits.contains(where:{$0.draftID==saved.draftID}){
+        if let saved=model.savedEnrollmentDraft,model.onlineEnrollments.contains(where:{$0.draftID==saved.draftID}) || model.onlineV5Edits.contains(where:{$0.draftID==saved.draftID}) || model.resolvedDuplicateRejection(draft:saved) != nil{
             if onDraftChoice != nil,saved.draftID != draft.draftID{page = .resume;return}
             guard chooseDraft(saved) else{page = .resume;return};draft=saved;page = .review;return
         }
@@ -863,9 +880,26 @@ private enum IntakePage:Equatable {
             if !handedOff{note=model.mobileStatus}
         }
     }
+    private func resolveRejectedProduct(_ job:PendingV5){
+        guard !busy,!handedOff,job.exactDuplicateProductRejection,input.origin==model.origin,scenePhase == .active else{return}
+        duplicateProductProof=nil;busy=true;progressText="Vorhandenes Produkt wird gelesen."
+        Task {
+            guard await waitForServer(),scenePhase == .active,let proof=await model.readDuplicateProductCandidate(job,draft:draft),proof.matches(job:job,draft:draft,serverID:model.verifiedServerID),scenePhase == .active,input.origin==model.origin else{busy=false;note="Keine eindeutige Produktfreigabe. Originalbeleg und Entwurf bleiben erhalten; nichts neu anlegen.";return}
+            duplicateProductProof=proof;busy=false;note="Produkt gefunden; bitte physische Rolle ausdr\u{00fc}cklich ausw\u{00e4}hlen."
+        }
+    }
+    private func openResolvedProduct(_ shown:ExistingProductResolverProof,job:PendingV5){
+        guard !busy,!handedOff,input.origin==model.origin,scenePhase == .active,shown.matches(job:job,draft:draft,serverID:model.verifiedServerID) else{return}
+        busy=true;progressText="Produkt und urspr\u{00fc}ngliche Ablehnung werden exakt gepr\u{00fc}ft."
+        Task {
+            guard let fresh=await model.acknowledgeDuplicateProductCandidate(shown,job:job,draft:draft),scenePhase == .active,input.origin==model.origin,model.verifiedServerID==fresh.query.serverID else{busy=false;note="Produkt oder Serverstand hat sich ge\u{00e4}ndert. Bestand erneut pr\u{00fc}fen.";return}
+            resolvedProductProof=fresh;duplicateProductProof=nil;known=fresh.product;knownEvidence=nil;physicalIntent = .undecided;newPhysicalConfirmed=false;busy=false;go(.known)
+        }
+    }
     private func submit(){
         dismissKeyboard()
         guard !busy,!handedOff,input.origin==model.origin,!hasConflict,draft.labelConflicts.isEmpty else{return}
+        guard known != nil || duplicateRejectionJob==nil else{note="Vorhandenes Produkt zuerst pr\u{00fc}fen; kein zweiter Anlagevorgang.";return}
         guard hasPending || (draft.temperatureInputValid && (draft.reviewedTemperatures().evidence==nil || draft.confirmedLabelEvidence==true)) else{go(.photoReview);note="Temperaturangaben zuerst explizit prüfen und bestätigen.";return}
         finishVerified();guard !handedOff else{return}
         guard chooseDraft(draft) else{return}

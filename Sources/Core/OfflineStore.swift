@@ -186,6 +186,7 @@ public struct OfflineData:Codable {
     public var poolEdits:[PendingPool]?
     public var newProductEdits:[PendingNewProduct]?
     public var v5Edits:[PendingV5]?
+    public var resolvedV5Rejections:[PendingV5]?
     public var reviewEdits:[PendingReview]?
     public var bambuManualEdits:[PendingBambuManual]?
     public var labelEvidenceEdits:[PendingLabelEvidence]?

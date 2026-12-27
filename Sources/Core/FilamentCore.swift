@@ -982,6 +982,21 @@ extension LANClient {
         let v=try await get("/mobile/api/v1/state",as:MobileInventory.self)
         guard v.valid else{throw APIError.invalidData};return v
     }
+    public func existingProductResolver(_ q:ExistingProductResolverQuery) async throws->ExistingProductResolverResponse {
+        let request=try q.request(endpoint:endpoint);let (data,response)=try await session.data(for:request);try checkAvailability(response,data)
+        guard let http=response as? HTTPURLResponse,[200,409].contains(http.statusCode),let final=http.url,endpoint.owns(final),final==request.url,data.count<=256*1024 else{throw APIError.badResponse}
+        let result=try JSONDecoder().decode(ExistingProductResolverResponse.self,from:data)
+        guard (http.statusCode==200 && result.proves(q)) || (http.statusCode==409 && result.exactHold(q)) else{throw APIError.invalidData};return result
+    }
+    public func mobileEditReceiptCapability() async throws->MobileEditReceiptCapability {try await get("/mobile/api/v1/edit-receipt-capability",as:MobileEditReceiptCapability.self,requiresOrigin:true)}
+    public func mobileEditReceiptReadback(_ op:MobileEditOperation,capability cap:MobileEditReceiptCapability) async throws->MobileEditReceiptEnvelope? {
+        let request=try MobileEditReceiptQuery.request(operation:op,endpoint:endpoint,capability:cap)
+        let (data,response)=try await session.data(for:request);try checkAvailability(response,data)
+        guard let http=response as? HTTPURLResponse,let final=http.url,endpoint.owns(final),final.path==request.url?.path,data.count<=256*1024 else{throw APIError.badResponse}
+        if http.statusCode==404 {guard (try JSONDecoder().decode(MobileEditReceiptMissing.self,from:data)).valid else{throw APIError.invalidData};return nil}
+        guard http.statusCode==200 else{throw APIError.badResponse}
+        let result=try JSONDecoder().decode(MobileEditReceiptEnvelope.self,from:data);guard result.proves(op) else{throw APIError.invalidData};return result
+    }
     public func mobileEdit(_ operation:MobileEditOperation) async throws->MobileReceipt {
         let request=try operation.request(endpoint:endpoint)
         let (data,response)=try await session.data(for:request)

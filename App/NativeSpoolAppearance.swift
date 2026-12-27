@@ -79,7 +79,7 @@ private func designHex(_ color:Color)->String? {
                         VStack(alignment:.leading,spacing:8){
                             HStack{
                                 SpoolGlyph(colors:model.stock.first(where:{$0.filament?.vendor?.id==vendor.vendorID})?.filament?.colors ?? [],vendor:vendor.name,spoolDesign:SpoolDesignVisual(profile:profile,vendorName:vendor.name))
-                                VStack(alignment:.leading){Text(profile.name).font(.headline);Text("#"+profile.bodyHex+" · "+profile.bodyStyle.display).font(.caption)}
+                                VStack(alignment:.leading){Text(profile.name).font(.headline);Text("#"+profile.bodyHex+" · "+profile.materialDisplay+" · "+profile.bodyStyle.display).font(.caption)}
                                 Spacer()
                                 if state.defaultProfile(vendorID:vendor.vendorID)?.profileID==profile.profileID{Image(systemName:"checkmark.circle.fill").foregroundStyle(.green).accessibilityLabel("Herstellerstandard")}
                             }
@@ -137,6 +137,7 @@ private func designHex(_ color:Color)->String? {
     @State private var hex:String
     @State private var bodyColor:Color
     @State private var style:SpoolBodyStyle
+    @State private var material:SpoolBodyMaterial?
     @State private var spokes:Int
     @State private var note=""
     @State private var saving=false
@@ -148,12 +149,13 @@ private func designHex(_ color:Color)->String? {
         let h=p?.bodyHex ?? input.suggestedHex
         _hex=State(initialValue:h);_bodyColor=State(initialValue:designColor(h))
         _style=State(initialValue:p?.bodyStyle ?? input.suggestedStyle)
+        _material=State(initialValue:p?.bodyMaterial)
         _spokes=State(initialValue:p?.spokes ?? input.suggestedSpokes ?? 0)
     }
     private var draft:SpoolDesignProfile {
         let value=hex.trimmingCharacters(in:.whitespacesAndNewlines)
         let clean=value.hasPrefix("#") ? String(value.dropFirst()):value
-        return SpoolDesignProfile(profileID:profileID,vendorID:input.vendor.vendorID,vendorIdentity:input.vendor.vendorIdentity,name:SpoolDesignProfile.normalizedName(name),bodyHex:clean.uppercased(),bodyStyle:style,spokes:spokes==0 ? nil:spokes)
+        return SpoolDesignProfile(profileID:profileID,vendorID:input.vendor.vendorID,vendorIdentity:input.vendor.vendorIdentity,name:SpoolDesignProfile.normalizedName(name),bodyHex:clean.uppercased(),bodyStyle:style,spokes:spokes==0 ? nil:spokes,bodyMaterial:material)
     }
     var body:some View {
         NavigationStack {
@@ -163,13 +165,19 @@ private func designHex(_ color:Color)->String? {
                     ColorPicker("Spulenkörper",selection:$bodyColor,supportsOpacity:false)
                         .onChange(of:bodyColor){value in if let h=designHex(value){hex=h}}
                     TextField("RGB HEX",text:$hex).textInputAutocapitalization(.characters).autocorrectionDisabled().onChange(of:hex){value in if (value.utf8.count==6 || (value.hasPrefix("#") && value.utf8.count==7)),FilamentColor.parse(value) != nil{bodyColor=designColor(value)}}
-                    Picker("Körpermaterial",selection:$style){ForEach(SpoolBodyStyle.allCases,id:\.rawValue){Text($0.display).tag($0)}}
+                    if model.spoolAppearance?.capability.supportsBodyMaterial==true {
+                        Picker("Spulenmaterial",selection:Binding(get:{material ?? .unknown},set:{material=$0})){
+                            ForEach(SpoolBodyMaterial.allCases,id:\.rawValue){Text($0.display).tag($0)}
+                        }
+                        Text("Kunststoff und Pappe können beide Einwegspulen sein. Das Material ist nur die Darstellung, nicht der Spulentyp.").font(.caption).foregroundStyle(.secondary)
+                    }else{Text("Spulenmaterial erst mit kompatiblem Server verfügbar.").font(.caption).foregroundStyle(.secondary)}
+                    Picker("Transparenz",selection:$style){ForEach(SpoolBodyStyle.allCases,id:\.rawValue){Text($0.display).tag($0)}}
                     Picker("Spulenform",selection:$spokes){Text("Automatisch").tag(0);ForEach([3,4,5,6],id:\.self){Text("\($0) Speichen").tag($0)}}
                 }
                 Section("Vorschau – Körper und Filament getrennt"){
                     HStack{
                         SpoolGlyph(colors:model.stock.first(where:{$0.filament?.vendor?.id==input.vendor.vendorID})?.filament?.colors ?? [],vendor:input.vendor.name,spoolDesign:SpoolDesignVisual(profile:draft,vendorName:input.vendor.name)).scaleEffect(1.6).frame(width:64,height:64)
-                        VStack(alignment:.leading){Text("Spulenkörper #"+draft.bodyHex);Text("Wicklung bleibt die tatsächliche Filamentfarbe.").font(.caption)}
+                        VStack(alignment:.leading){Text("Spulenkörper "+draft.materialDisplay+" #"+draft.bodyHex);Text("Wicklung bleibt die tatsächliche Filamentfarbe.").font(.caption)}
                     }
                 }
                 Section {
@@ -217,7 +225,7 @@ private func designHex(_ color:Color)->String? {
                             if let p=selected.isEmpty ? state.defaultProfile(vendorID:s.filament?.vendor?.id):state.liveProfile(selected),let v=state.vendors.first(where:{$0.vendorID==p.vendorID && $0.vendorIdentity==p.vendorIdentity}){
                                 HStack{
                                     SpoolGlyph(colors:s.filament?.colors ?? [],vendor:s.filament?.vendor?.name,spoolDesign:SpoolDesignVisual(profile:p,vendorName:v.name)).scaleEffect(1.5).frame(width:60,height:60)
-                                    Text(name(p,state:state)+" · Filament unverändert").font(.caption)
+                                    Text(name(p,state:state)+" · "+p.materialDisplay+" · Filament unverändert").font(.caption)
                                 }
                             }
                             Button("Design für diese Rolle / diesen Träger speichern"){
